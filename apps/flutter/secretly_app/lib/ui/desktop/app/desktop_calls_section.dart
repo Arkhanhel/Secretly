@@ -4,6 +4,7 @@
 import '../../../l10n/app_localizations.dart';
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
@@ -15,6 +16,10 @@ import '../primitives/desktop_tooltip.dart';
 import '../primitives/hover_listener.dart';
 import '../shell/desktop_shell.dart' show DesktopShellApi;
 import '../shell/list_thread_split.dart';
+import '../shell/nav_islands.dart' show kDesktopIslandsNav;
+import '../shell/sidebar.dart' show DesktopSection;
+import '../chat/list_top_islands.dart' show IslandIconButton;
+import '../chat/details/details_tabs.dart' show DetailsTabs;
 import 'desktop_app_view_model.dart';
 import 'desktop_selector.dart';
 import '../primitives/motion_widgets.dart';
@@ -170,16 +175,32 @@ class _DesktopCallsSectionState extends State<DesktopCallsSection> {
                 }
                 // Отступ по бокам — под скруглённые строки, как в списке
                 // чатов: одно правило на все левые панели.
+                // Фильтр журнала (телефон: e9e49eb6) — «Все · Пропущенные ·
+                // Видео».
+                final shown = _filtered(entries);
+                if (shown.isEmpty) {
+                  return compact
+                      ? const SizedBox.shrink()
+                      : Center(
+                          child: Text(
+                            l10n.desktopListNothingFound,
+                            style: DType.caption.copyWith(
+                              color: c.textSecondary,
+                            ),
+                          ),
+                        );
+                }
                 return ListView.builder(
                   padding: EdgeInsets.fromLTRB(
                     compact ? DSpace.p5 : DSpace.s,
                     DSpace.xs,
                     compact ? DSpace.p5 : DSpace.s,
-                    DSpace.xs,
+                    // Нижние острова навигации — см. `DesktopNavFrame`.
+                    DSpace.xs + MediaQuery.paddingOf(context).bottom,
                   ),
-                  itemCount: entries.length,
+                  itemCount: shown.length,
                   itemBuilder: (ctx, i) {
-                    final e = entries[i];
+                    final e = shown[i];
                     return _CallRow(
                       entry: e,
                       compact: compact,
@@ -211,7 +232,77 @@ class _DesktopCallsSectionState extends State<DesktopCallsSection> {
     );
   }
 
+  /// Фильтр журнала: 0 — все, 1 — пропущенные, 2 — видео.
+  int _filter = 0;
+
+  List<CallJournalEntry> _filtered(List<CallJournalEntry> all) {
+    switch (_filter) {
+      case 1:
+        return [
+          for (final e in all)
+            if (e.result == CallRecordResult.missed) e,
+        ];
+      case 2:
+        return [
+          for (final e in all)
+            if (e.hadVideo ||
+                e.mediaType == CallRecordMediaType.video ||
+                e.mediaType == CallRecordMediaType.audioVideo)
+              e,
+        ];
+      default:
+        return all;
+    }
+  }
+
+  Widget _filterTabs() => DetailsTabs(
+    tabs: [
+      l10n.desktopChatsFilterAll,
+      l10n.desktopCallsFilterMissed,
+      l10n.desktopChatsVideo,
+    ],
+    index: _filter,
+    onChanged: (i) => setState(() => _filter = i),
+  );
+
   Widget _header(DColorSet c) {
+    final api = widget.shellApi;
+    if (kDesktopIslandsNav && api != null) {
+      // Шапка в духе островов (макет «Desktop Islands»): крупный заголовок и
+      // залитая трубка на том же месте, где она стоит в «Чатах», — нажатие
+      // возвращает к перепискам.
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(22, 14, 14, 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                l10n.desktopPrivacyCalls,
+                style: DType.title.copyWith(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.4,
+                  color: c.textPrimary,
+                ),
+              ),
+            ),
+            IslandIconButton(
+              icon: CupertinoIcons.phone,
+              activeIcon: CupertinoIcons.phone_fill,
+              active: true,
+              tooltip: l10n.chatsTitle,
+              onTap: (_) => api.selectSection(DesktopSection.chats),
+            ),
+          ],
+        ),
+      ),
+          _filterTabs(),
+        ],
+      );
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         DSpace.m,

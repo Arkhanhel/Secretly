@@ -15,7 +15,7 @@ import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:secretly_app/ui/desktop/chat/chat_thread_panel.dart';
 import 'package:secretly_app/ui/desktop/chat/message_bubble.dart';
 import 'package:secretly_app/ui/desktop/design/colors.dart';
-import 'package:secretly_app/ui/desktop/design/radii.dart';
+import 'package:secretly_app/ui/desktop/primitives/glass.dart';
 
 const _pinned = MessageData(
   id: 'm1',
@@ -55,22 +55,20 @@ void main() {
     expect(find.text('Закреплённое сообщение'), findsOneWidget);
     expect(find.text('Дедлайн по 1.4 — 30 сентября'), findsWidgets);
 
-    // Форма островка: скругление есть, рамка однородная.
-    final box = t.widget<Container>(
+    // 01.12.2026: плашка — остров стекла, как шапка (макет «Desktop
+    // Islands»), а не залитая плашка с рамкой.
+    final glass = t.widget<DesktopGlass>(
       find
           .ancestor(
             of: find.text('Закреплённое сообщение'),
-            matching: find.byType(Container),
+            matching: find.byType(DesktopGlass),
           )
-          .last,
+          .first,
     );
-    final d = box.decoration! as BoxDecoration;
-    expect(d.borderRadius, BorderRadius.circular(DRadii.lg));
-    expect((d.border! as Border).isUniform, isTrue);
-    expect(d.color, kDColorsDark.accentPrimary.withValues(alpha: 0.08));
+    expect(glass.radius, 22);
 
     // И «Открепить» на месте, а стрелки «следующее» нет.
-    expect(find.byIcon(FluentIcons.dismiss_24_regular), findsWidgets);
+    expect(find.byTooltip('Открепить'), findsOneWidget);
     expect(find.byIcon(FluentIcons.chevron_down_24_regular), findsNothing);
   });
 }

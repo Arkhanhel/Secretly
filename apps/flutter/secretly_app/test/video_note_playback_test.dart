@@ -231,6 +231,52 @@ void main() {
     await settle(t, 40);
   });
 
+  // Владелец 04.12.2026: «открыл квадратик с видео — вылазит за правый край».
+  // Рядом кнопка расшифровки, а строка ленты уже экрана (в комнате — аватар).
+  testWidgets('раскрытый квадрат с кнопкой сбоку не вылезает за край', (t) async {
+    t.view.physicalSize = const Size(390 * 3, 844 * 3);
+    t.view.devicePixelRatio = 3;
+    addTearDown(t.view.reset);
+    VideoNotePlayback.instance.feedAutoplayEnabled = false;
+    for (final isMe in [false, true]) {
+      await t.pumpWidget(app([
+        Padding(
+          // Аватар отправителя в комнате.
+          padding: const EdgeInsets.only(left: 40),
+          child: VideoNoteBubble(
+            key: ValueKey('side-$isMe'),
+            attachment: _att('side-$isMe'),
+            isMe: isMe,
+            resolveFile: resolve,
+            footer: const SizedBox(height: 12),
+            createdAtMs: 1000,
+            authorName: 'Anna',
+            hapticsEnabled: () => false,
+            sideAffordance: const SizedBox(width: 40, height: 40),
+          ),
+        ),
+      ]));
+      await settle(t, 5);
+      final square = find.byWidgetPredicate(
+        (w) => w is SizedBox && w.key is GlobalKey && w.width == w.height && (w.width ?? 0) > 100,
+      );
+      await t.tap(square.first);
+      for (var i = 0; i < 40; i++) {
+        await t.pump(const Duration(milliseconds: 16));
+        expect(t.takeException(), isNull, reason: 'кадр $i: переполнение');
+        final r = t.getRect(square.first);
+        expect(r.right, lessThanOrEqualTo(390.5), reason: 'кадр $i, isMe=$isMe');
+        expect(r.left, greaterThanOrEqualTo(-0.5), reason: 'кадр $i, isMe=$isMe');
+      }
+      expect(t.getSize(square.first).width, closeTo(390 - 40 - 24, .5));
+      // Раскрытый — по центру экрана, а не по сдвинутой строке ленты.
+      expect(t.getRect(square.first).center.dx, closeTo(195, 1));
+      await t.tap(find.text('other message'));
+      await settle(t);
+      VideoNotePlayback.instance.resetForTest();
+    }
+  });
+
   testWidgets('протяжка вбок перематывает и не ставит паузу касанием', (t) async {
     t.view.physicalSize = const Size(390 * 3, 844 * 3);
     t.view.devicePixelRatio = 3;

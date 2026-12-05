@@ -74,14 +74,17 @@ void main() {
         reason: 'разовая уборка карантина пропала — счётчик снова застрянет');
     final start = controller.indexOf('Future<void> _purgeSelfQuarantine');
     final body = controller.substring(start, start + 1400);
-    expect(body.contains("sender != selfDid"), isTrue,
+    // 27.11.2026 (Т1.1): одним DELETE по отправителю вместо прохода по 500
+    // старейшим — сверка всё та же, по СВОЕМУ device_id.
+    expect(body.contains('inboxQuarantineDeleteBySender(selfDid)'), isTrue,
         reason: 'уборка обязана сверяться со СВОИМ device_id: конверт со второго '
             'своего устройства — обычная синхронизация, его удалять нельзя');
     expect(controller.contains('unawaited(_purgeSelfQuarantine())'), isTrue,
         reason: 'уборка не вызывается при запуске');
     // Молчание не должно значить одновременно «нечего убирать» и «уборка не
     // отработала» — на этом уже потеряли один заход.
-    expect(body.contains("'scanned': rows.length"), isTrue,
+    expect(body.contains("DiagLog.event('inbox', 'self_quarantine_purge'"), isTrue,
         reason: 'уборка снова молчит, когда ничего не удалила');
+    expect(body.contains("'removed': removed"), isTrue);
   });
 }

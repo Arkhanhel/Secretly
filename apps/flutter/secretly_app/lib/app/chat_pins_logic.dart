@@ -123,8 +123,20 @@ double nextPinJumpOffset({
   required int maxBuilt,
   double averageRowExtent = 0,
   double estimatedRowExtent = 76,
+  // 29.11.2026 (замер: кадр 0,55 с): у ленты строки разной высоты, и прыжок
+  // далеко заставляет построить и разложить ВСЕ строки между — сотни за один
+  // кадр. Не дальше [maxStep] за кадр: быстрая прокрутка без заморозки.
+  double maxStep = double.infinity,
+  // Низ ленты из двух кусков — ниже нуля (29.11.2026).
+  double minExtent = 0,
 }) {
-  double clamp(double v) => v < 0 ? 0 : (v > maxExtent ? maxExtent : v);
+  double clamp(double v) {
+    var x = v;
+    if (x > pixels + maxStep) x = pixels + maxStep;
+    if (x < pixels - maxStep) x = pixels - maxStep;
+    return x < minExtent ? minExtent : (x > maxExtent ? maxExtent : x);
+  }
+
   final row = averageRowExtent > 0 ? averageRowExtent : estimatedRowExtent;
   if (minBuilt < 0 || maxBuilt < 0) {
     return clamp(targetIndex * row);

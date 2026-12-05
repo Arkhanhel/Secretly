@@ -61,6 +61,26 @@ class DesktopAppViewModel {
     // [DesktopSelectorHub.setPaused].
     windowVisible?.addListener(_onWindowVisibility);
     _onWindowVisibility();
+    controller.inboxCatchUpRemaining.addListener(_onCatchUp);
+    _onCatchUp();
+  }
+
+  /// Писем в разборе столько, что это догрузка после перерыва, а не живой
+  /// разговор: экран перерисовывается не чаще раза в секунду, плашка в
+  /// подвале показывает остаток. См. [DesktopSelectorHub.burstThrottle].
+  static const int catchUpThreshold = 20;
+  static const Duration catchUpRefreshInterval = Duration(seconds: 1);
+
+  /// Сколько писем ещё разбирается; меньше [catchUpThreshold] — ноль.
+  ValueListenable<int> get catchUpRemaining => _catchUpRemaining;
+  final ValueNotifier<int> _catchUpRemaining = ValueNotifier<int>(0);
+
+  void _onCatchUp() {
+    if (_disposed) return;
+    final n = _controller.inboxCatchUpRemaining.value;
+    final active = n >= catchUpThreshold;
+    _hub.burstThrottle = active ? catchUpRefreshInterval : null;
+    _catchUpRemaining.value = active ? n : 0;
   }
 
   final AppController _controller;
@@ -203,6 +223,8 @@ class DesktopAppViewModel {
     if (_disposed) return;
     _disposed = true;
     _windowVisible?.removeListener(_onWindowVisibility);
+    _controller.inboxCatchUpRemaining.removeListener(_onCatchUp);
+    _catchUpRemaining.dispose();
     _relaySub?.cancel();
     _relaySub = null;
     _hub.dispose();

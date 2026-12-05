@@ -1017,6 +1017,77 @@ abstract final class AdaptiveIcons {
     Icons.subtitles_outlined,
     CupertinoIcons.captions_bubble,
   );
+  // «Студия текста» (29.11.2026): разметка и инструменты редактора.
+  static const AdaptiveIconData spellcheck_rounded = AdaptiveIconData(
+    Icons.spellcheck_rounded,
+    CupertinoIcons.textformat_abc_dottedunderline,
+  );
+  static const AdaptiveIconData format_clear_rounded = AdaptiveIconData(
+    Icons.format_clear_rounded,
+    CupertinoIcons.clear,
+  );
+  static const AdaptiveIconData format_bold_rounded = AdaptiveIconData(
+    Icons.format_bold_rounded,
+    CupertinoIcons.bold,
+  );
+  static const AdaptiveIconData format_italic_rounded = AdaptiveIconData(
+    Icons.format_italic_rounded,
+    CupertinoIcons.italic,
+  );
+  static const AdaptiveIconData format_strikethrough_rounded = AdaptiveIconData(
+    Icons.format_strikethrough_rounded,
+    CupertinoIcons.strikethrough,
+  );
+  static const AdaptiveIconData code_rounded = AdaptiveIconData(
+    Icons.code_rounded,
+    CupertinoIcons.chevron_left_slash_chevron_right,
+  );
+  static const AdaptiveIconData data_object_rounded = AdaptiveIconData(
+    Icons.data_object_rounded,
+    CupertinoIcons.doc_plaintext,
+  );
+  static const AdaptiveIconData blur_on_rounded = AdaptiveIconData(
+    Icons.blur_on_rounded,
+    CupertinoIcons.eye_slash,
+  );
+  static const AdaptiveIconData text_fields_rounded = AdaptiveIconData(
+    Icons.text_fields_rounded,
+    CupertinoIcons.textformat,
+  );
+  static const AdaptiveIconData format_list_bulleted_rounded = AdaptiveIconData(
+    Icons.format_list_bulleted_rounded,
+    CupertinoIcons.list_bullet,
+  );
+  static const AdaptiveIconData format_list_numbered_rounded = AdaptiveIconData(
+    Icons.format_list_numbered_rounded,
+    CupertinoIcons.list_number,
+  );
+  static const AdaptiveIconData checklist_rounded = AdaptiveIconData(
+    Icons.checklist_rounded,
+    CupertinoIcons.checkmark_square,
+  );
+  static const AdaptiveIconData format_quote_rounded = AdaptiveIconData(
+    Icons.format_quote_rounded,
+    CupertinoIcons.text_quote,
+  );
+  /// Свернуть большое поле обратно в поле ввода.
+  static const AdaptiveIconData collapse_rounded = AdaptiveIconData(
+    Icons.close_fullscreen_rounded,
+    CupertinoIcons.arrow_down_right_arrow_up_left,
+  );
+  /// Островок «Студия текста» над «Отправить».
+  static const AdaptiveIconData text_studio = AdaptiveIconData(
+    Icons.edit_note_rounded,
+    CupertinoIcons.square_pencil,
+  );
+
+  /// Расшифровка голосового (29.11.2026): Android — значок Material
+  /// «transcribe» (речь → текст), iPhone — SF «text.bubble» (пузырь со
+  /// строками), как у системных расшифровок iOS.
+  static const AdaptiveIconData voice_transcribe = AdaptiveIconData(
+    Icons.transcribe,
+    CupertinoIcons.text_bubble,
+  );
   static const AdaptiveIconData support_agent_rounded = AdaptiveIconData(
     Icons.support_agent_rounded,
     CupertinoIcons.person_crop_circle_badge_exclam,

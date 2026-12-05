@@ -24,6 +24,7 @@ import '../primitives/desktop_tooltip.dart';
 import '../shell/desktop_shell.dart' show DesktopShellApi;
 import '../shell/list_thread_split.dart';
 import '../primitives/motion_widgets.dart';
+import '../primitives/hover_listener.dart';
 
 /// Contacts section reading [AppController.listContacts] on the desktop
 /// production build. Sorted alphabetically with a search field; selecting a
@@ -122,6 +123,156 @@ class _DesktopContactsSectionState extends State<DesktopContactsSection> {
   String _query = '';
   String? _selectedId;
 
+  // · ПОИСК ЛЮДЕЙ ПО НИКУ (01.12.2026, как на телефоне: 8dd5323d).
+  //
+  // Настройка «находить меня по нику» на ПК была, а найти другого по нику —
+  // нет: добавить можно было только по ID, ссылке или QR. Тот же общий
+  // `lookupUsers`, та же пауза 350 мс и тот же порог (2 знака или «-»).
+  List<UserLookupResult> _globalHits = const <UserLookupResult>[];
+  bool _globalLoading = false;
+  String? _globalError;
+  Timer? _globalDebounce;
+  int _globalToken = 0;
+  final Set<String> _adding = <String>{};
+
+  void _scheduleGlobalSearch() {
+    _globalDebounce?.cancel();
+    final q = _query.trim();
+    final valid = q.contains('-') || q.runes.length >= 2;
+    if (!valid) {
+      _globalToken++;
+      if (_globalHits.isNotEmpty || _globalLoading || _globalError != null) {
+        setState(() {
+          _globalHits = const <UserLookupResult>[];
+          _globalLoading = false;
+          _globalError = null;
+        });
+      }
+      return;
+    }
+    _globalDebounce = Timer(const Duration(milliseconds: 350), () {
+      unawaited(_runGlobalSearch(q));
+    });
+  }
+
+  Future<void> _runGlobalSearch(String q) async {
+    final token = ++_globalToken;
+    setState(() => _globalLoading = true);
+    try {
+      final found = await widget.controller.lookupUsers(q);
+      if (!mounted || token != _globalToken) return;
+      setState(() {
+        _globalHits = found;
+        _globalError = null;
+        _globalLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || token != _globalToken) return;
+      setState(() {
+        _globalHits = const <UserLookupResult>[];
+        _globalError = contactLookupErrorText(
+          AppLocalizations.of(context)!,
+          e,
+        );
+        _globalLoading = false;
+      });
+    }
+  }
+
+  /// Добавить найденного: второе нажатие, пока идёт запрос, не шлёт его
+  /// повторно (как у телефона).
+  Future<void> _addFound(UserLookupResult r) async {
+    if (!_adding.add(r.profileId)) return;
+    final l10n = AppLocalizations.of(context)!;
+    try {
+      final nick = (r.nickname ?? '').trim();
+      await widget.controller.addContact(
+        profileId: r.profileId,
+        displayName: nick.isEmpty ? null : nick,
+      );
+      if (!mounted) return;
+      setState(() => _selectedId = r.profileId);
+      unawaited(widget.vm.refreshNow());
+      DesktopSnackbar.show(
+        context,
+        message: l10n.desktopContactsAdded,
+        kind: DSnackKind.success,
+      );
+      _scheduleGlobalSearch();
+    } catch (e) {
+      if (!mounted) return;
+      DesktopSnackbar.show(
+        context,
+        message: contactActionErrorText(l10n, e),
+        kind: DSnackKind.error,
+      );
+    } finally {
+      _adding.remove(r.profileId);
+    }
+  }
+
+  /// Найденные на сервере, которых нет среди своих в выдаче.
+  List<UserLookupResult> _globalShown(List<Contact> filtered) {
+    final known = {for (final c in filtered) c.profileId};
+    return _globalHits
+        .where((r) => !known.contains(r.profileId))
+        .toList(growable: false);
+  }
+
+  Widget _globalSection(DColorSet c, List<UserLookupResult> global) {
+    final l10n = AppLocalizations.of(context)!;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(DSpace.m, DSpace.m, DSpace.m, 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.desktopContactsGlobalSearch.toUpperCase(),
+                  style: DType.tiny.copyWith(
+                    color: c.textTertiary,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.4,
+                  ),
+                ),
+              ),
+              if (_globalLoading)
+                SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    valueColor: AlwaysStoppedAnimation(c.textTertiary),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (_globalError != null && global.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(DSpace.m, 4, DSpace.m, 4),
+            child: Text(
+              _globalError!,
+              style: DType.caption.copyWith(color: c.textSecondary),
+            ),
+          ),
+        for (final r in global)
+          _GlobalHitRow(
+            hit: r,
+            addLabel: l10n.add,
+            adding: _adding.contains(r.profileId),
+            onAdd: () => unawaited(_addFound(r)),
+            onOpen: r.alreadyInContacts
+                ? () => setState(() => _selectedId = r.profileId)
+                : null,
+          ),
+      ],
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -138,6 +289,7 @@ class _DesktopContactsSectionState extends State<DesktopContactsSection> {
     _contactsSel.removeListener(_onContacts);
     _contactsSel.dispose();
     _searchCtrl.dispose();
+    _globalDebounce?.cancel();
     super.dispose();
   }
 
@@ -352,7 +504,10 @@ class _DesktopContactsSectionState extends State<DesktopContactsSection> {
                     controller: _searchCtrl,
                     hintText: l10n.desktopContactsSearchHint,
                     prefixIcon: FluentIcons.search_24_regular,
-                    onChanged: (v) => setState(() => _query = v),
+                    onChanged: (v) {
+                      setState(() => _query = v);
+                      _scheduleGlobalSearch();
+                    },
                   ),
                 ),
                 const SizedBox(width: DSpace.s),
@@ -383,6 +538,22 @@ class _DesktopContactsSectionState extends State<DesktopContactsSection> {
                             AlwaysStoppedAnimation(c.accentPrimary),
                       ),
                     ),
+                  )
+                : (_globalShown(filtered).isNotEmpty ||
+                      _globalLoading ||
+                      _globalError != null)
+                ? ListView(
+                    children: [
+                      for (final contact in filtered)
+                        _ContactRow(
+                          contact: contact,
+                          displayName: _displayName(contact),
+                          selected: _selectedId == contact.profileId,
+                          onTap: () =>
+                              setState(() => _selectedId = contact.profileId),
+                        ),
+                      _globalSection(c, _globalShown(filtered)),
+                    ],
                   )
                 : filtered.isEmpty
                     ? _EmptyList(
@@ -443,10 +614,15 @@ class _DesktopContactsSectionState extends State<DesktopContactsSection> {
             ),
           ),
           Expanded(
-            child: ListView.builder(
-              padding: const EdgeInsets.symmetric(
-                horizontal: DSpace.p5,
-                vertical: DSpace.xs,
+            child: Builder(
+              // Свой контекст — ниже рамки островов: отступ под них приходит
+              // через `MediaQuery.padding.bottom` (см. `DesktopNavFrame`).
+              builder: (context) => ListView.builder(
+              padding: EdgeInsets.fromLTRB(
+                DSpace.p5,
+                DSpace.xs,
+                DSpace.p5,
+                DSpace.xs + MediaQuery.paddingOf(context).bottom,
               ),
               itemCount: _contacts.length,
               itemBuilder: (ctx, i) {
@@ -459,6 +635,7 @@ class _DesktopContactsSectionState extends State<DesktopContactsSection> {
                   onTap: () => setState(() => _selectedId = contact.profileId),
                 );
               },
+            ),
             ),
           ),
         ],
@@ -723,6 +900,81 @@ class _EmptyList extends StatelessWidget {
                 onPressed: onAdd,
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Найденный по нику на сервере — строка с «Добавить» (или «в контактах»).
+class _GlobalHitRow extends StatelessWidget {
+  const _GlobalHitRow({
+    required this.hit,
+    required this.addLabel,
+    required this.adding,
+    required this.onAdd,
+    this.onOpen,
+  });
+
+  final UserLookupResult hit;
+  final String addLabel;
+  final bool adding;
+  final VoidCallback onAdd;
+  final VoidCallback? onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = DColors.of(context);
+    final nick = (hit.nickname ?? '').trim();
+    final title = nick.isEmpty ? hit.profileId : nick;
+    return HoverListener(
+      onTap: onOpen,
+      cursor: onOpen == null
+          ? SystemMouseCursors.basic
+          : SystemMouseCursors.click,
+      builder: (ctx, hovered, pressed) => Container(
+        margin: const EdgeInsets.symmetric(horizontal: DSpace.s, vertical: 1),
+        padding: const EdgeInsets.symmetric(horizontal: DSpace.s, vertical: 8),
+        decoration: BoxDecoration(
+          color: hovered && onOpen != null ? c.hover : Colors.transparent,
+          borderRadius: BorderRadius.circular(DRadii.md),
+        ),
+        child: Row(
+          children: [
+            Avatar(name: title, seed: hit.profileId, size: 40),
+            const SizedBox(width: DSpace.s),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: DType.bodyStrong.copyWith(color: c.textPrimary),
+                  ),
+                  Text(
+                    '@${hit.profileId}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: DType.caption.copyWith(color: c.textSecondary),
+                  ),
+                ],
+              ),
+            ),
+            if (hit.alreadyInContacts)
+              Icon(
+                FluentIcons.checkmark_circle_24_filled,
+                size: 18,
+                color: c.success,
+              )
+            else
+              DesktopButton(
+                label: addLabel,
+                size: DButtonSize.small,
+                onPressed: adding ? null : onAdd,
+              ),
           ],
         ),
       ),

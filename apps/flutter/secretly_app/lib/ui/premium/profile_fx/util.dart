@@ -289,34 +289,127 @@ String _fmtInt(int v) {
 /// дыма и чернил вызовов сотни в кадре. Спрайт печётся один раз на цвет, а
 /// дальше это одна текстура, растянутая под нужный радиус. Старые сцены
 /// остаются на `_glow` — их картинка не меняется.
-final Map<int, ui.Image> _glowSprites = <int, ui.Image>{};
+///
+/// 🔴 29.11.2026 (владелец: «фиолетовые фоны вокруг рамок профилей — в
+/// списке чатов и в чатах», два разных iPhone): спрайт больше НЕ рисуется
+/// видеокартой (`Picture.toImageSync`). Такая картинка, сделанная, пока iPhone
+/// не даёт приложению видеокарту, остаётся испорченной навсегда, и каждое
+/// свечение рамки рисовалось розово-фиолетовым квадратом. Сторож
+/// [GpuImageGuard] сбрасывал кеш только по событиям жизненного цикла — их
+/// хватало не всегда. Теперь спрайт — готовые пиксели, которые лишь
+/// загружаются в память видеокарты ([_PixelSprite]); пока загрузка не
+/// закончилась, свечение рисуется градиентом, как до спрайтов.
+final Map<int, _PixelSprite> _glowSprites = <int, _PixelSprite>{};
 
 bool _glowSpritesGuarded = false;
 
-ui.Image _glowSprite(Color col) {
+ui.Image? _glowSprite(Color col) {
   final key = col.toARGB32() | 0xFF000000;
   final cached = _glowSprites[key];
-  if (cached != null) return cached;
+  if (cached != null) return cached.image;
   if (!_glowSpritesGuarded) {
     _glowSpritesGuarded = true;
-    GpuImageGuard.register(_glowSprites.clear);
+    GpuImageGuard.register(() {
+      for (final s in _glowSprites.values) {
+        s.reset();
+      }
+      _glowSprites.clear();
+    });
   }
   if (_glowSprites.length > 64) {
     // Без dispose: спрайт может держать уже записанный кадр (23.11.2026).
+    for (final s in _glowSprites.values) {
+      s.reset();
+    }
     _glowSprites.clear();
   }
-  final base = Color(key);
-  final rec = ui.PictureRecorder();
-  final c = Canvas(rec);
-  const o = Offset(32, 32);
-  c.drawRect(
-      const Rect.fromLTWH(0, 0, 64, 64),
+  final sprite = _PixelSprite(64, 64, () => _glowSpritePixels(key));
+  _glowSprites[key] = sprite;
+  return sprite.image;
+}
+
+/// Пиксели свечения 64 × 64: радиальный спад 1 / 0.55 / 0 на 0 / 0.35 / 1,
+/// цвет [argb].
+///
+/// 🔴 RGBA8888 у [ui.decodeImageFromPixels] — с ПРЕДУМНОЖЕННОЙ альфой
+/// (`PixelFormat.rgba8888`: «Premultiplied alpha is used»): цвет каждого
+/// пикселя уже умножен на его прозрачность. 29.11.2026 (сборки 802–803)
+/// пиксели ушли с прямой альфой — прозрачные края несли полный цвет, и при
+/// сложении света каждое свечение рисовалось квадратом (дым, звёзды, рамки).
+@visibleForTesting
+Uint8List debugGlowSpritePixels(int argb) => _glowSpritePixels(argb);
+
+Uint8List _glowSpritePixels(int argb) {
+  final r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF;
+  final out = Uint8List(64 * 64 * 4);
+  for (var y = 0; y < 64; y++) {
+    for (var x = 0; x < 64; x++) {
+      final dx = (x + 0.5 - 32) / 32, dy = (y + 0.5 - 32) / 32;
+      final t = math.sqrt(dx * dx + dy * dy);
+      final a = t >= 1
+          ? 0.0
+          : t <= 0.35
+              ? 1 - 0.45 * (t / 0.35)
+              : 0.55 * (1 - (t - 0.35) / 0.65);
+      final i = (y * 64 + x) * 4;
+      out[i] = (r * a).round().clamp(0, 255);
+      out[i + 1] = (g * a).round().clamp(0, 255);
+      out[i + 2] = (b * a).round().clamp(0, 255);
+      out[i + 3] = (a * 255).round().clamp(0, 255);
+    }
+  }
+  return out;
+}
+
+/// Картинка из готовых пикселей (29.11.2026), а не из рисования видеокартой.
+/// Загрузка асинхронная: до готовности [image] — `null`, и вызывающий рисует
+/// без спрайта. [reset] — забыть картинку (не уничтожая: её может держать
+/// записанный кадр); загрузка, начатая до сброса, выбрасывается.
+class _PixelSprite {
+  _PixelSprite(this.width, this.height, this._pixels);
+
+  final int width;
+  final int height;
+  final Uint8List Function() _pixels;
+  ui.Image? _image;
+  bool _pending = false;
+  int _gen = 0;
+
+  ui.Image? get image {
+    final img = _image;
+    if (img != null) return img;
+    if (!_pending) {
+      _pending = true;
+      final gen = _gen;
+      ui.decodeImageFromPixels(_pixels(), width, height, ui.PixelFormat.rgba8888,
+          (decoded) {
+        if (gen != _gen) {
+          decoded.dispose();
+          return;
+        }
+        _pending = false;
+        _image = decoded;
+      });
+    }
+    return null;
+  }
+
+  void reset() {
+    _gen++;
+    _image = null;
+    _pending = false;
+  }
+}
+
+/// Свечение без спрайта — пока он загружается: тот же спад градиентом.
+void _glowNoSprite(Canvas c, Offset o, double r, Color col, double op, bool add) {
+  c.drawCircle(
+      o,
+      r,
       Paint()
+        ..blendMode = add ? BlendMode.plus : BlendMode.srcOver
         ..shader = ui.Gradient.radial(
-            o, 32, [_op(base, 1), _op(base, 0.55), _op(base, 0)], const [0.0, 0.35, 1.0]));
-  final img = rec.endRecording().toImageSync(64, 64);
-  _glowSprites[key] = img;
-  return img;
+            o, r, [_op(col, op), _op(col, op * 0.55), _op(col, 0)], const [0.0, 0.35, 1.0]));
 }
 
 const Rect _kGlowSrc = Rect.fromLTWH(0, 0, 64, 64);
@@ -329,11 +422,16 @@ void _glowS(Canvas c, Offset o, double r, Color col, double op, [bool add = fals
     op *= _dayGlowK;
     add = false;
   }
+  final sprite = _glowSprite(col);
+  if (sprite == null) {
+    _glowNoSprite(c, o, r, col, _clamp(op, 0, 1), add);
+    return;
+  }
   final p = Paint()
     ..color = Color.fromRGBO(0, 0, 0, _clamp(op, 0, 1))
     ..filterQuality = FilterQuality.low;
   if (add) p.blendMode = BlendMode.plus;
-  c.drawImageRect(_glowSprite(col), _kGlowSrc, Rect.fromCircle(center: o, radius: r), p);
+  c.drawImageRect(sprite, _kGlowSrc, Rect.fromCircle(center: o, radius: r), p);
 }
 
 /// Четырёхлучевой блик: крест из двух линий 0.9 длиной 2·[s] и точка 0.22·[s].

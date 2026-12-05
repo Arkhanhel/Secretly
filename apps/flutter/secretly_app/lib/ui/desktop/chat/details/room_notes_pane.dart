@@ -4,8 +4,8 @@
 import '../../../../l10n/app_localizations.dart';
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../design/tokens.dart';
 import '../../primitives/desktop_text_field.dart';
@@ -152,7 +152,7 @@ class _RoomNotesPaneState extends State<RoomNotesPane> {
     final note = Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(FluentIcons.lock_closed_16_regular, size: 14, color: c.textTertiary),
+        Icon(CupertinoIcons.lock, size: 14, color: c.textTertiary),
         const SizedBox(width: DSpace.p6),
         Expanded(
           child: Text(

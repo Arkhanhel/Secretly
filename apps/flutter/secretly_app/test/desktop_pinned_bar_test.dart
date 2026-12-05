@@ -23,34 +23,21 @@ void main() {
     'lib/ui/desktop/chat/chat_thread_panel.dart',
   ).readAsStringSync();
 
-  test('· островок: плёнка в 8 %, скругление и поля', () {
+  // 01.12.2026: плашка — остров стекла по макету «Desktop Islands», как
+  // шапка переписки; закреплённых — список, общий с телефоном.
+  test('· остров стекла: скругление 22, тень островов, без полосы', () {
     final i = panel.indexOf('class _PinnedBar');
     final body = panel.substring(i, (i + 2600).clamp(0, panel.length));
-    expect(body.contains('c.accentPrimary.withValues(alpha: 0.08)'), isTrue);
-    expect(body.contains('color: c.elevated,'), isFalse);
-    expect(body.contains('BorderRadius.circular(DRadii.lg)'), isTrue);
-    expect(
-      // 28.09.2026: край 12 и зазор 6 — у всех островков под шапкой.
-      body.contains('EdgeInsets.fromLTRB(12, 6, 12, 0)'),
-      isTrue,
-      reason: 'те же поля, что у островка созвона над ним',
-    );
-    // Полосы во всю ширину больше нет: нижняя черта ушла вместе с ней.
+    expect(body.contains('DesktopGlass('), isTrue);
+    expect(body.contains('radius: 22'), isTrue);
+    expect(body.contains('boxShadow: listIslandShadow(c)'), isTrue);
     expect(body.contains('border: Border(\n          bottom:'), isFalse);
   });
 
-  test('🔴 «1 из 2» и стрелки «следующее» нет: закреплённое ОДНО', () {
-    // В настройках комнаты лежит одно поле `pinned_message_event_id`, второго
-    // не бывает ни на телефоне, ни на сервере. Счётчик и стрелка из макета
-    // обещали бы список, которого нет.
-    final code = panel
-        .split('\n')
-        .where((l) => !l.trimLeft().startsWith('//'))
-        .join('\n');
-    expect(code.contains('из 2'), isFalse);
-    expect(code.contains('expand_more'), isFalse);
-    // Вместо стрелки — настоящее действие, и только тому, кому комната его
-    // позволяет.
+  test('🔴 закреплённых несколько — «N из M» и деления; открепить — по праву', () {
+    expect(panel.contains('l10n.desktopThreadPinnedOf('), isTrue);
+    expect(panel.contains('class _PinTicks'), isTrue);
+    // Открепить — только тому, кому это позволено.
     expect(panel.contains('tooltip: l10n.unpin'), isTrue);
     expect(panel.contains('if (onUnpin != null)'), isTrue);
   });
@@ -70,12 +57,11 @@ void main() {
     );
   });
 
-  test('🔴 подпись светлее заливки, а не тем же акцентом', () {
-    // Сам `accentPrimary` на своей же заливке в 8 % почти сливается с ней:
-    // это цвет для сплошного, а не для текста поверх собственной тени.
-    final i = panel.indexOf('l10n.desktopThreadPinned');
+  test('подпись — акцентом по стеклу, жирная и мелкая', () {
+    // Своей заливки у плашки больше нет: акцент читается на стекле.
+    final i = panel.indexOf('l10n.desktopThreadPinned,');
     final body = panel.substring(i, i + 420);
-    expect(body.contains('color: c.accentSoft'), isTrue);
+    expect(body.contains('color: c.accentPrimary'), isTrue);
     expect(body.contains('fontSize: 11.5'), isTrue);
     expect(body.contains('fontWeight: FontWeight.w700'), isTrue);
   });

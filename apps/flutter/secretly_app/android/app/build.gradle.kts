@@ -290,4 +290,13 @@ dependencies {
     // Нативное окно оценки Google Play (24.11.2026, app_review_prompt.dart).
     // Только Java/Kotlin, без .so — проверка 16 КБ не затронута.
     implementation("com.google.android.play:review:2.0.2")
+    // Умные правки на устройстве (Э4 «Студии текста», 29.11.2026): Gemini Nano
+    // через системный AICore, текст не уходит с телефона. Только Java/Kotlin,
+    // без .so — проверка 16 КБ не затронута. Нужен API 26: overrideLibrary в
+    // манифесте, вызовы — за SDK_INT (SmartEditChannel.kt).
+    implementation("com.google.mlkit:genai-proofreading:1.0.0-beta1")
+    implementation("com.google.mlkit:genai-rewriting:1.0.0-beta1")
+    // ListenableFuture ответов ML Kit: guava 33.5.0-android уже едет в сборке
+    // транзитивно (runtimeClasspath), здесь — только видимость для компиляции.
+    implementation("com.google.guava:guava:33.5.0-android")
 }

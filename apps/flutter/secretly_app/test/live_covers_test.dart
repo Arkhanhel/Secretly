@@ -175,7 +175,7 @@ void main() {
     // Слой обложки на экране профиля исторически стоял под запретом нажатий —
     // прежним сценам слушать было нечего. Живым есть.
     final src = File('lib/ui/profile_screen.dart').readAsStringSync();
-    final i = src.indexOf('height: collapsedButtonsTop + 66,');
+    final i = src.indexOf('height: collapsedButtonsTop + kProfileActionRowReserve,');
     expect(i, greaterThan(0));
     // Окно шире: над сценой теперь подсказка «Отпечатка ключа» (21.11.2026).
     final head = src.substring(i, i + 2200);

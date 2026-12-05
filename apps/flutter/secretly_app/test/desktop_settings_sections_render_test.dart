@@ -23,9 +23,10 @@ import 'package:secretly_app/ui/desktop/design/colors.dart';
 import 'package:secretly_app/ui/desktop/workspace/settings_workspace.dart';
 import 'package:secretly_app/ui/desktop/workspace/workspace_layout.dart';
 
-/// Разделов семнадцать. Число здесь стоит нарочно: если раздел добавят или
-/// уберут, тест это заметит и заставит подумать, а не молча проверит меньше.
-const int _kSections = 17;
+/// Разделов девятнадцать (01.12.2026: добавлены «Сеть» и «Поддержать
+/// Secretly»). Число здесь стоит нарочно: если раздел добавят или уберут,
+/// тест это заметит и заставит подумать, а не молча проверит меньше.
+const int _kSections = 19;
 
 void main() {
   testWidgets('🔴 каждый раздел настроек открывается без падения', (t) async {

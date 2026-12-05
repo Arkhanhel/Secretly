@@ -26,6 +26,7 @@ import 'push/push_wake_service.dart';
 import 'ui/network_settings_screen.dart'
     show importOfflineEnvelopeFileWithFeedback, isOfflineEnvelopeFileName;
 import 'ui/app_shell.dart';
+import 'ui/motion/island_hero.dart';
 import 'ui/motion/decoration_pacer.dart';
 import 'ui/scroll_feel.dart';
 import 'ui/motion/frame_stats.dart';
@@ -48,6 +49,7 @@ import 'security/secure_secrets.dart';
 import 'billing/billing_service.dart';
 import 'app/onboarding_state.dart';
 import 'app/platform_share_target.dart';
+import 'app/share_send_queue.dart';
 import 'calls/call_manager.dart';
 import 'diagnostics/diag_log.dart';
 import 'diagnostics/notif_tap_trail.dart';
@@ -74,19 +76,26 @@ import 'assets/on_demand_assets.dart';
 import 'transport/resilient_http_client.dart';
 import 'package:secretly_app/ui/apple_controls.dart';
 import 'package:secretly_app/diagnostics/heat_log.dart';
+import 'package:secretly_app/diagnostics/perf_autopilot.dart';
 import 'package:secretly_app/ui/icons/adaptive_icons.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Отметки этапов запуска (30.11.2026): звонок, принятый с заблокированного
+  // iPhone, 16 с не выходил в сеть, а где стоял Dart — по журналу не видно.
+  DiagLog.event('startup', 'main_enter');
   // М7: замер кадров — только в сборке с SECRETLY_FRAME_STATS=true.
   FrameStats.start();
   // Журнал нагрева — та же проверочная сборка (24.11.2026).
   HeatLog.start();
+  // Автопилот замеров (ТЗ PERF Э0) — та же проверочная сборка.
+  PerfAutopilot.start();
   // 🔴 Пространство профиля выбирается ПЕРВЫМ (Э2, код принуждения): до
   // первого обращения к настройкам, до пушей и до фоновых задач — префикс
   // настроек нельзя сменить после первого чтения. Если код принуждения не
   // настроен, шлюз молча входит в основное пространство.
   await SpaceGate.resolveAtStartup();
+  DiagLog.event('startup', 'space_ready');
   // Лицензии вшитых шрифтов — обе требуют, чтобы текст ехал вместе с
   // дистрибутивом. Flutter собирает экран лицензий только по пакетам из `pub`
   // и ассетов не видит, поэтому шрифты заявляются здесь. Вызов дешёвый:
@@ -182,10 +191,13 @@ Future<void> main() async {
     ThermalGuard.start();
     // Shaders are warmed even when the user has the switch off: flipping it on
     // must not cost a first-frame stall, and it is a no-op otherwise.
+    DiagLog.event('startup', 'glass_init_start');
     await LiquidGlassWidgets.initialize();
+    DiagLog.event('startup', 'glass_init_done');
   }
   // «Что нового 1.9» — только в настоящем запуске, не в тестах.
   WhatsNew19.enabledForThisRun = true;
+  DiagLog.event('startup', 'run_app');
   runApp(
     // Every island reads PanelPrefs.frostedEnabled at build time, so the whole
     // tree has to rebuild when it flips — otherwise screens already on the
@@ -591,9 +603,6 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     final cardTint = useGraphitePageSurfaces
         ? neutralSurfaceAccent
         : scheme.secondary;
-    final inputTint = useGraphitePageSurfaces
-        ? (isDark ? surfacePreset.darkPrimary : surfacePreset.lightPrimary)
-        : scheme.primary;
     final cardBg = isDark
         ? Color.alphaBlend(
             cardTint.withValues(alpha: useGraphitePageSurfaces ? 0.14 : 0.16),
@@ -609,14 +618,16 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                   ),
                   surface.withValues(alpha: 0.985),
                 ));
+    // 29.11.2026 (владелец: «голубые поля для ввода — ужас, убери везде»):
+    // фон полей нейтральный серый, без оттенка акцента — как в системе.
     final inputBg = isDark
         ? Color.alphaBlend(
-            inputTint.withValues(alpha: useGraphitePageSurfaces ? 0.11 : 0.13),
-            surfacePreset.darkSurface.withValues(alpha: 0.8),
+            Colors.white.withValues(alpha: 0.075),
+            surfacePreset.darkSurface,
           )
         : Color.alphaBlend(
-            inputTint.withValues(alpha: useGraphitePageSurfaces ? 0.04 : 0.045),
-            surface.withValues(alpha: 0.99),
+            Colors.black.withValues(alpha: 0.045),
+            surface,
           );
     final placeholderColor = isDark
         ? scheme.onSurfaceVariant.withValues(alpha: 0.82)
@@ -1093,8 +1104,10 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
 
   Future<void> _init() async {
     final generation = ++_startupGeneration;
+    DiagLog.event('startup', 'init_start', {'generation': generation});
     try {
       await _controller.init();
+      DiagLog.event('startup', 'init_controller_done');
       final onboardingDone = _isDesktopRuntime
           ? true
           : await isOnboardingComplete();
@@ -1186,6 +1199,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         unawaited(_maybeRunMobilePeerHistoryBootSync());
       }
     } catch (e) {
+      DiagLog.event('startup', 'init_error', {
+        'type': e.runtimeType.toString(),
+        'keychain_locked':
+            e.toString().contains('-25308') || e is DbPassphraseUnavailable,
+      });
       if (!mounted) return;
       // iOS/macOS Keychain locked (errSecInteractionNotAllowed, -25308): the app
       // was launched or woken while the device was still locked, so the secure
@@ -1484,6 +1502,13 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     }
     _lastHandledDeepLinkUri = uri;
     _lastHandledDeepLinkAtMs = nowMs;
+    // 02.12.2026: QR компьютера, наведённый камерой телефона
+    // (`links.secretlyapp.com/link-device#…`) — сразу подтверждение привязки.
+    final linkRaw = uri.toString();
+    if (DesktopLinkQrPayload.tryParse(linkRaw) != null) {
+      unawaited(_openDesktopLinkApproval(linkRaw));
+      return;
+    }
     final profileId = tryParseProfileShareUri(uri);
     if (profileId != null) {
       // Ссылка из QR профиля с ключом устройства после `#` — тот же путь, что
@@ -1667,6 +1692,25 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     }
   }
 
+  /// Подтверждение привязки ПК по ссылке из его QR. Под замком приложения,
+  /// как и добавление контакта по ссылке.
+  Future<void> _openDesktopLinkApproval(String raw) async {
+    final nav = CallManager.navigatorKey.currentState;
+    if (nav == null) return;
+    final context = nav.context;
+    final unlocked = await ensureSecurityScopeUnlocked(
+      context: context,
+      controller: _controller,
+      scope: SecurityLockScope.app,
+    );
+    if (!unlocked || !mounted || !context.mounted) return;
+    await openDesktopLinkApprovalIfDesktopQr(
+      context: context,
+      controller: _controller,
+      raw: raw,
+    );
+  }
+
   Future<void> _openProfileChat(String profileId) async {
     final nav = CallManager.navigatorKey.currentState;
     if (nav == null) return;
@@ -1696,10 +1740,21 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   }
 
   Future<void> _handleIncomingSharePayload(PlatformSharePayload payload) async {
-    if (!_ready || !mounted || payload.isEmpty) return;
+    if (!_ready || !mounted) return;
+    if (payload.isEmpty && payload.failedCount == 0) return;
     final nav = CallManager.navigatorKey.currentState;
     if (nav == null) return;
     final context = nav.context;
+    // Аудит 27.11.2026, п. 13: часть присланного система не отдала — человек
+    // узнаёт об этом, а не получает молча неполную пачку.
+    if (payload.failedCount > 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SecretlySnackBar(
+          content: Text(AppLocalizations.of(context)!.attachmentFileMissing),
+        ),
+      );
+      if (payload.isEmpty) return;
+    }
     final unlocked = await ensureSecurityScopeUnlocked(
       context: context,
       controller: _controller,
@@ -1729,6 +1784,20 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     await _sendIncomingSharePayload(payload, conversation);
   }
 
+  /// «Поделиться» в выбранный чат.
+  ///
+  /// 🔴 ТЗ остатка аудита, Т2.1 (п. 25; решение владельца 27.11.2026 — «как
+  /// скрепка»). Раньше окно «Отправка…» висело всю загрузку
+  /// (`sendAttachmentFiles` ждалась целиком), «Отправлено» появлялось только
+  /// после выхода из чата (`_openConvoById` ждёт `push`), а окно закрывалось
+  /// `pop()` ВЕРХНЕГО маршрута — им мог оказаться входящий звонок. Путь
+  /// минуя очередь не сжимал видео и не давал пузырей с ходом и
+  /// «Повторить».
+  ///
+  /// Теперь файлы ставятся в ту же фоновую очередь, что и из скрепки:
+  /// несколько снимков и роликов — альбомом, документы — каждый своим
+  /// пузырём, текст — подписью к первому. Чат открывается сразу и показывает
+  /// загрузку. Только текст — отправляется как сообщение.
   Future<void> _sendIncomingSharePayload(
     PlatformSharePayload payload,
     Conversation conversation,
@@ -1736,128 +1805,53 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     final nav = CallManager.navigatorKey.currentState;
     if (nav == null) return;
     final context = nav.context;
-    var dialogOpen = false;
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => SecretlyAlertDialog(
-          content: Row(
-            children: [
-              const SizedBox(
-                width: 22,
-                height: 22,
-                child: SecretlySpinner(strokeWidth: 2.4),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Text(
-                  wave1Text(
-                    context,
-                    ru: 'Отправка...',
-                    en: 'Sending...',
-                    uk: 'Надсилання...',
-                    es: 'Enviando...',
-                    pt: 'A enviar...',
-                    ptBr: 'Enviando...',
-                    fr: 'Envoi...',
-                    de: 'Senden...',
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-    dialogOpen = true;
-
+    final isGroup = conversation.convoId.startsWith('group:');
+    final targetId = isGroup
+        ? conversation.convoId
+        : (conversation.peerProfileId ?? conversation.convoId);
+    // Not payload.text: a file share often carries the file's own name as the
+    // subject, and posting it as a message put a separate bubble with the
+    // filename next to the image. meaningfulText drops a filename-only subject
+    // when files are present but keeps a real caption.
+    final text = payload.meaningfulText;
     try {
-      final isGroup = conversation.convoId.startsWith('group:');
-      // Not payload.text: a file share often carries the file's own name as the
-      // subject, and posting it as a message put a separate bubble with the
-      // filename next to the image. meaningfulText drops a filename-only subject
-      // when files are present but keeps a real caption.
-      final text = payload.meaningfulText;
-      if (payload.files.isNotEmpty) {
-        final requests = payload.files
-            .map(
-              (file) => AttachmentFileSendRequest(
-                filePath: file.path,
-                mime: file.resolvedMime,
-                // 🔴 ИМЯ ОТ СИСТЕМЫ ЗДЕСЬ ВЫБРАСЫВАЛОСЬ (14.08.2026).
-                //
-                // ЗАМЕР: `attachment_export_name has_filename=false` — файл,
-                // присланный владельцем, НЕ ИМЕЛ ИМЕНИ ВООБЩЕ, и потому уезжал
-                // дальше как `.bin`. Имя у нас было: система отдаёт его вместе
-                // с файлом, а мы клали в запрос только путь и тип.
-                //
-                // Запасной вариант «взять имя из пути» здесь не работает: путь
-                // у такого файла временный (`…/cache/share_…`), и имени в нём
-                // нет.
-                fileName: file.name,
-              ),
-            )
-            .toList(growable: false);
-        if (isGroup) {
-          await _controller.sendGroupAttachmentFiles(
-            groupId: conversation.convoId,
-            files: requests,
-          );
-        } else {
-          final peerProfileId =
-              conversation.peerProfileId ?? conversation.convoId;
-          await _controller.sendAttachmentFiles(
-            peerProfileId: peerProfileId,
-            files: requests,
-          );
+      if (payload.files.isEmpty) {
+        if (text != null && text.isNotEmpty) {
+          if (isGroup) {
+            await _controller.sendGroupMessage(
+              groupId: conversation.convoId,
+              text: text,
+            );
+          } else {
+            await _controller.sendMessage(peerProfileId: targetId, text: text);
+          }
         }
+        if (!mounted) return;
+        unawaited(_openConvoById(conversation.convoId));
+        return;
       }
-      if (text != null && text.isNotEmpty) {
-        if (isGroup) {
-          await _controller.sendGroupMessage(
-            groupId: conversation.convoId,
-            text: text,
-          );
-        } else {
-          final peerProfileId =
-              conversation.peerProfileId ?? conversation.convoId;
-          await _controller.sendMessage(
-            peerProfileId: peerProfileId,
-            text: text,
-          );
-        }
-      }
-      if (!mounted || !context.mounted) return;
-      if (dialogOpen && Navigator.of(context, rootNavigator: true).canPop()) {
-        Navigator.of(context, rootNavigator: true).pop();
-        dialogOpen = false;
-      }
-      await _openConvoById(conversation.convoId);
-      if (!mounted || !context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SecretlySnackBar(
-          content: Text(
-            wave1Text(
-              context,
-              ru: 'Отправлено',
-              en: 'Sent',
-              uk: 'Надіслано',
-              es: 'Enviado',
-              pt: 'Enviado',
-              ptBr: 'Enviado',
-              fr: 'Envoyé',
-              de: 'Gesendet',
-            ),
-          ),
-        ),
+      final queued = await enqueueSharedFilesForSend(
+        controller: _controller,
+        files: payload.files,
+        convoId: conversation.convoId,
+        targetId: targetId,
+        isGroup: isGroup,
+        caption: text ?? '',
       );
+      if (!mounted) return;
+      if (queued == 0) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SecretlySnackBar(
+              content: Text(AppLocalizations.of(context)!.attachmentFileMissing),
+            ),
+          );
+        }
+        return;
+      }
+      unawaited(_openConvoById(conversation.convoId));
     } catch (error) {
       if (!mounted || !context.mounted) return;
-      if (dialogOpen && Navigator.of(context, rootNavigator: true).canPop()) {
-        Navigator.of(context, rootNavigator: true).pop();
-        dialogOpen = false;
-      }
       ScaffoldMessenger.of(context).showSnackBar(
         SecretlySnackBar(
           content: Text(
@@ -1893,11 +1887,26 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     );
   }
 
+  /// ТЗ остатка аудита, Т2.3 (п. 26): номер последнего намерения открыть
+  /// чат. Два быстрых нажатия на разные уведомления гнались через свои
+  /// `await` (разблокировка, имя, проверка запроса) — открыться мог первый.
+  /// Теперь после каждого ожидания устаревшее намерение тихо снимается.
+  int _openConvoGeneration = 0;
+
   Future<void> _openConvoById(
     String convoId, {
     int attempt = 0,
     bool fromNotification = false,
+    int? generation,
   }) async {
+    final gen = generation ?? ++_openConvoGeneration;
+    bool superseded() {
+      if (gen == _openConvoGeneration) return false;
+      unawaited(NotifTapTrail.add('open_superseded', convoId));
+      return true;
+    }
+
+    if (superseded()) return;
     final nav = CallManager.navigatorKey.currentState;
     if (nav == null) {
       // 13.11.2026 (Т10): при холодном запуске с нажатия на уведомление
@@ -1912,6 +1921,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                 convoId,
                 attempt: attempt + 1,
                 fromNotification: fromNotification,
+                generation: gen,
               ),
             );
           }
@@ -1936,13 +1946,16 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         unawaited(NotifTapTrail.add('open_unlock_denied', convoId));
         return;
       }
+      if (superseded()) return;
     }
 
     // Resolve proper display name instead of raw convoId.
     final title = await _controller.resolveConvoTitle(normalizedConvoId);
+    if (superseded()) return;
 
     // Determine if this is a request that needs accept/block UX.
     final isRequest = await _controller.isContactRequest(normalizedConvoId);
+    if (superseded()) return;
     final isGroup = normalizedConvoId.startsWith('group:');
     final effectiveConvoId = isRequest && !convoId.startsWith('req:')
         ? 'req:$normalizedConvoId'
@@ -1958,9 +1971,14 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     // other when arriving via a notification or deep link. Back from the chat
     // then lands on the home list, not another chat underneath.
     nav.popUntil((route) => route.isFirst);
+    // 27.11.2026: и главный экран — на вкладку бесед, иначе «назад» из чата
+    // возвращал на ту вкладку, где человек был до сворачивания (Настройки,
+    // Звонки…), и чат выглядел открытым «поверх». Переход — тот же, что из
+    // списка чатов.
+    _controller.requestHomeConversationsTab(room: isGroup);
     unawaited(NotifTapTrail.add('open_push', convoId));
     await nav.push(
-      MaterialPageRoute<void>(
+      SecretlyPageRoute<void>(
         settings: RouteSettings(name: chatRouteName(effectiveConvoId)),
         builder: (_) => ChatScreen(
           controller: _controller,
@@ -2093,7 +2111,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           // Read-receipt scope (2026-07-18): lets a ChatScreen learn when it
           // becomes visible again after a pushed sub-screen is popped, so it
           // can mark-read only while genuinely on screen.
-          navigatorObservers: [chatRouteObserver],
+          // Острова шапок перетекают между страницами (iPhone, 04.12.2026).
+          navigatorObservers: [chatRouteObserver, IslandMorph.instance],
           locale: _controller.appLocaleOverride,
           onGenerateTitle: (context) =>
               AppLocalizations.of(context)?.appTitle ?? 'Secretly',

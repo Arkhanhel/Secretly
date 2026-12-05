@@ -46,13 +46,19 @@ void main() {
       // «Голос в текст» убран решением владельца 20.11.2026 — отдельно от
       // облегчённой сборки (kVoiceToTextEnabled).
       expect(kVoiceToTextEnabled, isFalse);
-      expect(kVoiceTranscriptionAvailable, isFalse);
+      expect(kVoiceDictationAvailable, isFalse);
+      // 29.11.2026: расшифровка голосовых возвращена (без диктовки).
+      expect(kVoiceTranscriptionAvailable, isTrue);
     });
 
     test('все три доступности — обратная сторона одного переключателя', () {
       expect(kVideoToolsAvailable, !kLiteBuild);
       expect(kTranslationAvailable, !kLiteBuild);
-      expect(kVoiceTranscriptionAvailable, !kLiteBuild && kVoiceToTextEnabled);
+      expect(
+        kVoiceTranscriptionAvailable,
+        !kLiteBuild && (kVoiceToTextEnabled || kVoiceMessageTranscriptionEnabled),
+      );
+      expect(kVoiceDictationAvailable, !kLiteBuild && kVoiceToTextEnabled);
     });
 
     test('порог сжатия видео в полной сборке остался 3 МБ', () {

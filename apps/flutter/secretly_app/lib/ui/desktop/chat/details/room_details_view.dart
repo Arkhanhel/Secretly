@@ -4,11 +4,11 @@
 import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/desktop_file_probe.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../../../app/app_controller.dart';
 import '../../../../rooms/room_call_state.dart'
@@ -650,7 +650,7 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
       sections.add(<CtxMenuItem>[
         CtxMenuItem(
           label: l10n.desktopRoomChangeRole,
-          icon: FluentIcons.shield_24_regular,
+          icon: CupertinoIcons.shield,
           onTap: () => unawaited(_pickRole(member, roles)),
         ),
       ]);
@@ -659,20 +659,20 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
       if (canTransfer)
         CtxMenuItem(
           label: l10n.desktopRoomTransfer,
-          icon: FluentIcons.key_24_regular,
+          icon: CupertinoIcons.lock,
           onTap: () => unawaited(_transferOwnership(member)),
         ),
       if (canBan)
         CtxMenuItem(
           label: l10n.desktopRoomBlockMember,
-          icon: FluentIcons.shield_dismiss_24_regular,
+          icon: CupertinoIcons.nosign,
           onTap: () => unawaited(_banMember(member)),
           isDanger: true,
         ),
       if (canRemove)
         CtxMenuItem(
           label: l10n.desktopRoomKick,
-          icon: FluentIcons.person_delete_24_regular,
+          icon: CupertinoIcons.person_badge_minus,
           onTap: () => unawaited(_removeMember(member)),
           isDanger: true,
         ),
@@ -1342,19 +1342,19 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
           if (policy.canChangeGroupInfo)
             CtxMenuItem(
               label: l10n.desktopRoomEditTitle,
-              icon: FluentIcons.edit_24_regular,
+              icon: CupertinoIcons.pencil,
               onTap: _editRoom,
             ),
           if (policy.canManageSettings)
             CtxMenuItem(
               label: l10n.desktopRoomPermissionsMenu,
-              icon: FluentIcons.shield_keyhole_24_regular,
+              icon: CupertinoIcons.lock_shield,
               onTap: _editPermissions,
             ),
           if (policy.canManageInviteLinks)
             CtxMenuItem(
               label: l10n.desktopRoomInviteLinksMenu,
-              icon: FluentIcons.link_24_regular,
+              icon: CupertinoIcons.link,
               onTap: () => unawaited(_openInviteLinks()),
             ),
         ],
@@ -1362,18 +1362,18 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
         if (!demo && (policy?.canAddMembers ?? false))
           CtxMenuItem(
             label: l10n.desktopRoomAddMembers,
-            icon: FluentIcons.people_add_24_regular,
+            icon: CupertinoIcons.person_2,
             onTap: () => unawaited(_addMembers()),
           ),
         if (_canManageInvites)
           CtxMenuItem(
             label: l10n.desktopRoomInvite,
-            icon: FluentIcons.person_add_24_regular,
+            icon: CupertinoIcons.person_add,
             onTap: _invite,
           ),
         CtxMenuItem(
           label: l10n.desktopRoomCopyId,
-          icon: FluentIcons.copy_24_regular,
+          icon: CupertinoIcons.doc_on_doc,
           onTap: () {
             Clipboard.setData(ClipboardData(text: _groupId));
             _toast(l10n.desktopRoomIdCopied);
@@ -1389,15 +1389,15 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
         CtxMenuItem(
           label: _pinned ? l10n.desktopListRemoveFavourite : l10n.desktopListAddFavourite,
           icon: _pinned
-              ? FluentIcons.pin_off_24_regular
-              : FluentIcons.pin_24_regular,
+              ? CupertinoIcons.pin_slash
+              : CupertinoIcons.pin,
           onTap: _togglePinned,
         ),
         CtxMenuItem(
           label: _archived ? l10n.desktopRoomUnarchive : l10n.desktopListArchive,
           icon: _archived
-              ? FluentIcons.archive_arrow_back_24_regular
-              : FluentIcons.archive_24_regular,
+              ? CupertinoIcons.tray_arrow_up
+              : CupertinoIcons.archivebox,
           onTap: _toggleArchived,
         ),
       ],
@@ -1405,31 +1405,31 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
         if (!demo)
           CtxMenuItem(
             label: l10n.desktopRoomAuditLog,
-            icon: FluentIcons.history_24_regular,
+            icon: CupertinoIcons.clock,
             onTap: () => unawaited(_openAuditLog()),
           ),
         CtxMenuItem(
           // Подпись из общей локализации — те же слова, что на телефоне.
           label: reportAbuseMenuLabel(context),
-          icon: FluentIcons.warning_24_regular,
+          icon: CupertinoIcons.exclamationmark_triangle,
           onTap: _report,
         ),
         CtxMenuItem(
           label: l10n.clearHistory,
-          icon: FluentIcons.broom_24_regular,
+          icon: CupertinoIcons.clear,
           onTap: _clearHistory,
           isDanger: true,
         ),
         CtxMenuItem(
           label: l10n.desktopRoomLeaveRoom,
-          icon: FluentIcons.sign_out_24_regular,
+          icon: CupertinoIcons.square_arrow_right,
           onTap: _leaveRoom,
           isDanger: true,
         ),
         if (!demo && (policy?.isOwner ?? false))
           CtxMenuItem(
             label: l10n.desktopRoomDelete,
-            icon: FluentIcons.delete_24_regular,
+            icon: CupertinoIcons.trash,
             onTap: _deleteRoom,
             isDanger: true,
           ),
@@ -1560,19 +1560,19 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
                 items: [
                   DetailsActionItem(
                     icon: _muted
-                        ? FluentIcons.alert_off_24_regular
-                        : FluentIcons.alert_24_regular,
+                        ? CupertinoIcons.bell_slash
+                        : CupertinoIcons.bell,
                     label: _muted ? l10n.desktopChatsSoundOff : l10n.desktopRoomSound,
                     onPressed: _toggleMute,
                     active: _muted,
                   ),
                   DetailsActionItem(
-                    icon: FluentIcons.broom_24_regular,
+                    icon: CupertinoIcons.clear,
                     label: l10n.desktopChatsClear,
                     onPressed: _clearHistory,
                   ),
                   DetailsActionItem(
-                    icon: FluentIcons.sign_out_24_regular,
+                    icon: CupertinoIcons.square_arrow_right,
                     label: l10n.desktopCallLeave,
                     onPressed: _leaveRoom,
                     danger: true,
@@ -1637,7 +1637,7 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
               title: widget.topics.isEmpty
                   ? l10n.desktopRoomTopics
                   : l10n.desktopRoomTopicsCount(widget.topics.length + 1),
-              actionIcon: FluentIcons.add_24_regular,
+              actionIcon: CupertinoIcons.plus,
               actionTooltip: l10n.desktopChatsNewTopic,
               // У комнаты БЕЗ тем значка в заголовке нет: там внизу стоит
               // строка со словами «Новая тема», и два входа в одно действие
@@ -1679,7 +1679,7 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
               title: l10n.desktopRoomDescription,
               children: [
                 DetailsInfoRow(
-                  icon: FluentIcons.info_24_regular,
+                  icon: CupertinoIcons.info_circle,
                   label: l10n.desktopRoomDescription,
                   value: description,
                   multiline: true,
@@ -1709,7 +1709,7 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
             title: l10n.desktopRoomInformation,
             children: [
               DetailsInfoRow(
-                icon: FluentIcons.people_24_regular,
+                icon: CupertinoIcons.person_3,
                 label: l10n.desktopRoomTabMembers,
                 value: memberText,
               ),
@@ -1717,14 +1717,14 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
                 // Ведущий значок называет, ЧТО это за строка, а не что с ней
                 // делать: «копировать» теперь рисуется справа само, и два
                 // одинаковых значка в одной строке читались бы как ошибка.
-                icon: FluentIcons.people_team_24_regular,
+                icon: CupertinoIcons.person_3,
                 label: l10n.desktopRoomId,
                 value: _groupId,
                 copyValue: _groupId,
               ),
               if (inviteUrl != null && inviteUrl.isNotEmpty)
                 DetailsInfoRow(
-                  icon: FluentIcons.link_24_regular,
+                  icon: CupertinoIcons.link,
                   label: l10n.desktopRoomInviteLink,
                   // Показываем узнаваемое начало, копируем ссылку целиком:
                   // см. [DetailsInfoRow.shortUrl]. Полная ссылка занимала в
@@ -1739,14 +1739,14 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
             title: l10n.contactDetailsChat,
             children: [
               DetailsToggleRow(
-                icon: FluentIcons.pin_24_regular,
+                icon: CupertinoIcons.pin,
                 label: l10n.desktopListAddFavourite,
                 subtitle: l10n.desktopRoomFavouriteHint,
                 value: _pinned,
                 onChanged: (_) => _togglePinned(),
               ),
               DetailsToggleRow(
-                icon: FluentIcons.archive_24_regular,
+                icon: CupertinoIcons.archivebox,
                 label: l10n.desktopListArchive,
                 subtitle: l10n.desktopRoomArchiveHint,
                 value: _archived,
@@ -1757,7 +1757,7 @@ class _RoomDetailsViewState extends State<RoomDetailsView> {
               // остальные видят значение, переключатель у них неактивен.
               if (_disappearVisible)
                 DetailsToggleRow(
-                  icon: FluentIcons.timer_24_filled,
+                  icon: CupertinoIcons.timer_fill,
                   label: l10n.disappearingTitle,
                   subtitle: (_disappearSeconds ?? 0) > 0
                       ? l10n.disappearingSubtitleOn(
@@ -2056,7 +2056,7 @@ class _MembersSectionState extends State<_MembersSection> {
           child: Row(
             children: [
               Icon(
-                FluentIcons.people_team_24_regular,
+                CupertinoIcons.person_3,
                 size: 18,
                 color: c.textSecondary,
               ),
@@ -2138,7 +2138,7 @@ class _SearchField extends StatelessWidget {
             hintText: l10n.desktopRoomSearchMember,
             hintStyle: DType.body.copyWith(color: c.textSecondary),
             prefixIcon: Icon(
-              FluentIcons.search_24_regular,
+              CupertinoIcons.search,
               size: 18,
               color: c.textSecondary,
             ),
@@ -2160,7 +2160,7 @@ class _SearchField extends StatelessWidget {
                   ),
                   tooltip: l10n.desktopChatsClear,
                   icon: Icon(
-                    FluentIcons.dismiss_circle_24_regular,
+                    CupertinoIcons.xmark_circle,
                     color: c.textSecondary,
                   ),
                   onPressed: controller.clear,
@@ -2308,7 +2308,7 @@ class _MemberRow extends StatelessWidget {
               if (call != null) ...[
                 if (call!.screenShareEnabled) ...[
                   Icon(
-                    FluentIcons.share_screen_start_24_filled,
+                    CupertinoIcons.rectangle_on_rectangle,
                     size: 15,
                     color: c.success,
                   ),
@@ -2316,10 +2316,10 @@ class _MemberRow extends StatelessWidget {
                 ],
                 DMorphIcon(
                   call!.deafened
-                      ? FluentIcons.speaker_off_24_filled
+                      ? CupertinoIcons.speaker_slash_fill
                       : (call!.muted
-                            ? FluentIcons.mic_off_24_filled
-                            : FluentIcons.mic_24_filled),
+                            ? CupertinoIcons.mic_slash_fill
+                            : CupertinoIcons.mic_fill),
                   size: 15,
                   // Выключенный себе звук тревожит, выключенный микрофон —
                   // нет: красим отказ слышать, как и в окне созвона.
@@ -2385,7 +2385,7 @@ class _MemberMenuButton extends StatelessWidget {
               borderRadius: BorderRadius.circular(DRadii.sm),
             ),
             child: Icon(
-              FluentIcons.more_vertical_24_regular,
+              CupertinoIcons.ellipsis_vertical,
               size: 16,
               color: c.textSecondary,
             ),
@@ -2564,7 +2564,7 @@ class _CreateTopicRow extends StatelessWidget {
         color: hovered ? c.hover : Colors.transparent,
         child: Row(
           children: [
-            Icon(FluentIcons.add_24_regular, size: 15, color: c.accentPrimary),
+            Icon(CupertinoIcons.plus, size: 15, color: c.accentPrimary),
             const SizedBox(width: DSpace.s),
             Text(
               l10n.desktopChatsNewTopic,
@@ -2634,7 +2634,7 @@ class _TopicRow extends StatelessWidget {
             // ◆ Знак, потом «#» — тот же порядок, что в полосе тем и на
             // телефоне. Решётка стоит ВСЕГДА: она говорит «это ветка».
             Icon(
-              markIcon ?? FluentIcons.chat_24_regular,
+              markIcon ?? CupertinoIcons.chat_bubble_2,
               size: 17,
               color:
                   markColor ??

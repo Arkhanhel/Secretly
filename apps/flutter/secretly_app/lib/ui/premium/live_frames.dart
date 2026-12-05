@@ -24,6 +24,7 @@
 // него. Значит холст рамки шире квадрата примерно в полтора раза и СОЗНАТЕЛЬНО
 // вылезает за него: там живут уши, руки и ноты. `CustomPaint` не обрезает,
 // `FramedAvatar` складывает слои с `Clip.none` — рисунок доходит целиком.
+import 'package:secretly_app/perf/perf_switches.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -594,7 +595,7 @@ class _LiveFrameViewState extends State<LiveFrameView>
   @override
   Widget build(BuildContext context) {
     final sim = _sim;
-    if (sim == null) return const SizedBox.shrink();
+    if (sim == null || PerfOverrides.noFrames) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
     final palette = FramePalette(
       ThemeData.estimateBrightnessForColor(scheme.surface) == Brightness.dark,

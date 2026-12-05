@@ -222,6 +222,9 @@ class _AnimatedAvatarFrameState extends State<AnimatedAvatarFrame> with PacedTic
 
   @override
   Widget build(BuildContext context) {
+    if (PerfOverrides.noFrames) {
+      return SizedBox.square(dimension: widget.size, child: Center(child: widget.child));
+    }
     final theme = Theme.of(context);
     final pal = FramePalette(theme.brightness == Brightness.dark, widget.gapColor ?? theme.scaffoldBackgroundColor);
     final s = _sim;

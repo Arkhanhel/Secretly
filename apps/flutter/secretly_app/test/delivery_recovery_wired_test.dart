@@ -119,11 +119,32 @@ void main() {
   test('🔴 исчерпанный бюджет делает недоставку ВИДИМОЙ', () {
     final idx = controller.indexOf("'resend_budget_spent'");
     expect(idx, greaterThan(0));
-    final block = controller.substring(idx, idx + 900);
+    final block = controller.substring(idx, idx + 3200);
     expect(
       block.contains('eventMarkFailedIfStillSent('),
       isTrue,
       reason: 'вечная одна галочка обязана перестать выглядеть как «отправлено»',
     );
+  });
+
+  test('🔴 пока реле держит письмо — не красная (30.11.2026, как у Telegram)', () {
+    final idx = controller.indexOf("'resend_budget_spent'");
+    final block = controller.substring(idx, idx + 3200);
+    final ask = block.indexOf('await _relayHeldCopiesOfEvent(');
+    final skip = block.indexOf('if (held != 0) {');
+    final mark = block.indexOf('eventMarkFailedIfStillSent(');
+    expect(ask, greaterThan(0), reason: 'перед красной — спросить реле');
+    expect(skip, greaterThan(ask));
+    expect(mark, greaterThan(skip),
+        reason: 'красная — только если реле прямо ответило «у меня нет»');
+    expect(block.substring(skip, mark).contains('continue;'), isTrue);
+    // Спрашиваем про копии ИМЕННО этого события этому устройству.
+    final helper = controller.substring(
+      controller.indexOf('Future<int?> _relayHeldCopiesOfEvent('),
+      controller.indexOf('/// Н-14: сколько наших неподтверждённых'),
+    );
+    expect(helper.contains('db.outboxListForEventRef(eventId)'), isTrue);
+    expect(helper.contains('!= deviceId'), isTrue);
+    expect(helper.contains('relay.pendingCheck('), isTrue);
   });
 }

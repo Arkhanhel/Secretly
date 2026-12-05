@@ -345,6 +345,9 @@ class AppLocalizationsPt extends AppLocalizations {
   String get callStatusCalling => 'Chamando...';
 
   @override
+  String get callStatusRingingRemote => 'A tocar…';
+
+  @override
   String get callStatusIncoming => 'Recebendo...';
 
   @override
@@ -1439,6 +1442,9 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get callRecordCanceled => 'Chamada cancelada';
+
+  @override
+  String get callRecordNoAnswer => 'Sem resposta';
 
   @override
   String get callRecordOngoing => 'Chamada em curso';
@@ -5549,6 +5555,78 @@ class AppLocalizationsPt extends AppLocalizations {
   String get desktopMediaCancelSend => 'Cancelar o envio';
 
   @override
+  String get desktopMenuRetrySend => 'Tentar enviar novamente';
+
+  @override
+  String get desktopVoiceNotSent => 'Mensagem de voz não enviada';
+
+  @override
+  String get desktopContactsGlobalSearch => 'Pesquisa global';
+
+  @override
+  String get desktopSettingsNetworkSubtitle => 'Proxy, Tor e rotas alternativas para os servidores';
+
+  @override
+  String get desktopSettingsNetworkKeywords => 'rede, proxy, socks, tor, orbot, vpn, bloqueio, espelho, sem internet, ligação';
+
+  @override
+  String get desktopNetworkOpen => 'Configurar a rede…';
+
+  @override
+  String get desktopProxyLinkTitle => 'Usar este proxy?';
+
+  @override
+  String desktopProxyLinkBody(String host) {
+    return 'Quando os servidores do Secretly não estiverem acessíveis diretamente, a app passará por $host. O dono do proxy não vê o conteúdo, mas vê que usa o Secretly.';
+  }
+
+  @override
+  String get desktopProxyLinkUse => 'Usar';
+
+  @override
+  String get desktopCallsFilterMissed => 'Perdidas';
+
+  @override
+  String desktopChatsMissedCalls(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count chamadas perdidas',
+      one: '$count chamada perdida',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopOwnDeviceRemoved => 'Este dispositivo foi desligado da sua conta. Novas mensagens já não chegam aqui. As conversas no dispositivo foram mantidas.';
+
+  @override
+  String get desktopThreadMessageGone => 'Mensagem não encontrada — pode ter sido apagada';
+
+  @override
+  String desktopThreadPinnedOf(int index, int total) {
+    return 'Fixada $index de $total';
+  }
+
+  @override
+  String get desktopSendSpoilerOn => 'Ocultar com spoiler';
+
+  @override
+  String get desktopSendSpoilerOff => 'Remover spoiler';
+
+  @override
+  String get desktopSendViewOnceOn => 'Visualização única';
+
+  @override
+  String get desktopSendViewOnceOff => 'Visualização normal';
+
+  @override
+  String get desktopSendCaptionAbove => 'Legenda acima do conteúdo';
+
+  @override
+  String get desktopSendCaptionBelow => 'Legenda abaixo do conteúdo';
+
+  @override
   String get desktopMediaSending => 'A enviar…';
 
   @override
@@ -5941,6 +6019,11 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get desktopSyncSyncing => 'A sincronizar…';
+
+  @override
+  String desktopSyncLoadingMessages(int count) {
+    return 'A carregar mensagens · $count';
+  }
 
   @override
   String get desktopSyncReconnecting => 'A reconectar…';
@@ -9684,6 +9767,41 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get meToolArrow => 'Seta';
+
+  @override
+  String get desktopMenuCopyImage => 'Copiar imagem';
+
+  @override
+  String get desktopMenuCopyFile => 'Copiar ficheiro';
+
+  @override
+  String get desktopImageCopied => 'Imagem copiada';
+
+  @override
+  String desktopFilesCopied(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count ficheiros copiados',
+      one: 'Ficheiro copiado',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopCopyMediaFailed => 'Não foi possível copiar';
+
+  @override
+  String get desktopDropFilesTitle => 'Enviar sem compressão';
+
+  @override
+  String get desktopDropFilesHint => 'Como ficheiros, na qualidade original';
+
+  @override
+  String get desktopDropQuickTitle => 'Enviar rapidamente';
+
+  @override
+  String get desktopDropQuickHint => 'Fotos e vídeos, comprimidos';
 }
 
 /// The translations for Portuguese, as used in Brazil (`pt_BR`).
@@ -10025,6 +10143,9 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
 
   @override
   String get callStatusCalling => 'Chamando...';
+
+  @override
+  String get callStatusRingingRemote => 'Tocando…';
 
   @override
   String get callStatusIncoming => 'Recebendo...';
@@ -11121,6 +11242,9 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
 
   @override
   String get callRecordCanceled => 'Chamada cancelada';
+
+  @override
+  String get callRecordNoAnswer => 'Sem resposta';
 
   @override
   String get callRecordOngoing => 'Chamada em andamento';
@@ -15231,6 +15355,78 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
   String get desktopMediaCancelSend => 'Cancelar o envio';
 
   @override
+  String get desktopMenuRetrySend => 'Tentar enviar novamente';
+
+  @override
+  String get desktopVoiceNotSent => 'Mensagem de voz não enviada';
+
+  @override
+  String get desktopContactsGlobalSearch => 'Pesquisa global';
+
+  @override
+  String get desktopSettingsNetworkSubtitle => 'Proxy, Tor e rotas alternativas para os servidores';
+
+  @override
+  String get desktopSettingsNetworkKeywords => 'rede, proxy, socks, tor, orbot, vpn, bloqueio, espelho, sem internet, conexão';
+
+  @override
+  String get desktopNetworkOpen => 'Configurar a rede…';
+
+  @override
+  String get desktopProxyLinkTitle => 'Usar este proxy?';
+
+  @override
+  String desktopProxyLinkBody(String host) {
+    return 'Quando os servidores do Secretly não estiverem acessíveis diretamente, o app vai passar por $host. O dono do proxy não vê o conteúdo, mas vê que você usa o Secretly.';
+  }
+
+  @override
+  String get desktopProxyLinkUse => 'Usar';
+
+  @override
+  String get desktopCallsFilterMissed => 'Perdidas';
+
+  @override
+  String desktopChatsMissedCalls(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count chamadas perdidas',
+      one: '$count chamada perdida',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopOwnDeviceRemoved => 'Este dispositivo foi desconectado da sua conta. Novas mensagens não chegam mais aqui. As conversas no dispositivo foram mantidas.';
+
+  @override
+  String get desktopThreadMessageGone => 'Mensagem não encontrada — pode ter sido excluída';
+
+  @override
+  String desktopThreadPinnedOf(int index, int total) {
+    return 'Fixada $index de $total';
+  }
+
+  @override
+  String get desktopSendSpoilerOn => 'Ocultar com spoiler';
+
+  @override
+  String get desktopSendSpoilerOff => 'Remover spoiler';
+
+  @override
+  String get desktopSendViewOnceOn => 'Visualização única';
+
+  @override
+  String get desktopSendViewOnceOff => 'Visualização normal';
+
+  @override
+  String get desktopSendCaptionAbove => 'Legenda acima do conteúdo';
+
+  @override
+  String get desktopSendCaptionBelow => 'Legenda abaixo do conteúdo';
+
+  @override
   String get desktopMediaSending => 'Enviando…';
 
   @override
@@ -15623,6 +15819,11 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
 
   @override
   String get desktopSyncSyncing => 'A sincronizar…';
+
+  @override
+  String desktopSyncLoadingMessages(int count) {
+    return 'Carregando mensagens · $count';
+  }
 
   @override
   String get desktopSyncReconnecting => 'A reconectar…';
@@ -19366,4 +19567,39 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
 
   @override
   String get meToolArrow => 'Seta';
+
+  @override
+  String get desktopMenuCopyImage => 'Copiar imagem';
+
+  @override
+  String get desktopMenuCopyFile => 'Copiar arquivo';
+
+  @override
+  String get desktopImageCopied => 'Imagem copiada';
+
+  @override
+  String desktopFilesCopied(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count arquivos copiados',
+      one: 'Arquivo copiado',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopCopyMediaFailed => 'Não foi possível copiar';
+
+  @override
+  String get desktopDropFilesTitle => 'Enviar sem compressão';
+
+  @override
+  String get desktopDropFilesHint => 'Como arquivos, na qualidade original';
+
+  @override
+  String get desktopDropQuickTitle => 'Enviar rapidamente';
+
+  @override
+  String get desktopDropQuickHint => 'Fotos e vídeos, comprimidos';
 }

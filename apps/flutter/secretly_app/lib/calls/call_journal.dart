@@ -83,6 +83,8 @@ class CallRecordDraft {
     required this.endReason,
     this.failureCode,
     required this.qualitySummary,
+    this.answered,
+    this.remoteBusy = false,
   });
 
   final String callId;
@@ -101,6 +103,12 @@ class CallRecordDraft {
   final CallFailureCode? failureCode;
   final CallQualitySummary? qualitySummary;
 
+  /// На звонок ответили; `null` — неизвестно (см. [callRecordResultFromEndReason]).
+  final bool? answered;
+
+  /// Собеседник отказал, потому что уже разговаривал.
+  final bool remoteBusy;
+
   bool get didConnect => connectedAtMs != null && connectedAtMs! > 0;
 
   int get durationMs {
@@ -113,6 +121,8 @@ class CallRecordDraft {
     reason: endReason,
     didConnect: didConnect,
     direction: direction,
+    answered: answered,
+    remoteBusy: remoteBusy,
   );
 
   CallJournalEntry toJournalEntry({

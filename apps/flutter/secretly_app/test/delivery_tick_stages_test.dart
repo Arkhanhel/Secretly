@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:secretly_app/messages/message_delivery_state.dart';
 import 'package:secretly_app/ui/chat_screen.dart';
@@ -101,6 +102,33 @@ void main() {
         reason: 'состояние приходит из базы и из сети — нормализация обязана '
             'работать так же, как в остальном коде',
       );
+    });
+  });
+
+  group('«прочитано» — цветом (28.11.2026)', () {
+    double contrast(Color a, Color b) {
+      final la = a.computeLuminance(), lb = b.computeLuminance();
+      final hi = la > lb ? la : lb, lo = la > lb ? lb : la;
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    test('цвет не совпадает с текстом пузыря и виден на его фоне', () {
+      // Светлый текст — пузырь тёмный/цветной (акцент тем: синий, фиолет).
+      for (final bubble in const [Color(0xFF3B5BDB), Color(0xFF7C3AED), Color(0xFF2B5278)]) {
+        final c = chatReadTickColor(Colors.white);
+        expect(c, isNot(Colors.white));
+        expect(contrast(c, bubble), greaterThan(2.5), reason: '$bubble');
+      }
+      // Тёмный текст — пузырь светлый.
+      for (final bubble in const [Color(0xFFEFFDDE), Color(0xFFE3F2FD), Color(0xFFFFFFFF)]) {
+        final c = chatReadTickColor(const Color(0xFF111111));
+        expect(contrast(c, bubble), greaterThan(3), reason: '$bubble');
+      }
+    });
+
+    test('отправлено и доставлено — как были (бледные)', () {
+      expect(chatDeliveryTickStyle(MessageLocalState.sent)?.alpha, 0.55);
+      expect(chatDeliveryTickStyle(MessageLocalState.delivered)?.alpha, 0.55);
     });
   });
 }

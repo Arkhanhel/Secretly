@@ -105,12 +105,17 @@ void main() {
     test('и доходит до ОБОИХ вызовов — личного чата и комнаты', () {
       final i = section.indexOf('Future<void> _send(DesktopComposerSubmission');
       expect(i, greaterThan(0));
-      final body = section.substring(i, i + 3400);
+      // До конца метода (01.12.2026 он вырос: возврат текста в поле).
+      final body = section.substring(
+        i,
+        section.indexOf('Future<void> _retrySend(', i),
+      );
+      // Личный чат, комната и повтор после «Отправить всё равно».
       expect(
         RegExp(r'scheduledAtMs: submission\.scheduledAtMs')
             .allMatches(body)
             .length,
-        2,
+        greaterThanOrEqualTo(2),
         reason: 'в комнату отложить было бы нельзя',
       );
     });

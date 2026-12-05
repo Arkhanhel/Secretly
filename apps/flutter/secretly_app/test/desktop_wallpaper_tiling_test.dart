@@ -352,9 +352,9 @@ void main() {
       expect(mask.loads, 1);
     });
 
-    testWidgets('телефон как был: маска по ширине экрана', (t) async {
-      // Закреплено, что ветка телефона не тронута: без раскладки маска, как и
-      // раньше, декодируется по ширине экрана и перечитывается при повороте.
+    testWidgets('плитка узора не декодируется заново при повороте', (t) async {
+      // 29.11.2026: узор — бесшовная плитка 616 pt; от размера экрана она не
+      // зависит — поворот её не перечитывает (только смена плотности).
       imageCache.clear();
       t.view.devicePixelRatio = 1;
       addTearDown(t.view.resetPhysicalSize);
@@ -370,7 +370,7 @@ void main() {
       await t.pump();
       expect(mask.loads, 1);
       await resizeTo(t, const Size(800, 400));
-      expect(mask.loads, 2);
+      expect(mask.loads, 1);
     });
   });
 
@@ -806,24 +806,13 @@ void main() {
   // Последней: подмена пары — общее состояние на весь файл.
   test('🔴 стандартные обои: телефон — как был, ПК — «Небо» и «Графит» (05.10)',
       () {
-    expect(
-      themeStandardChatWallpaperId(darkMode: false),
-      encodeAssetChatWallpaperId(kLightThemeStandardChatWallpaperAssetPath),
-      reason: 'без подмены — телефонная пара',
-    );
-    expect(
-      themeStandardChatWallpaperId(darkMode: true),
-      encodeAssetChatWallpaperId(kDarkThemeStandardChatWallpaperAssetPath),
-    );
+    // 29.11.2026: стандарт — живые «Океан» и на телефоне, и на ПК, в обеих
+    // темах. Пара картинок ПК остаётся парой для тех, кто выбрал картинку.
+    expect(themeStandardChatWallpaperId(darkMode: false), 'anim:ocean');
+    expect(themeStandardChatWallpaperId(darkMode: true), 'anim:ocean');
     installDesktopStandardChatWallpapers();
-    expect(
-      themeStandardChatWallpaperId(darkMode: false),
-      encodeAssetChatWallpaperId(kDesktopLightStandardChatWallpaperAssetPath),
-    );
-    expect(
-      themeStandardChatWallpaperId(darkMode: true),
-      encodeAssetChatWallpaperId(kDesktopDarkStandardChatWallpaperAssetPath),
-    );
+    expect(themeStandardChatWallpaperId(darkMode: false), 'anim:ocean');
+    expect(themeStandardChatWallpaperId(darkMode: true), 'anim:ocean');
     // Пара стандартных — пара и при смене темы: конфликта цветов нет.
     expect(
       desktopThemedChatWallpaperAssetPath(

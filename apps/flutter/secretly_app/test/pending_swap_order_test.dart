@@ -18,6 +18,7 @@ import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:secretly_app/app/app_controller.dart';
+import 'package:secretly_app/app/client2_flags.dart';
 import 'package:secretly_app/app/pending_attachment_upload.dart';
 import 'package:secretly_app/crypto/dart_crypto_provider.dart';
 import 'package:secretly_app/media/image_header_dims.dart';
@@ -267,5 +268,49 @@ void main() {
       final row = rows.firstWhere((r) => r.$1 == items[i].payloadEventId);
       expect(items[i].sentBlobId, row.$2.blobId);
     }
+  });
+
+  // ТЗ остатка аудита, Т2.5 + Т3.1 под долями: номер, выданный заранее,
+  // и есть номер сообщения; альбом пишется целиком, по порядку.
+  test('доли durable_uploads + album_pipeline: номера заранее = номера строк', () async {
+    final owner = await _Owner.open();
+    owner.controller.client2FlagsForTesting = const Client2Flags({
+      Client2Feature.durableUploads: 100,
+      Client2Feature.albumPipeline: 100,
+    });
+    final items = <PendingPhotoUpload>[
+      for (var i = 0; i < 3; i++)
+        PendingPhotoUpload(
+          id: 'b$i',
+          filePath: (File('${tempDir.path}/album_b$i.png')
+                ..writeAsBytesSync(await _png(30 + i, 20)))
+              .path,
+          mime: 'image/png',
+          caption: '',
+          totalBytes: 100,
+          mediaGroupId: 'g2',
+        ),
+    ];
+    final album = PendingPhotoAlbumUpload(
+      id: 'album2',
+      items: items,
+      convoId: 'owner-1',
+      targetId: 'owner-1',
+    );
+    owner.controller.enqueuePhotoAlbumUpload(album);
+    for (final i in items) {
+      expect(i.presetEventId, isNotNull);
+    }
+    for (var i = 0; i < 1000; i++) {
+      if (!owner.controller.pendingPhotoAlbumUploadsFor('owner-1').contains(album)) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 2));
+    }
+    final rows = await owner.rows('owner-1');
+    expect(
+      rows.map((r) => r.$1).toSet(),
+      {for (final i in items) i.presetEventId},
+    );
   });
 }

@@ -217,6 +217,9 @@ class _BundledStickerLottieState extends State<BundledStickerLottie>
       renderCache: fps == null ? null : RenderCache.drawingCommands,
       onLoaded: (composition) {
         _ctrl.duration = composition.duration;
+        // Э3а: просить кадр экрана с частотой самой анимации («Pixel» —
+        // 12 к/с). Наборы на 60 к/с так и остаются на 60.
+        pacedTicker?.contentFps = fps ?? composition.frameRate.round();
         _loaded = true;
         _play(restart: true);
       },

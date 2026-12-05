@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 
 import '../../../app/pending_attachment_upload.dart';
+import '../../../models/e2e_payload_v1.dart' show AttachmentEventFlags;
 import '../chat/attachment_kinds.dart';
 import '../chat/media_albums.dart';
 import '../chat/message_bubble.dart';
@@ -47,7 +48,11 @@ Future<void> enqueueDesktopMediaSend({
   final isGroup = peerProfileId == null;
   final caption = result.caption.trim();
   var reply = replyToPayloadEventId;
-  final separate = caption.isNotEmpty && captionTravelsSeparately(groups);
+  // Одноразовое уходит без подписи — она идёт отдельным сообщением перед
+  // ним (как у телефона).
+  final separate =
+      caption.isNotEmpty &&
+      (result.viewOnce || captionTravelsSeparately(groups));
   if (separate) {
     await sendText(caption, reply);
     reply = null;
@@ -78,6 +83,13 @@ Future<void> enqueueDesktopMediaSend({
           // файла, а не снимок.
           filename: asMedia ? null : f.name,
           asFile: !asMedia,
+          // Признаки SendFlow — снимкам и роликам; «без звука» — всем.
+          flags: AttachmentEventFlags(
+            silent: result.silent,
+            spoiler: result.spoiler && asMedia && f.isVisual,
+            viewOnce: result.viewOnce && asMedia && f.isVisual,
+            captionAbove: result.captionAbove && asMedia && j == 0,
+          ),
         ),
       );
       final size = f.size;
@@ -161,7 +173,11 @@ List<MessageData> desktopUploadRows(
           time: timeLabel(batch.createdAtMs),
           timestampMs: batch.createdAtMs,
           isSelf: true,
-          delivery: DeliveryStatus.sending,
+          // Пачка в сбое — красная, с «Повторить / Отменить» в меню (как
+          // красное текстовое сообщение), а не вечный круг загрузки.
+          delivery: batch.failed
+              ? DeliveryStatus.failed
+              : DeliveryStatus.sending,
           mediaGroupId: batch.items.length > 1
               ? '$kUploadRowPrefix${batch.id}'
               : null,
@@ -189,7 +205,7 @@ List<MessageData> desktopUploadRows(
             musicArtist: hint?.musicArtist,
             thumbnail: decodeAttachmentThumb(hint?.thumbB64),
             sentAsFile: item.asFile,
-            uploadProgress: progress,
+            uploadProgress: batch.failed ? null : progress,
           ),
         ),
       );

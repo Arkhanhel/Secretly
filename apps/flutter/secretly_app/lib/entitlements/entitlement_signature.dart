@@ -21,6 +21,11 @@ import 'dart:convert';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import '../app/client2_flags.dart';
+import '../app/client3_flags.dart';
+import '../app/calls2_flags.dart';
+import '../app/heal1_flags.dart';
+import '../app/perf1_flags.dart';
 import 'entitlement_models.dart';
 
 /// The server's config-signing Ed25519 public key (base64 of the 32-byte
@@ -651,6 +656,110 @@ Future<bool> verifyMediaSignature(Map<String, dynamic> configResponse) async {
   );
 }
 
+/// Зеркало Rust `client2_signing_message` (v1), блок `client2` (доли
+/// исправлений по аудиту, 27.11.2026). Порядок полей — порядок
+/// [Client2Feature]. Заморожено: новое поле — только блоком `client3`.
+String client2SigningMessage({
+  required List<int> sharesInOrder,
+  required int issuedAtMs,
+}) {
+  return 'secretly-client2-v1|${sharesInOrder.join('|')}|$issuedAtMs';
+}
+
+Future<bool> verifyClient2Signature(Map<String, dynamic> configResponse) async {
+  final sig = (configResponse['client2_signature'] as String?) ?? '';
+  if (kConfigPublicKeyB64.isEmpty || sig.isEmpty) return false;
+  final payload = configResponse['client2'];
+  if (payload is! Map) return false;
+  final message = utf8.encode(
+    client2SigningMessage(
+      sharesInOrder: <int>[
+        for (final f in Client2Feature.values) _int(payload[f.key]),
+      ],
+      issuedAtMs: _int(payload['issued_at_ms']),
+    ),
+  );
+  return verifyConfigEd25519B64(signatureB64: sig, message: message);
+}
+
+/// Зеркало Rust `client3_signing_message` (v1), блок `client3` (доставка и
+/// сессии, 28.11.2026). Порядок полей — порядок [Client3Feature].
+/// Заморожено: новое поле — только блоком `client4`.
+String client3SigningMessage({
+  required List<int> sharesInOrder,
+  required int issuedAtMs,
+}) {
+  return 'secretly-client3-v1|${sharesInOrder.join('|')}|$issuedAtMs';
+}
+
+Future<bool> verifyClient3Signature(Map<String, dynamic> configResponse) async {
+  final sig = (configResponse['client3_signature'] as String?) ?? '';
+  if (kConfigPublicKeyB64.isEmpty || sig.isEmpty) return false;
+  final payload = configResponse['client3'];
+  if (payload is! Map) return false;
+  final message = utf8.encode(
+    client3SigningMessage(
+      sharesInOrder: <int>[
+        for (final f in Client3Feature.values) _int(payload[f.key]),
+      ],
+      issuedAtMs: _int(payload['issued_at_ms']),
+    ),
+  );
+  return verifyConfigEd25519B64(signatureB64: sig, message: message);
+}
+
+/// Зеркало Rust `heal1_signing_message` (v1), блок `heal1` (лишние сбросы
+/// сессии, 29.11.2026). Порядок полей — порядок [Heal1Feature].
+/// Заморожено: новое поле — только блоком `heal2`.
+String heal1SigningMessage({
+  required List<int> sharesInOrder,
+  required int issuedAtMs,
+}) {
+  return 'secretly-heal1-v1|${sharesInOrder.join('|')}|$issuedAtMs';
+}
+
+Future<bool> verifyHeal1Signature(Map<String, dynamic> configResponse) async {
+  final sig = (configResponse['heal1_signature'] as String?) ?? '';
+  if (kConfigPublicKeyB64.isEmpty || sig.isEmpty) return false;
+  final payload = configResponse['heal1'];
+  if (payload is! Map) return false;
+  final message = utf8.encode(
+    heal1SigningMessage(
+      sharesInOrder: <int>[
+        for (final f in Heal1Feature.values) _int(payload[f.key]),
+      ],
+      issuedAtMs: _int(payload['issued_at_ms']),
+    ),
+  );
+  return verifyConfigEd25519B64(signatureB64: sig, message: message);
+}
+
+/// Зеркало Rust `calls2_signing_message` (v1), блок `calls2` (исправления
+/// звонков, 30.11.2026). Порядок полей — порядок [Calls2Feature].
+/// Заморожено: новое поле — только блоком `calls3`.
+String calls2SigningMessage({
+  required List<int> sharesInOrder,
+  required int issuedAtMs,
+}) {
+  return 'secretly-calls2-v1|${sharesInOrder.join('|')}|$issuedAtMs';
+}
+
+Future<bool> verifyCalls2Signature(Map<String, dynamic> configResponse) async {
+  final sig = (configResponse['calls2_signature'] as String?) ?? '';
+  if (kConfigPublicKeyB64.isEmpty || sig.isEmpty) return false;
+  final payload = configResponse['calls2'];
+  if (payload is! Map) return false;
+  final message = utf8.encode(
+    calls2SigningMessage(
+      sharesInOrder: <int>[
+        for (final f in Calls2Feature.values) _int(payload[f.key]),
+      ],
+      issuedAtMs: _int(payload['issued_at_ms']),
+    ),
+  );
+  return verifyConfigEd25519B64(signatureB64: sig, message: message);
+}
+
 /// Зеркало Rust `stickers_signing_message` (v1), блок `stickers` (наборы
 /// стикеров, 14.11.2026). Заморожено: новое поле — только блоком `stickers2`.
 /// Логическое поле — как его печатает Rust: `true` / `false`.
@@ -906,4 +1015,30 @@ Future<bool> verifyTransportSignature(
     signatureB64: sig,
     message: message,
   );
+}
+
+/// Зеркало Rust `perf1_signing_message` (v1), блок `perf1` (скорость без
+/// визуальных потерь, 04.12.2026). Порядок полей — порядок [Perf1Feature].
+/// Заморожено: новое поле — только блоком `perf2`.
+String perf1SigningMessage({
+  required List<int> sharesInOrder,
+  required int issuedAtMs,
+}) {
+  return 'secretly-perf1-v1|${sharesInOrder.join('|')}|$issuedAtMs';
+}
+
+Future<bool> verifyPerf1Signature(Map<String, dynamic> configResponse) async {
+  final sig = (configResponse['perf1_signature'] as String?) ?? '';
+  if (kConfigPublicKeyB64.isEmpty || sig.isEmpty) return false;
+  final payload = configResponse['perf1'];
+  if (payload is! Map) return false;
+  final message = utf8.encode(
+    perf1SigningMessage(
+      sharesInOrder: <int>[
+        for (final f in Perf1Feature.values) _int(payload[f.key]),
+      ],
+      issuedAtMs: _int(payload['issued_at_ms']),
+    ),
+  );
+  return verifyConfigEd25519B64(signatureB64: sig, message: message);
 }

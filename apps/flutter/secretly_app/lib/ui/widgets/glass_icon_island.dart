@@ -3,6 +3,8 @@
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'package:flutter/material.dart';
 
+import '../motion/glass_touch.dart';
+import '../motion/press_feedback.dart';
 import 'frosted_header_island.dart';
 
 /// A neutral frosted-glass round icon button — the floating "island" control
@@ -31,18 +33,20 @@ class GlassIconIsland extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    Widget island = FrostedHeaderIsland(
-      radius: size / 2,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: SizedBox(
-          width: size,
-          height: size,
-          child: Icon(icon, size: iconSize, color: cs.onSurface),
-        ),
+    Widget button = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: Icon(icon, size: iconSize, color: cs.onSurface),
       ),
     );
+    // Движение v2: касание поднимает стеклянный круг (рост, блик, «желе»)
+    // через PressFeedback → GlassTouch острова. Вне v2 — как было, без
+    // отклика.
+    if (GlassTouch.active) button = PressFeedback(child: button);
+    Widget island = FrostedHeaderIsland(radius: size / 2, child: button);
     if (tooltip != null) {
       island = Tooltip(message: tooltip!, child: island);
     }

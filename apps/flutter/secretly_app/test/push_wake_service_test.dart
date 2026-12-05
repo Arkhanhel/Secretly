@@ -69,4 +69,27 @@ void main() {
     expect(openedConvoId, 'group:opened-room');
     expect(await PushWakeService.consumeOpenedConversationId(), isNull);
   });
+
+  test('03.12.2026: старое нажатие не открывает чат при следующем запуске', () async {
+    // Остаток от прежних сборок — без отметки времени.
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'push_wake_opened_convo_id_v1': 'dm:old',
+    });
+    expect(await PushWakeService.consumeOpenedConversationId(), isNull);
+    // Нажатие 2 минуты назад — тоже остаток.
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'push_wake_opened_convo_id_v1': 'dm:old',
+      'push_wake_opened_convo_at_v1':
+          DateTime.now().millisecondsSinceEpoch - 120000,
+    });
+    expect(await PushWakeService.consumeOpenedConversationId(), isNull);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('push_wake_opened_convo_id_v1'), isNull);
+    // Обработанное нажатие забывается.
+    await PushWakeService.markOpenedConversationForTesting(<String, Object?>{
+      'convo_id': 'dm:fresh',
+    });
+    await PushWakeService.clearOpenedConversationId();
+    expect(await PushWakeService.consumeOpenedConversationId(), isNull);
+  });
 }

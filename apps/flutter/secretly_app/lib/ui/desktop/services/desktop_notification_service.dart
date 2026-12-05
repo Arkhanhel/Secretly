@@ -681,6 +681,8 @@ class DesktopNotificationService {
     // (как у Telegram); спрятанное в трей окно кнопки не имеет. Окно впереди
     // мигать незачем — оно и так перед глазами.
     if (!focused) unawaited(DesktopTaskbar.flash());
+    _shownByConvo[evt.convoId] = id;
+    _watchReads();
     await _present(
       id: id,
       title: title,
@@ -810,6 +812,7 @@ class DesktopNotificationService {
           silent: !withSound,
         );
         notification.onClick = () => _tapController.add(payload);
+        if (payload.isNotEmpty) _systemToasts[payload] = notification;
         await notification.show();
       } catch (_) {
         // Система могла отказать (нет ярлыка, выключены уведомления) — это не
@@ -935,11 +938,76 @@ class DesktopNotificationService {
   Future<void> _markRead(String convoId) async {
     if (_actionsBlocked(convoId)) return;
     await controller.markChatRead(peerProfileId: convoId);
+    await clearFor(convoId);
+  }
+
+  // · УВЕДОМЛЕНИЯ СНИМАЮТСЯ ПОСЛЕ ПРОЧТЕНИЯ (01.12.2026, как у телефона:
+  // b7804184). Раньше уведомления о переписке так и висели в Центре
+  // уведомлений, даже когда её прочитали — здесь же или на телефоне.
+  // Помним показанное по переписке; когда у неё не осталось непрочитанного,
+  // убираем: системное macOS, своё окошко и системное уведомление Windows.
+
+  /// Переписка → номер её уведомления (одно на переписку, новое заменяет).
+  final Map<String, int> _shownByConvo = <String, int>{};
+
+  /// Системные уведомления Windows — чтобы их можно было закрыть.
+  final Map<String, LocalNotification> _systemToasts =
+      <String, LocalNotification>{};
+  /// Проверка «прочитано ли» — редкая и только пока висят уведомления.
+  ///
+  /// 🔴 Не подписка на `controller.changed`: тик бьёт постоянно, и каждая
+  /// своя подписка держала бы процессор занятым (см. рубеж в
+  /// `desktop_controller_seam_ratchet_test`). Раз в 5 секунд — и только
+  /// пока есть что убирать.
+  Timer? _readsTimer;
+
+  void _watchReads() {
+    _readsTimer ??= Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => unawaited(_sweepRead()),
+    );
+  }
+
+  Future<void> _sweepRead() async {
+    if (_shownByConvo.isEmpty) {
+      _readsTimer?.cancel();
+      _readsTimer = null;
+      return;
+    }
+    try {
+      final convos = await controller.listConversations();
+      final unread = <String, int>{
+        for (final c in convos) c.convoId: c.unreadCount,
+      };
+      for (final convoId in _shownByConvo.keys.toList()) {
+        if ((unread[convoId] ?? 0) == 0) await clearFor(convoId);
+      }
+    } catch (_) {
+      // Не прочитали список — уберём в следующий раз.
+    }
+  }
+
+  /// Убрать уведомления переписки [convoId] — она прочитана.
+  Future<void> clearFor(String convoId) async {
+    final id = _shownByConvo.remove(convoId);
+    try {
+      if (_usesLocalNotifier) {
+        await DesktopNotificationWindows.instance.dismissFor(convoId);
+        final toast = _systemToasts.remove(convoId);
+        await toast?.close();
+      } else if (id != null) {
+        await _plugin.cancel(id);
+      }
+    } catch (_) {
+      // Система могла уже убрать его сама.
+    }
   }
 
   Future<void> dispose() async {
     await _inAppSub?.cancel();
     _inAppSub = null;
+    _readsTimer?.cancel();
+    _readsTimer = null;
     final sound = _messageSound;
     _messageSound = null;
     await sound?.dispose();

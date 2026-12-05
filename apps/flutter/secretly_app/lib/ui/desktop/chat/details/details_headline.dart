@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import '../../../../l10n/app_localizations.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import '../../../widgets/elite_badge_mark.dart' show EliteBadgeMark;
 
 import '../../../premium/live_covers.dart'
     show CoverAvatarGeometry, CoverBottomFade;
@@ -15,7 +16,6 @@ import '../../primitives/hover_listener.dart';
 import '../../primitives/verified_badge.dart';
 import '../../design/tokens.dart';
 import '../noto_emoji_lottie.dart' show DesktopStatusEmoji;
-import '../../primitives/motion_widgets.dart';
 
 /// Верх панели подробностей: обложка, аватар, имя, значки, присутствие.
 ///
@@ -49,6 +49,7 @@ class DetailsHeadline extends StatelessWidget {
     this.emojiStatus,
     this.premiumBadge = false,
     this.verified = false,
+    this.eliteProfileId,
     this.frameId,
     this.onClose,
     this.onShare,
@@ -84,6 +85,10 @@ class DetailsHeadline extends StatelessWidget {
 
   /// Коды безопасности с этим человеком сверены.
   final bool verified;
+
+  /// Чей знак «важного» (H2, выдаёт оператор) показать у имени — как у
+  /// телефона (ebf7b1b0). `null` — знака нет.
+  final String? eliteProfileId;
 
   /// Косметическая рамка аватара: её имя выносится отдельным значком.
   final String? frameId;
@@ -223,6 +228,8 @@ class DetailsHeadline extends StatelessWidget {
                   const SizedBox(width: 6),
                   const DesktopVerifiedBadge(size: 18),
                 ],
+                if ((eliteProfileId ?? '').trim().isNotEmpty)
+                  EliteBadgeMark(profileId: eliteProfileId, size: 20),
               ],
             ),
             if (presenceText.isNotEmpty) ...[
@@ -323,7 +330,7 @@ class DetailsHeadline extends StatelessWidget {
               children: [
                 if (onClose != null)
                   _CoverAction(
-                    icon: FluentIcons.dismiss_24_regular,
+                    icon: CupertinoIcons.xmark,
                     tooltip: l10n.desktopDetailsHide,
                     onPressed: onClose!,
                     onCover: cover != null,
@@ -344,7 +351,7 @@ class DetailsHeadline extends StatelessWidget {
                 // здесь про саму обложку и про панель.
                 if (onEdit != null) ...[
                   _CoverAction(
-                    icon: FluentIcons.edit_24_regular,
+                    icon: CupertinoIcons.pencil,
                     tooltip: l10n.desktopProfileEdit,
                     onPressed: onEdit!,
                     onCover: cover != null,
@@ -353,7 +360,7 @@ class DetailsHeadline extends StatelessWidget {
                 ],
                 if (onChangeCover != null) ...[
                   _CoverAction(
-                    icon: FluentIcons.image_24_regular,
+                    icon: CupertinoIcons.photo,
                     tooltip: l10n.desktopDetailsChangeCover,
                     onPressed: onChangeCover!,
                     onCover: cover != null,
@@ -362,7 +369,7 @@ class DetailsHeadline extends StatelessWidget {
                 ],
                 if (onShare != null)
                   _CoverAction(
-                    icon: FluentIcons.share_24_regular,
+                    icon: CupertinoIcons.share,
                     tooltip: shareTooltip ?? l10n.desktopDetailsShare,
                     onPressed: onShare!,
                     onCover: cover != null,
@@ -437,7 +444,8 @@ class DetailsHeadline extends StatelessWidget {
   }
 }
 
-/// Кнопка-плитка поверх обложки: 28×28, радиус 9 — размеры из макета.
+/// Кнопка поверх обложки: круг 32, как у островов (01.12.2026; было 28×28,
+/// радиус 9).
 ///
 /// Заливка зависит от того, есть ли под кнопкой картинка: на обложке это
 /// тёмная плёнка (иначе значок теряется на светлом снимке), на пустой панели —
@@ -464,22 +472,34 @@ class _CoverAction extends StatelessWidget {
     final tile = HoverListener(
       onTap: onPressed,
       cursor: SystemMouseCursors.click,
-      builder: (ctx, hovered, pressed) => DPressScale(pressed: pressed, scale: 0.9, child: Container(
-        width: 28,
-        height: 28,
-        decoration: BoxDecoration(
-          color: onCover
-              ? Colors.black.withValues(alpha: hovered ? 0.55 : 0.4)
-              : (hovered ? c.hover : c.elevated),
-          borderRadius: BorderRadius.circular(9),
-          border: onCover ? null : Border.all(color: c.borderSubtle),
+      // 01.12.2026: круглая, как кнопки островов (макет «Desktop Islands»),
+      // и с пружиной на отпускании.
+      builder: (ctx, hovered, pressed) => AnimatedScale(
+        scale: pressed ? 0.86 : 1,
+        duration: DMotion.of(
+          context,
+          pressed ? DMotion.press : const Duration(milliseconds: 360),
         ),
-        child: Icon(
-          icon,
-          size: 17,
-          color: onCover ? Colors.white : c.textPrimary,
+        curve: pressed ? DMotion.standard : DMotion.easeOutBack,
+        child: AnimatedContainer(
+          duration: DMotion.fast,
+          width: 32,
+          height: 32,
+          decoration: BoxDecoration(
+            color: onCover
+                ? Colors.black.withValues(alpha: hovered ? 0.55 : 0.4)
+                : (c.isDark
+                      ? Colors.white.withValues(alpha: hovered ? 0.12 : 0.07)
+                      : Colors.black.withValues(alpha: hovered ? 0.08 : 0.05)),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            icon,
+            size: 15,
+            color: onCover ? Colors.white : c.textSecondary,
+          ),
         ),
-      )),
+      ),
     );
     return DesktopTooltip(
       message: tooltip,
@@ -506,7 +526,7 @@ class _CoverMenuActionState extends State<_CoverMenuAction> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     return _CoverAction(
-      icon: FluentIcons.more_vertical_24_regular,
+      icon: CupertinoIcons.ellipsis_vertical,
       tooltip: l10n.desktopDetailsMore,
       onCover: widget.onCover,
       anchorKey: _anchor,

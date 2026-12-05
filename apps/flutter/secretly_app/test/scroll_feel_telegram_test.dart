@@ -74,6 +74,11 @@ void main() {
     expect(kTouchSamplingOffset.inMilliseconds, inInclusiveRange(-10, -4));
   });
 
+  test('сглаживание касаний включено и на iPhone (замер 03.12.2026)', () {
+    expect(kTouchResampling, isTrue);
+    expect(kIosTouchResampling, isTrue);
+  });
+
   test('«вниз» издалека — прыжок на полтора экрана, вблизи — доезд целиком', () {
     expect(scrollToLatestJumpOffset(pixels: 40000, viewport: 800), 1200);
     expect(scrollToLatestJumpOffset(pixels: 900, viewport: 800), isNull);

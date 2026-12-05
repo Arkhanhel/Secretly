@@ -12,6 +12,7 @@ import '../security/qr_payload.dart';
 import 'animations/animations.dart';
 import 'chat_screen.dart';
 import 'contact_action_error_text.dart';
+import 'devices_auth_screen.dart';
 import 'l10n.dart';
 import 'motion/app_dialogs.dart';
 import 'package:secretly_app/ui/apple_controls.dart';
@@ -58,6 +59,17 @@ Future<ContactQrScanOutcome?> handleContactQrScan({
   required String raw,
   bool openChatOnSuccess = false,
 }) async {
+  // 02.12.2026: QR компьютера — не контакт. Раньше сканер «Контактов»
+  // отвечал на него «нет Secretly ID», и человек не находил, где привязать
+  // ПК. Теперь — то же подтверждение, что в «Настройки → Устройства».
+  if (await openDesktopLinkApprovalIfDesktopQr(
+    context: context,
+    controller: controller,
+    raw: raw,
+  )) {
+    return null;
+  }
+  if (!context.mounted) return null;
   final payload = QrPayload.tryParse(raw);
   final profileId = (payload.secretlyId ?? '').trim();
   if (profileId.isEmpty) {
@@ -177,4 +189,26 @@ Future<ContactQrScanOutcome?> handleContactQrScan({
 String? _trimmedNonEmpty(String? value) {
   final trimmed = (value ?? '').trim();
   return trimmed.isEmpty ? null : trimmed;
+}
+
+
+/// Если [raw] — QR привязки компьютера, открыть подтверждение привязки
+/// (экран «Устройства») и вернуть `true`. Только телефон: компьютер сам
+/// показывает такой QR, а не подтверждает его.
+Future<bool> openDesktopLinkApprovalIfDesktopQr({
+  required BuildContext context,
+  required AppController controller,
+  required String raw,
+}) async {
+  if (DesktopLinkQrPayload.tryParse(raw) == null) return false;
+  if (!context.mounted) return true;
+  await Navigator.of(context).push<void>(
+    SecretlyPageRoute<void>(
+      builder: (_) => DevicesAuthScreen(
+        controller: controller,
+        initialDesktopQr: raw,
+      ),
+    ),
+  );
+  return true;
 }

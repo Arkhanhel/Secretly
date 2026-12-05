@@ -66,6 +66,7 @@ class CallState {
     this.isFrontCamera = true,
     this.isScreenSharing = false,
     this.isUiMinimized = false,
+    this.remoteRinging = false,
     this.connectedAtMs,
     this.endReason,
     this.failure,
@@ -87,6 +88,9 @@ class CallState {
   final bool isFrontCamera;
   final bool isScreenSharing;
   final bool isUiMinimized;
+
+  /// Устройство собеседника сообщило «звонит» (ТЗ звонков п. 2.4).
+  final bool remoteRinging;
   final int? connectedAtMs;
   final CallEndReason? endReason;
   final CallFailure? failure;
@@ -118,6 +122,7 @@ class CallState {
     bool? isFrontCamera,
     bool? isScreenSharing,
     bool? isUiMinimized,
+    bool? remoteRinging,
     int? connectedAtMs,
     CallEndReason? endReason,
     CallFailure? failure,
@@ -140,6 +145,7 @@ class CallState {
       isFrontCamera: isFrontCamera ?? this.isFrontCamera,
       isScreenSharing: isScreenSharing ?? this.isScreenSharing,
       isUiMinimized: isUiMinimized ?? this.isUiMinimized,
+      remoteRinging: remoteRinging ?? this.remoteRinging,
       connectedAtMs: connectedAtMs ?? this.connectedAtMs,
       endReason: endReason ?? this.endReason,
       failure: clearFailure ? null : failure ?? this.failure,

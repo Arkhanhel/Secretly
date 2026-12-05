@@ -770,7 +770,7 @@ const List<NicknameStylePreset> kNicknameStylePresets = [
   ),
 ];
 
-/// PR-J — 10-preset indicator-colour palette.
+/// PR-J — indicator-colour palette (10 colours + 5 greys since 04.12.2026).
 ///
 /// Slot 0 is the special "follow the active theme" preset. Slots 1–9 are
 /// vivid Discord-style accent colours pulled from the **same** hue family
@@ -851,6 +851,45 @@ const List<IndicatorColorPreset> kIndicatorColorPresets = [
     nameEn: 'Orange',
     lightPrimary: Color(0xFFEA580C), // orange-600
     darkPrimary: Color(0xFFF97316), // orange-500 (gradient slot 6b)
+  ),
+  // Серые оттенки (04.12.2026, владелец: «добавь серебристый, серый, тёмно-
+  // серый, светло-серый и т. д.»). Светлая тема — темнее (читается на белом),
+  // тёмная — светлее. Текст на кнопках подбирается по контрасту сам
+  // (`_onColor` в main.dart). Старая сборка с таким id откатится на «По теме».
+  IndicatorColorPreset(
+    id: 'silver',
+    nameRu: 'Серебристый',
+    nameEn: 'Silver',
+    lightPrimary: Color(0xFF8A96A3),
+    darkPrimary: Color(0xFFC3CAD3),
+  ),
+  IndicatorColorPreset(
+    id: 'light_grey',
+    nameRu: 'Светло-серый',
+    nameEn: 'Light grey',
+    lightPrimary: Color(0xFF9EA4AD),
+    darkPrimary: Color(0xFFDADDE2),
+  ),
+  IndicatorColorPreset(
+    id: 'grey',
+    nameRu: 'Серый',
+    nameEn: 'Grey',
+    lightPrimary: Color(0xFF6B7280),
+    darkPrimary: Color(0xFF9CA3AF),
+  ),
+  IndicatorColorPreset(
+    id: 'steel',
+    nameRu: 'Сталь',
+    nameEn: 'Steel',
+    lightPrimary: Color(0xFF475569),
+    darkPrimary: Color(0xFF8C9BB0),
+  ),
+  IndicatorColorPreset(
+    id: 'dark_grey',
+    nameRu: 'Тёмно-серый',
+    nameEn: 'Dark grey',
+    lightPrimary: Color(0xFF3A3F47),
+    darkPrimary: Color(0xFF6E747D),
   ),
 ];
 

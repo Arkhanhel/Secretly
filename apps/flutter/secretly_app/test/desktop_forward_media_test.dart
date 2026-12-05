@@ -53,7 +53,7 @@ void main() {
       reason: 'ограничение по виду сообщения вернулось',
     );
     expect(
-      panel.contains('onForward: widget.onForwardMessage == null'),
+      panel.contains('onForward: (widget.onForwardMessage == null ||'),
       isTrue,
     );
     expect(panel.contains('onSave: widget.onSaveMessage == null'), isTrue);

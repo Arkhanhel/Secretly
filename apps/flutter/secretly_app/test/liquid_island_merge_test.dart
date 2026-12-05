@@ -95,10 +95,9 @@ void main() {
     }
     expect(s.contains('child: LiquidIslandRows('), isTrue);
     // Высота шапки считается по тем же строкам, что и рисуются.
-    expect(
-      s.contains('final strips = _secondaryIslandRows().length;'),
-      isTrue,
-    );
+    // 30.11.2026: у закреплённых своя высота — сумма высот строк.
+    expect(s.contains('final rows = _secondaryIslandRows();'), isTrue);
+    expect(s.contains('sum += r.height;'), isTrue);
   });
 
   test('🔴 на главном и в Комнатах — одна пластина с жидкими строками', () {

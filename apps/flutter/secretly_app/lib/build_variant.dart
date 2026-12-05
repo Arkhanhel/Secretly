@@ -39,5 +39,15 @@ const bool kTranslationAvailable = !kLiteBuild;
 /// Уже скачанную модель можно удалить в «Хранилище». `true` возвращает всё.
 const bool kVoiceToTextEnabled = false;
 
+/// Расшифровка ГОЛОСОВЫХ СООБЩЕНИЙ — возвращена владельцем 29.11.2026
+/// («кнопка расшифровки справа от голосового, как перевод у текста»), как
+/// раньше в Premium. Диктовка в поле ввода остаётся выключенной
+/// ([kVoiceDictationAvailable]). `false` — снова без кнопки.
+const bool kVoiceMessageTranscriptionEnabled = true;
+
 /// Доступна ли расшифровка голосовых сообщений на устройстве (whisper).
-const bool kVoiceTranscriptionAvailable = !kLiteBuild && kVoiceToTextEnabled;
+const bool kVoiceTranscriptionAvailable =
+    !kLiteBuild && (kVoiceToTextEnabled || kVoiceMessageTranscriptionEnabled);
+
+/// Доступна ли диктовка в поле ввода (тот же whisper).
+const bool kVoiceDictationAvailable = !kLiteBuild && kVoiceToTextEnabled;

@@ -1,4 +1,5 @@
 import AVFAudio
+import AudioToolbox
 import AVFoundation
 import AVKit
 import CallKit
@@ -14,11 +15,17 @@ import os
 import PushKit
 import QuickLook
 import Security
+import Speech
 import StoreKit
 import UIKit
 import UserNotifications
 import Vision
 import WebRTC
+// Умные правки на устройстве (29.11.2026): фреймворка нет ниже iOS 26 —
+// компоновщик сам делает его слабым (LC_LOAD_WEAK_DYLIB), запуск не падает.
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 
 private let slyDiagLog = OSLog(subsystem: "com.secretly.secretly_app", category: "Sly/Diag")
 
@@ -110,6 +117,11 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // 05.12.2026 (владелец): встряхивание во время набора открывало системное
+    // «Отменить ввод». Окно забирало фокус у поля Flutter, и после закрытия
+    // набранное больше не попадало в поле. Отмену ввода встряхиванием
+    // выключаем: в Flutter-поле она всё равно не работает.
+    application.applicationSupportsShakeToEdit = false
     configureFirebaseIfAvailable()
     nativePushDiagnosticsBridge.setFirebaseConfigured(firebaseConfigured)
     UNUserNotificationCenter.current().delegate = self
@@ -134,6 +146,8 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
     attachNseConfigChannel(messenger)
     attachThermalStateChannel(messenger)
     attachHeatProbeChannel(messenger)
+    attachSpeechTranscribeChannel(messenger)
+    attachSmartEditChannel(messenger)
     attachSpellLanguagesChannel(messenger)
     attachAppReviewChannel(messenger)
     attachGalleryThumbsChannel(messenger)
@@ -142,6 +156,14 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
     attachPdfChannel(messenger)
     attachMusicTagsChannel(messenger)
     observeSceneLifecycle()
+    dropLegacyStateRestorationArchive()
+    NotificationCenter.default.addObserver(
+      forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.dropLegacyStateRestorationArchive()
+    }
 
     // CallKit ↔ WebRTC audio handoff (2026-07-08). WebRTC (flutter_webrtc) must
     // NOT auto-activate its audio unit — CallKit owns the call audio session.
@@ -309,7 +331,7 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
       binaryMessenger: messenger
     )
     channel.setMethodCallHandler { call, result in
-      guard call.method == "read" else {
+      guard call.method == "read" || call.method == "artwork" else {
         result(FlutterMethodNotImplemented)
         return
       }
@@ -317,6 +339,15 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
         let path = args["path"] as? String, !path.isEmpty
       else {
         result(FlutterError(code: "bad_args", message: "path is required", details: nil))
+        return
+      }
+      if call.method == "artwork" {
+        Task {
+          let data = await SecretlyMusicTags.artwork(path: path)
+          DispatchQueue.main.async {
+            result(data.map { FlutterStandardTypedData(bytes: $0) })
+          }
+        }
         return
       }
       Task {
@@ -648,6 +679,36 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
           let found =
             UITextChecker().guesses(forWordRange: range, in: word, language: language) ?? []
           result(Array(found.prefix(5)))
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+  }
+
+  // Расшифровка голосовых распознаванием Apple НА ТЕЛЕФОНЕ (29.11.2026).
+  // Звук не уходит никуда: у старого пути requiresOnDeviceRecognition, у
+  // нового (iOS 26, SpeechAnalyzer) — только локальная модель. Если язык не
+  // поддержан или распознавание отказало — Dart расшифрует сам (Whisper).
+  private func attachSpeechTranscribeChannel(_ messenger: FlutterBinaryMessenger) {
+    FlutterMethodChannel(name: "secretly/speech_transcribe", binaryMessenger: messenger)
+      .setMethodCallHandler { call, result in
+        let args = call.arguments as? [String: Any]
+        let language = (args?["language"] as? String) ?? ""
+        switch call.method {
+        case "supports":
+          // 🔴 Отклик приходит с фонового потока: в Flutter — только с
+          // главного, иначе проверка изоляции Swift роняет приложение.
+          SecretlySpeech.supports(language: language) { ok in
+            DispatchQueue.main.async { result(ok) }
+          }
+        case "transcribe":
+          guard let path = args?["path"] as? String, !language.isEmpty else {
+            result(nil)
+            return
+          }
+          SecretlySpeech.transcribe(path: path, language: language) { value in
+            DispatchQueue.main.async { result(value) }
+          }
         default:
           result(FlutterMethodNotImplemented)
         }
@@ -1185,6 +1246,67 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
     os_log("event=voip_push.token_invalidated", log: slyDiagLog, type: .info)
   }
 
+  // 🔴 ЗВОНОК С ЗАБЛОКИРОВАННОГО iPhone ОБРЫВАЛА САМА iOS (30.11.2026).
+  //
+  // Журнал iPhone (сборка 819): приложение, разбуженное пушем или VoIP-пушем
+  // при заблокированном экране, не может прочитать архив восстановления
+  // состояния UIKit (файл `data.data` закрыт до разблокировки) и пишет
+  // «Application could not restore state when launched in background while
+  // locked … terminating app». Так два запуска по пушу закончились через
+  // 0,3 с, а третий — уже с принятым в CallKit звонком — UIKit завершил через
+  // 16 с, когда пришёл следующий пуш. Android при этом продолжал «звонить».
+  //
+  // Архив заводит FlutterAppDelegate: он отвечает YES на сохранение и
+  // восстановление состояния. Само восстановление нам не нужно (во Flutter
+  // нет ни одного restorationScopeId), поэтому отказываемся от него, а старый
+  // архив удаляем, как только данные доступны (после разблокировки).
+  override func application(
+    _ application: UIApplication,
+    shouldSaveSecureApplicationState coder: NSCoder
+  ) -> Bool {
+    false
+  }
+
+  override func application(
+    _ application: UIApplication,
+    shouldRestoreSecureApplicationState coder: NSCoder
+  ) -> Bool {
+    false
+  }
+
+  override func application(
+    _ application: UIApplication,
+    shouldRestoreApplicationState coder: NSCoder
+  ) -> Bool {
+    false
+  }
+
+  /// Удаляет архив восстановления состояния UIKit (см. выше). Пока телефон
+  /// заблокирован, файл закрыт — тогда ничего не делаем и повторяем по
+  /// `protectedDataDidBecomeAvailable`.
+  private func dropLegacyStateRestorationArchive() {
+    guard UIApplication.shared.isProtectedDataAvailable else { return }
+    let fm = FileManager.default
+    guard let library = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+      return
+    }
+    let bundleId = Bundle.main.bundleIdentifier ?? "com.secretly.messenger"
+    let dir = library
+      .appendingPathComponent("Saved Application State", isDirectory: true)
+      .appendingPathComponent("\(bundleId).savedState", isDirectory: true)
+    guard fm.fileExists(atPath: dir.path) else { return }
+    do {
+      try fm.removeItem(at: dir)
+      os_log("event=state_restore.archive_removed", log: slyDiagLog, type: .default)
+    } catch {
+      os_log(
+        "event=state_restore.archive_remove_failed err=%{public}@",
+        log: slyDiagLog, type: .error,
+        error.localizedDescription
+      )
+    }
+  }
+
   override func application(
     _ application: UIApplication,
     didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
@@ -1216,6 +1338,32 @@ private func secretlyMessageNotificationCategories() -> Set<UNNotificationCatego
     // Call notifications (type="incoming_call") still go through.
     if nativeCallBridge.isCallActive && typ != "incoming_call" {
       completionHandler([])
+      return
+    }
+    // 27.11.2026: баннер беседы, которая сейчас открыта, не показываем — как
+    // в Telegram; сообщение и так появится в чате. Только показ: данные пуша
+    // и разбор почты это не трогает.
+    if typ != "incoming_call", Thread.isMainThread,
+       let active = NativeMessageNotificationBridge.activeConvoId,
+       UIApplication.shared.applicationState == .active {
+      let content = notification.request.content
+      let convo = (userInfo["convo_id"] as? String) ?? ""
+      if content.threadIdentifier == active || convo == active {
+        completionHandler([])
+        return
+      }
+    }
+    // 27.11.2026 (владелец: двойное уведомление в открытом приложении). Пуш
+    // о сообщении, пока приложение на экране: всплывает внутренний баннер, а
+    // системный — без баннера и звука, только в списке (не теряется, если
+    // внутренний не успел). Звонки и уведомления самого приложения — как были.
+    if (userInfo["wake_kind"] as? String) == "chat_message_v1", Thread.isMainThread,
+       UIApplication.shared.applicationState == .active {
+      if #available(iOS 14.0, *) {
+        completionHandler([.list, .badge])
+      } else {
+        completionHandler([.badge])
+      }
       return
     }
     if #available(iOS 14.0, *) {
@@ -1907,9 +2055,14 @@ private final class NativeCallLogBridge: NSObject {
       let raw = call.arguments as? [String: Any]
       let tag = Self.clean((raw?["tag"] as? String) ?? "Flutter", maxLength: 48)
       let msg = Self.clean((raw?["msg"] as? String) ?? "", maxLength: 240)
+      // `persist` шлёт только проверочная сборка с журналами звонков:
+      // уровень .default iOS сохраняет на диск, .info держит в памяти
+      // минуты две (30.11.2026: разбор звонка с заблокированного iPhone
+      // упёрся в то, что журнала Dart за нужные секунды уже не было).
+      let persist = (raw?["persist"] as? Bool) ?? false
       os_log(
         "event=dart_call_log tag=%{public}@ msg=%{public}@",
-        log: slyDiagLog, type: .info,
+        log: slyDiagLog, type: persist ? .default : .info,
         tag, msg
       )
       result(nil)
@@ -2076,6 +2229,24 @@ private final class NativeMessageNotificationBridge: NSObject {
       let center = UNUserNotificationCenter.current()
       center.removePendingNotificationRequests(withIdentifiers: [identifier])
       center.removeDeliveredNotifications(withIdentifiers: [identifier])
+      // 27.11.2026 (владелец: «уведомления не должны висеть, если я уже
+      // прочитал»). Выше убирается только СВОЁ уведомление приложения. Пуш
+      // от relay iOS кладёт под своим идентификатором, а беседу relay пишет
+      // в `thread-id` (= `convo_id`). Убираем и их — по беседе.
+      let bare = convoId.hasPrefix("req:") ? String(convoId.dropFirst(4)) : convoId
+      center.getDeliveredNotifications { delivered in
+        let ids = delivered.compactMap { n -> String? in
+          let content = n.request.content
+          let thread = content.threadIdentifier
+          let fromInfo = (content.userInfo["convo_id"] as? String) ?? ""
+          let match = thread == convoId || thread == bare
+            || fromInfo == convoId || fromInfo == bare
+          return match ? n.request.identifier : nil
+        }
+        if !ids.isEmpty {
+          center.removeDeliveredNotifications(withIdentifiers: ids)
+        }
+      }
       result(nil)
 
     case "setBadge":
@@ -2098,9 +2269,62 @@ private final class NativeMessageNotificationBridge: NSObject {
       }
       result(nil)
 
+    case "setActive":
+      // Открытый сейчас чат (пусто — ни одного). Нужен willPresent, чтобы не
+      // показывать системный баннер беседы, в которой человек уже сидит.
+      let raw = call.arguments as? [String: Any]
+      let id = (raw?["convoId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let apply = { NativeMessageNotificationBridge.activeConvoId = id.isEmpty ? nil : id }
+      if Thread.isMainThread { apply() } else { DispatchQueue.main.async { apply() } }
+      result(nil)
+
+    case "playCue":
+      // 🔴 27.11.2026 (владелец: «Женя отключил уведомления и звук на айфоне,
+      // а внутренние уведомления всё ещё дают звук»). Сигнал внутри
+      // приложения — как у Telegram: системный звук. Он молчит при
+      // переключателе «Бесшумно», не останавливает музыку и не трогает
+      // аудиосессию. Уведомления или их звук выключены в Настройках iOS —
+      // молчим; уведомления выключены совсем — и без вибрации.
+      let raw = call.arguments as? [String: Any]
+      let asset = (raw?["asset"] as? String) ?? ""
+      let wantSound = raw?["sound"] as? Bool ?? false
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let denied = settings.authorizationStatus == .denied
+        let soundAllowed = !denied && settings.soundSetting != .disabled
+        DispatchQueue.main.async {
+          var played = false
+          if wantSound && soundAllowed, let id = NativeMessageNotificationBridge.cueSoundId(for: asset) {
+            AudioServicesPlaySystemSound(id)
+            played = true
+          }
+          result(["played": played, "vibrate": !denied])
+        }
+      }
+
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  /// Открытый чат (только главный поток).
+  static var activeConvoId: String?
+
+  private static var cueSoundIds: [String: SystemSoundID] = [:]
+
+  /// Звук сигнала: рядом с `.mp3` лежит тихая `.caf` (системный звук понимает
+  /// только caf/aif/wav). Нет файла — нет звука.
+  private static func cueSoundId(for asset: String) -> SystemSoundID? {
+    guard asset.hasSuffix(".mp3") else { return nil }
+    let caf = String(asset.dropLast(4)) + ".caf"
+    if let cached = cueSoundIds[caf] { return cached }
+    let key = FlutterDartProject.lookupKey(forAsset: caf)
+    guard let path = Bundle.main.path(forResource: key, ofType: nil) else { return nil }
+    var id: SystemSoundID = 0
+    guard AudioServicesCreateSystemSoundID(URL(fileURLWithPath: path) as CFURL, &id) == kAudioServicesNoError else {
+      return nil
+    }
+    cueSoundIds[caf] = id
+    return id
   }
 
   private func notificationId(for convoId: String) -> String {
@@ -2820,11 +3044,24 @@ private final class NativeCallBridge: NSObject, FlutterStreamHandler, CXProvider
     }
     context.wasAnswered = true
     context.isConnected = true
+    // 🔴 30.11.2026 (журнал 821): до активации аудиосессии CallKit движок
+    // WebRTC пытался стартовать при установке описания и падал
+    // («AURemoteIO failed 'ent?'»), а больше не пытался — весь звонок без
+    // звука. Держим движок «недоступным» до `didActivate`: он запомнит
+    // запрос и стартует, когда сессия станет активной.
+    setWebRtcEngineAvailable(false, reason: "answer")
+    scheduleEngineAvailabilityFallback()
     emit(action: "accept", context: context)
     action.fulfill()
   }
 
   func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+    // 🔴 30.11.2026 (журнал 821): «Завершить» в окне CallKit → сессия звука
+    // снята → iOS усыпила приложение, пока сигнал «положил трубку» ещё
+    // уходил; дошёл через 8,5 с, Android всё это время «разговаривал».
+    // Даём приложению несколько секунд дослать сигнал.
+    holdBackgroundTimeForCallEnd()
+    setWebRtcEngineAvailable(true, reason: "end")
     guard let context = context(for: action.callUUID) else {
       action.fulfill()
       return
@@ -2849,6 +3086,28 @@ private final class NativeCallBridge: NSObject, FlutterStreamHandler, CXProvider
     }
     emit(action: resolvedAction, context: context)
     cleanup(callKey: Self.callKey(callId: context.callId, callAttemptId: context.callAttemptId))
+    action.fulfill()
+  }
+
+  // 🔴 «ПОСТОЯННЫЕ ЗВУКИ ПЕРЕКЛЮЧЕНИЯ» НА iPhone (30.11.2026, сборка 819).
+  //
+  // Журнал callservicesd: на iOS 17+ выключение микрофона внутри приложения
+  // (WebRTC глушит вход аудиосессии) система переносит в CallKit действием
+  // CXSetMutedCallAction. Этого метода у нас не было: «Delegate does not
+  // respond … Action will not be performed» → действие истекало → система
+  // возвращала прежнее состояние микрофона → новое действие… За полторы
+  // минуты звонка — 50 кругов, каждый со звуком «микрофон вкл/выкл».
+  // Подтверждаем действие всегда и сообщаем Flutter, чтобы кнопка и дорожка
+  // совпадали с тем, что показывает система (экран блокировки, «остров»).
+  func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+    if let context = context(for: action.callUUID) {
+      emit(action: action.isMuted ? "mute" : "unmute", context: context)
+    }
+    os_log(
+      "event=callkit.set_muted muted=%{public}@",
+      log: slyDiagLog, type: .default,
+      action.isMuted ? "true" : "false"
+    )
     action.fulfill()
   }
 
@@ -2892,7 +3151,94 @@ private final class NativeCallBridge: NSObject, FlutterStreamHandler, CXProvider
     }
     // START the WebRTC audio unit now that CallKit's session is active. This is
     // the line that makes audio actually flow on a locked/killed-state answer.
+    //
+    // 🔴 НЕТ ЗВУКА В ОБЕ СТОРОНЫ (30.11.2026, проверочная 820, журнал iPhone).
+    // Ответ 17:20:55.75 → «соединено» 17:20:56.93: перезапуск блока
+    // (`restartCallAudioUnit`) пришёлся на ещё НЕ активную сессию — движок
+    // WebRTC не стартовал («Engine … stop, was running 0», запуска нет), но
+    // флаг остался YES. CallKit отдал сессию только в 17:20:57.12, и прежняя
+    // строка «= true» на YES ничего не делала: весь звонок без звука.
+    // Если блок уже числится включённым — перезапускаем его на активной сессии.
+    if rtcSession.isAudioEnabled {
+      rtcSession.isAudioEnabled = false
+      os_log("event=call_audio.unit_restart_on_activate", log: slyDiagLog, type: .default)
+    }
     rtcSession.isAudioEnabled = true
+    setWebRtcEngineAvailable(true, reason: "did_activate")
+  }
+
+  // MARK: - Движок WebRTC и CallKit (30.11.2026)
+
+  private var engineFallbackWork: DispatchWorkItem?
+  private var callEndBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+  /// Звуковой модуль WebRTC из flutter_webrtc (тот же, что у звонков).
+  private func webRtcAudioDeviceModule() -> RTCAudioDeviceModule? {
+    guard
+      let cls = NSClassFromString("FlutterWebRTCPlugin") as? NSObject.Type,
+      cls.responds(to: NSSelectorFromString("sharedSingleton")),
+      let plugin = cls.perform(NSSelectorFromString("sharedSingleton"))?
+        .takeUnretainedValue() as? NSObject,
+      let factory = plugin.value(forKey: "peerConnectionFactory") as? RTCPeerConnectionFactory
+    else { return nil }
+    return factory.audioDeviceModule
+  }
+
+  /// «Доступность» движка: пока NO, модуль запоминает запрос на звук, но
+  /// движок не запускает; при YES — запускает. Так CallKit и WebRTC
+  /// договариваются о порядке (сначала сессия, потом движок).
+  private func setWebRtcEngineAvailable(_ available: Bool, reason: String) {
+    if available {
+      engineFallbackWork?.cancel()
+      engineFallbackWork = nil
+    }
+    guard let adm = webRtcAudioDeviceModule() else {
+      os_log(
+        "event=call_audio.engine_availability_skipped reason=%{public}@ why=no_adm",
+        log: slyDiagLog, type: .default, reason
+      )
+      return
+    }
+    let result = adm.setEngineAvailability(
+      RTCAudioEngineAvailability(
+        isInputAvailable: ObjCBool(available),
+        isOutputAvailable: ObjCBool(available)
+      )
+    )
+    os_log(
+      "event=call_audio.engine_availability available=%{public}@ reason=%{public}@ result=%ld",
+      log: slyDiagLog, type: .default,
+      available ? "true" : "false", reason, result
+    )
+  }
+
+  /// Страховка: CallKit не отдал сессию за 4 с — открываем движок сами,
+  /// чтобы звонок не остался без звука навсегда.
+  private func scheduleEngineAvailabilityFallback() {
+    engineFallbackWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      self?.setWebRtcEngineAvailable(true, reason: "fallback_4s")
+    }
+    engineFallbackWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+  }
+
+  private func holdBackgroundTimeForCallEnd() {
+    if callEndBackgroundTask != .invalid {
+      UIApplication.shared.endBackgroundTask(callEndBackgroundTask)
+    }
+    callEndBackgroundTask = UIApplication.shared.beginBackgroundTask(
+      withName: "secretly.call_end"
+    ) { [weak self] in
+      guard let self else { return }
+      UIApplication.shared.endBackgroundTask(self.callEndBackgroundTask)
+      self.callEndBackgroundTask = .invalid
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+      guard let self, self.callEndBackgroundTask != .invalid else { return }
+      UIApplication.shared.endBackgroundTask(self.callEndBackgroundTask)
+      self.callEndBackgroundTask = .invalid
+    }
   }
 
   func provider(
@@ -3437,6 +3783,38 @@ enum SecretlyMusicTags {
     return out.isEmpty ? nil : out
   }
 
+  /// Обложка песни (04.12.2026): картинка из самого файла (ID3 APIC / MP4
+  /// covr) квадратом не больше 256 px, JPEG — или `nil`.
+  static func artwork(path: String) async -> Data? {
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    guard let items = try? await asset.load(.commonMetadata) else { return nil }
+    for item in AVMetadataItem.metadataItems(
+      from: items, filteredByIdentifier: .commonIdentifierArtwork)
+    {
+      guard let raw = try? await item.load(.dataValue),
+        let image = UIImage(data: raw), let cg = image.cgImage
+      else { continue }
+      let side = min(cg.width, cg.height)
+      guard side > 0,
+        let square = cg.cropping(
+          to: CGRect(
+            x: (cg.width - side) / 2, y: (cg.height - side) / 2,
+            width: side, height: side))
+      else { continue }
+      let target = CGFloat(min(side, 256))
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1
+      let renderer = UIGraphicsImageRenderer(
+        size: CGSize(width: target, height: target), format: format)
+      let scaled = renderer.image { _ in
+        UIImage(cgImage: square).draw(
+          in: CGRect(x: 0, y: 0, width: target, height: target))
+      }
+      if let jpeg = scaled.jpegData(compressionQuality: 0.85) { return jpeg }
+    }
+    return nil
+  }
+
   private static func firstString(
     in items: [AVMetadataItem],
     id: AVMetadataIdentifier
@@ -3562,6 +3940,10 @@ final class ShareInboxStreamHandler: NSObject, FlutterStreamHandler {
   }
 
   func drain() {
+    // Аудит 27.11.2026, п. 17: пока Dart не подписан, ничего не трогаем.
+    // Раньше файлы уходили из папки группы в память процесса — закрытие
+    // приложения до подписки Dart теряло всю пачку. onListen зовёт drain().
+    guard sink != nil else { return }
     let fm = FileManager.default
     guard let root = fm.containerURL(forSecurityApplicationGroupIdentifier: groupId) else { return }
     let inbox = root.appendingPathComponent("ShareInbox", isDirectory: true)
@@ -3593,22 +3975,53 @@ final class ShareInboxStreamHandler: NSObject, FlutterStreamHandler {
         .appendingPathComponent(dir.lastPathComponent, isDirectory: true)
       try? fm.createDirectory(at: local, withIntermediateDirectories: true)
       var files: [[String: String]] = []
+      // Аудит п. 17: не перенесённый файл молча пропускался, а папка
+      // удалялась вместе с ним. Теперь: исходник цел — остаётся в папке до
+      // следующего раза; исходника нет — считается в `failed`, и человек
+      // видит «Файл больше недоступен».
+      var leftover: [[String: String]] = []
+      var failed = (manifest["failed"] as? Int) ?? 0
       for f in (manifest["files"] as? [[String: String]]) ?? [] {
-        guard let path = f["path"] else { continue }
+        guard let path = f["path"] else {
+          failed += 1
+          continue
+        }
         let src = URL(fileURLWithPath: path)
         let dst = local.appendingPathComponent(src.lastPathComponent)
         try? fm.removeItem(at: dst)
-        guard (try? fm.moveItem(at: src, to: dst)) != nil else { continue }
-        files.append([
-          "path": dst.path,
-          "name": f["name"] ?? dst.lastPathComponent,
-          "mime": f["mime"] ?? "",
-        ])
+        if (try? fm.moveItem(at: src, to: dst)) != nil {
+          files.append([
+            "path": dst.path,
+            "name": f["name"] ?? dst.lastPathComponent,
+            "mime": f["mime"] ?? "",
+          ])
+        } else if fm.fileExists(atPath: src.path) {
+          leftover.append(f)
+        } else {
+          failed += 1
+        }
       }
-      try? fm.removeItem(at: dir)
+      let created = (try? dir.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+      let tooOld = Date().timeIntervalSince(created) > 86_400
+      if leftover.isEmpty || tooOld {
+        failed += tooOld ? leftover.count : 0
+        try? fm.removeItem(at: dir)
+      } else {
+        // Остаток — на следующий раз; текст уже уходит с этой пачкой.
+        var rest = manifest
+        rest["files"] = leftover
+        rest["text"] = ""
+        rest["failed"] = 0
+        if let data = try? JSONSerialization.data(withJSONObject: rest) {
+          try? data.write(to: manifestURL, options: .atomic)
+        }
+      }
       let text = (manifest["text"] as? String) ?? ""
-      if files.isEmpty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-      let payload: [String: Any] = ["files": files, "text": text]
+      if files.isEmpty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && failed == 0 {
+        continue
+      }
+      var payload: [String: Any] = ["files": files, "text": text]
+      if failed > 0 { payload["failed"] = failed }
       if let sink {
         sink(payload)
       } else {
@@ -3616,4 +4029,338 @@ final class ShareInboxStreamHandler: NSObject, FlutterStreamHandler {
       }
     }
   }
+}
+
+/// Распознавание речи Apple на устройстве (29.11.2026). Отдаёт куски
+/// `[{"text", "start", "end"}]` (секунды) или строку-причину отказа.
+///
+/// Порядок: SpeechTranscriber (iOS 26+, лучший, но языков мало — русского
+/// нет), DictationTranscriber (iOS 26+, языки диктовки — русский, украинский
+/// есть), SFSpeechRecognizer с requiresOnDeviceRecognition (iOS 15+).
+enum SecretlySpeech {
+  /// Задачи старого пути держатся здесь до конца: распознаватель,
+  /// отпущенный раньше времени, молча отменяет задачу.
+  private static var live: [UUID: (SFSpeechRecognizer, SFSpeechRecognitionTask?)] = [:]
+  private static let lock = NSLock()
+
+  static func locale(for language: String) -> Locale {
+    switch language.lowercased() {
+    case "ru": return Locale(identifier: "ru-RU")
+    case "uk": return Locale(identifier: "uk-UA")
+    case "en": return Locale(identifier: "en-US")
+    case "de": return Locale(identifier: "de-DE")
+    case "fr": return Locale(identifier: "fr-FR")
+    case "es": return Locale(identifier: "es-ES")
+    case "pt": return Locale(identifier: "pt-BR")
+    case "pl": return Locale(identifier: "pl-PL")
+    case "it": return Locale(identifier: "it-IT")
+    case "tr": return Locale(identifier: "tr-TR")
+    case "kk": return Locale(identifier: "kk-KZ")
+    default: return Locale(identifier: language)
+    }
+  }
+
+  static func supports(language: String, completion: @escaping (Bool) -> Void) {
+    let want = locale(for: language)
+    if #available(iOS 26.0, *) {
+      Task.detached {
+        let speech = await SpeechTranscriber.supportedLocales
+        let dictation = await DictationTranscriber.supportedLocales
+        if pick(want, in: speech) != nil || pick(want, in: dictation) != nil {
+          completion(true)
+        } else {
+          completion(legacySupports(want))
+        }
+      }
+      return
+    }
+    completion(legacySupports(want))
+  }
+
+  private static func legacySupports(_ locale: Locale) -> Bool {
+    guard let r = SFSpeechRecognizer(locale: locale) else { return false }
+    return r.supportsOnDeviceRecognition
+  }
+
+  @available(iOS 26.0, *)
+  private static func pick(_ want: Locale, in supported: [Locale]) -> Locale? {
+    let code = want.language.languageCode?.identifier
+    let region = want.region?.identifier
+    if let exact = supported.first(where: {
+      $0.language.languageCode?.identifier == code && $0.region?.identifier == region
+    }) {
+      return exact
+    }
+    return supported.first(where: { $0.language.languageCode?.identifier == code })
+  }
+
+  static func transcribe(
+    path: String, language: String, completion: @escaping (Any?) -> Void
+  ) {
+    let url = URL(fileURLWithPath: path)
+    let want = locale(for: language)
+    if #available(iOS 26.0, *) {
+      Task.detached {
+        var why = "modern: no locale"
+        do {
+          if let segs = try await modernTranscribe(url: url, want: want), !segs.isEmpty {
+            completion(segs)
+            return
+          }
+        } catch {
+          why = "modern: \(error)"
+        }
+        legacyTranscribe(url: url, locale: want, prior: why, completion: completion)
+      }
+      return
+    }
+    legacyTranscribe(url: url, locale: want, prior: "ios<26", completion: completion)
+  }
+
+  @available(iOS 26.0, *)
+  private static func modernTranscribe(url: URL, want: Locale) async throws
+    -> [[String: Any]]?
+  {
+    if let loc = pick(want, in: await SpeechTranscriber.supportedLocales) {
+      let module = SpeechTranscriber(
+        locale: loc,
+        transcriptionOptions: [],
+        reportingOptions: [],
+        attributeOptions: [.audioTimeRange])
+      if let install = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+        try await install.downloadAndInstall()
+      }
+      let analyzer = SpeechAnalyzer(modules: [module])
+      let collect = Task { () -> [[String: Any]] in
+        var out: [[String: Any]] = []
+        for try await r in module.results {
+          let text = String(r.text.characters)
+          if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+          out.append(["text": text, "start": r.range.start.seconds, "end": r.range.end.seconds])
+        }
+        return out
+      }
+      try await run(analyzer, url: url)
+      return try await collect.value
+    }
+    if let loc = pick(want, in: await DictationTranscriber.supportedLocales) {
+      let module = DictationTranscriber(
+        locale: loc,
+        contentHints: [],
+        transcriptionOptions: [.punctuation],
+        reportingOptions: [],
+        attributeOptions: [.audioTimeRange])
+      if let install = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+        try await install.downloadAndInstall()
+      }
+      let analyzer = SpeechAnalyzer(modules: [module])
+      let collect = Task { () -> [[String: Any]] in
+        var out: [[String: Any]] = []
+        for try await r in module.results {
+          let text = String(r.text.characters)
+          if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+          out.append(["text": text, "start": r.range.start.seconds, "end": r.range.end.seconds])
+        }
+        return out
+      }
+      try await run(analyzer, url: url)
+      return try await collect.value
+    }
+    return nil
+  }
+
+  @available(iOS 26.0, *)
+  private static func run(_ analyzer: SpeechAnalyzer, url: URL) async throws {
+    let file = try AVAudioFile(forReading: url)
+    if let last = try await analyzer.analyzeSequence(from: file) {
+      try await analyzer.finalizeAndFinish(through: last)
+    } else {
+      await analyzer.cancelAndFinishNow()
+    }
+  }
+
+  private static func legacyTranscribe(
+    url: URL, locale: Locale, prior: String,
+    completion: @escaping (Any?) -> Void
+  ) {
+    SFSpeechRecognizer.requestAuthorization { status in
+      guard status == .authorized else {
+        completion("\(prior); legacy: auth \(status.rawValue)")
+        return
+      }
+      guard let recognizer = SFSpeechRecognizer(locale: locale) else {
+        completion("\(prior); legacy: no recognizer")
+        return
+      }
+      guard recognizer.supportsOnDeviceRecognition else {
+        completion("\(prior); legacy: no on-device")
+        return
+      }
+      let request = SFSpeechURLRecognitionRequest(url: url)
+      // 🔴 Только на телефоне: без этого Apple отправила бы звук на сервер.
+      request.requiresOnDeviceRecognition = true
+      request.shouldReportPartialResults = false
+      request.taskHint = .dictation
+      if #available(iOS 16.0, *) {
+        request.addsPunctuation = true
+      }
+      let id = UUID()
+      var finished = false
+      func finish(_ value: Any?) {
+        lock.lock()
+        let first = !finished
+        finished = true
+        live[id] = nil
+        lock.unlock()
+        if first { completion(value) }
+      }
+      let task = recognizer.recognitionTask(with: request) { res, err in
+        if let res = res, res.isFinal {
+          let t = res.bestTranscription
+          let end = t.segments.last.map { $0.timestamp + $0.duration } ?? 0
+          finish([["text": t.formattedString, "start": 0.0, "end": end]])
+          return
+        }
+        if let err = err { finish("\(prior); legacy: \(err.localizedDescription)") }
+      }
+      lock.lock()
+      if !finished { live[id] = (recognizer, task) }
+      lock.unlock()
+    }
+  }
+}
+
+// MARK: - Умные правки ✨ (Э4 «Студии текста», 29.11.2026)
+
+extension AppDelegate {
+  /// Канал `secretly/smart_edit`: правка черновика моделью Apple НА ТЕЛЕФОНЕ.
+  /// 🔴 Только SystemLanguageModel (на устройстве). Облачную модель Apple
+  /// (PrivateCloudComputeLanguageModel, iOS 27) не трогать никогда.
+  fileprivate func attachSmartEditChannel(_ messenger: FlutterBinaryMessenger) {
+    FlutterMethodChannel(name: "secretly/smart_edit", binaryMessenger: messenger)
+      .setMethodCallHandler { call, result in
+        let args = call.arguments as? [String: Any]
+        let language = (args?["language"] as? String) ?? ""
+        // 🔴 Ответ во Flutter — только с главного потока.
+        let reply: (Any?) -> Void = { value in
+          DispatchQueue.main.async { result(value) }
+        }
+        switch call.method {
+        case "availability":
+          reply(SecretlySmartEdit.availability(language: language))
+        case "run":
+          guard let system = args?["system"] as? String,
+                let prompt = args?["prompt"] as? String,
+                !prompt.isEmpty else {
+            reply(["error": "bad_args"])
+            return
+          }
+          let temperature = (args?["temperature"] as? Double) ?? 0.5
+          SecretlySmartEdit.run(
+            system: system, prompt: prompt, language: language,
+            temperature: temperature, completion: reply)
+        case "download":
+          // Модель Apple ставит система вместе с Apple Intelligence.
+          reply(false)
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+  }
+}
+
+/// Apple Foundation Models на устройстве (iOS 26+, iPhone 15 Pro и новее с
+/// включённым Apple Intelligence). Ниже iOS 26 и без модели — отказ, Dart
+/// прячет ✨.
+enum SecretlySmartEdit {
+  static let actions = [
+    "fixErrors", "shorter", "clearer", "formal", "friendly", "asList", "summary", "custom",
+  ]
+
+  static func availability(language: String) -> [String: Any] {
+    #if canImport(FoundationModels)
+    if #available(iOS 26.0, *) {
+      let model = SystemLanguageModel.default
+      switch model.availability {
+      case .available:
+        if !language.isEmpty, !model.supportsLocale(SecretlySpeech.locale(for: language)) {
+          return ["available": false, "reason": "unsupported_language"]
+        }
+        return ["available": true, "actions": actions]
+      case .unavailable(let why):
+        let reason: String
+        switch why {
+        case .deviceNotEligible: reason = "unsupported_device"
+        case .appleIntelligenceNotEnabled: reason = "apple_intelligence_off"
+        case .modelNotReady: reason = "model_not_ready"
+        @unknown default: reason = "unsupported_device"
+        }
+        return ["available": false, "reason": reason]
+      }
+    }
+    return ["available": false, "reason": "os_too_old"]
+    #else
+    return ["available": false, "reason": "os_too_old"]
+    #endif
+  }
+
+  /// Отдаёт строку-ответ или `["error": код]`. Отклик — с фонового потока.
+  static func run(
+    system: String, prompt: String, language: String, temperature: Double,
+    completion: @escaping (Any?) -> Void
+  ) {
+    #if canImport(FoundationModels)
+    if #available(iOS 26.0, *) {
+      // Правка чужого (своего) текста: ослабленные фильтры для
+      // преобразования, иначе модель отказывает на обычной переписке.
+      let model = SystemLanguageModel(
+        useCase: .general, guardrails: .permissiveContentTransformations)
+      guard case .available = model.availability else {
+        completion(["error": "model_not_ready"])
+        return
+      }
+      if !language.isEmpty, !model.supportsLocale(SecretlySpeech.locale(for: language)) {
+        completion(["error": "unsupported_language"])
+        return
+      }
+      Task.detached(priority: .userInitiated) {
+        do {
+          let session = LanguageModelSession(model: model, instructions: system)
+          let options = GenerationOptions(temperature: temperature)
+          let response = try await session.respond(to: prompt, options: options)
+          completion(response.content)
+        } catch {
+          completion(["error": errorCode(error)])
+        }
+      }
+      return
+    }
+    #endif
+    completion(["error": "os_too_old"])
+  }
+
+  #if canImport(FoundationModels)
+  @available(iOS 26.0, *)
+  private static func errorCode(_ error: Error) -> String {
+    if let e = error as? LanguageModelSession.GenerationError {
+      switch e {
+      case .exceededContextWindowSize: return "too_long"
+      case .unsupportedLanguageOrLocale: return "unsupported_language"
+      case .guardrailViolation, .refusal: return "refused"
+      case .rateLimited, .concurrentRequests: return "busy"
+      case .assetsUnavailable: return "model_not_ready"
+      default: return "failed"
+      }
+    }
+    // iOS 27 бросает новые типы ошибок (LanguageModelError) — по имени.
+    let text = String(describing: error)
+    if text.contains("contextSize") || text.contains("ContextWindow") { return "too_long" }
+    if text.contains("unsupportedLanguage") { return "unsupported_language" }
+    if text.contains("guardrail") || text.contains("refusal") { return "refused" }
+    if text.contains("rateLimited") || text.contains("concurrent") { return "busy" }
+    if text.contains("assetsUnavailable") { return "model_not_ready" }
+    if text.contains("timeout") { return "timeout" }
+    return "failed"
+  }
+  #endif
 }

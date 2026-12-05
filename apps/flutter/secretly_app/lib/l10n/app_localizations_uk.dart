@@ -345,6 +345,9 @@ class AppLocalizationsUk extends AppLocalizations {
   String get callStatusCalling => 'Виклик...';
 
   @override
+  String get callStatusRingingRemote => 'Дзвонить…';
+
+  @override
   String get callStatusIncoming => 'Вхідний...';
 
   @override
@@ -1439,6 +1442,9 @@ class AppLocalizationsUk extends AppLocalizations {
 
   @override
   String get callRecordCanceled => 'Дзвінок скасовано';
+
+  @override
+  String get callRecordNoAnswer => 'Немає відповіді';
 
   @override
   String get callRecordOngoing => 'Дзвінок триває';
@@ -5571,6 +5577,80 @@ class AppLocalizationsUk extends AppLocalizations {
   String get desktopMediaCancelSend => 'Скасувати надсилання';
 
   @override
+  String get desktopMenuRetrySend => 'Повторити відправку';
+
+  @override
+  String get desktopVoiceNotSent => 'Голосове не надіслано';
+
+  @override
+  String get desktopContactsGlobalSearch => 'Глобальний пошук';
+
+  @override
+  String get desktopSettingsNetworkSubtitle => 'Проксі, Tor і запасні шляхи до серверів';
+
+  @override
+  String get desktopSettingsNetworkKeywords => 'мережа, проксі, socks, tor, orbot, vpn, блокування, дзеркало, без інтернету, підключення';
+
+  @override
+  String get desktopNetworkOpen => 'Налаштувати мережу…';
+
+  @override
+  String get desktopProxyLinkTitle => 'Використати проксі?';
+
+  @override
+  String desktopProxyLinkBody(String host) {
+    return 'Коли сервери Secretly недоступні напряму, застосунок ходитиме через $host. Власник проксі не бачить вмісту, але бачить, що ви користуєтеся Secretly.';
+  }
+
+  @override
+  String get desktopProxyLinkUse => 'Використати';
+
+  @override
+  String get desktopCallsFilterMissed => 'Пропущені';
+
+  @override
+  String desktopChatsMissedCalls(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count пропущеного дзвінка',
+      many: '$count пропущених дзвінків',
+      few: '$count пропущені дзвінки',
+      one: '$count пропущений дзвінок',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopOwnDeviceRemoved => 'Цей пристрій відключено від вашого акаунта. Нові повідомлення сюди не надходять. Листування на пристрої збережено.';
+
+  @override
+  String get desktopThreadMessageGone => 'Повідомлення не знайдено — можливо, його видалено';
+
+  @override
+  String desktopThreadPinnedOf(int index, int total) {
+    return 'Закріплене $index з $total';
+  }
+
+  @override
+  String get desktopSendSpoilerOn => 'Сховати під спойлер';
+
+  @override
+  String get desktopSendSpoilerOff => 'Прибрати спойлер';
+
+  @override
+  String get desktopSendViewOnceOn => 'Одноразовий перегляд';
+
+  @override
+  String get desktopSendViewOnceOff => 'Звичайний перегляд';
+
+  @override
+  String get desktopSendCaptionAbove => 'Підпис над медіа';
+
+  @override
+  String get desktopSendCaptionBelow => 'Підпис під медіа';
+
+  @override
   String get desktopMediaSending => 'Надсилання…';
 
   @override
@@ -5965,6 +6045,11 @@ class AppLocalizationsUk extends AppLocalizations {
 
   @override
   String get desktopSyncSyncing => 'Синхронізація…';
+
+  @override
+  String desktopSyncLoadingMessages(int count) {
+    return 'Завантаження повідомлень · $count';
+  }
 
   @override
   String get desktopSyncReconnecting => 'Перепідключення…';
@@ -9712,4 +9797,41 @@ class AppLocalizationsUk extends AppLocalizations {
 
   @override
   String get meToolArrow => 'Стрілка';
+
+  @override
+  String get desktopMenuCopyImage => 'Копіювати зображення';
+
+  @override
+  String get desktopMenuCopyFile => 'Копіювати файл';
+
+  @override
+  String get desktopImageCopied => 'Зображення скопійовано';
+
+  @override
+  String desktopFilesCopied(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Скопійовано $count файлу',
+      many: 'Скопійовано $count файлів',
+      few: 'Скопійовано $count файли',
+      one: 'Скопійовано $count файл',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopCopyMediaFailed => 'Не вдалося скопіювати';
+
+  @override
+  String get desktopDropFilesTitle => 'Надіслати без стиснення';
+
+  @override
+  String get desktopDropFilesHint => 'Файлами, в оригінальній якості';
+
+  @override
+  String get desktopDropQuickTitle => 'Надіслати швидко';
+
+  @override
+  String get desktopDropQuickHint => 'Фото й відео — зі стисненням';
 }

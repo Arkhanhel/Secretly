@@ -10,6 +10,8 @@ import '../calls/call_manager.dart';
 import '../calls/call_state.dart';
 import 'icons/app_icons.dart';
 import 'motion/app_dialogs.dart';
+import 'motion/glyph_swap.dart';
+import 'motion/motion.dart' show motionV2Active;
 import 'motion/press_feedback.dart';
 import 'widgets/call_return_banner.dart';
 import 'l10n.dart';
@@ -86,9 +88,14 @@ class SharedAudioTopIslands extends StatelessWidget {
     super.key,
     required this.controller,
     this.roomCall,
+    this.extraTopGap = 0,
   });
 
   final AppController controller;
+
+  /// Добавка к отступу сверху — под лентой папок (см.
+  /// [sharedTopIslandsUnderFoldersGap]).
+  final double extraTopGap;
 
   /// Плашка звонка в комнате («Идёт обсуждение») — нижней строкой той же
   /// пластины (23.11.2026: островки под шапкой всегда сливаются в один).
@@ -133,7 +140,12 @@ class SharedAudioTopIslands extends StatelessWidget {
       child: rowCount == 0
           ? const SizedBox(width: double.infinity)
           : Padding(
-              padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+              padding: EdgeInsets.fromLTRB(
+                10,
+                sharedTopIslandsTopGap + extraTopGap,
+                10,
+                6,
+              ),
               child: MediaQuery.withClampedTextScaling(
                 maxScaleFactor: 1.3,
                 child: FrostedIslandRowGroup(
@@ -166,10 +178,23 @@ double sharedTopIslandRowHeight(String id, {required int rowCount}) =>
       _ => rowCount == 1 ? kPinnedCallIslandRowHeight : kSharedAudioCallRowHeight,
     };
 
+/// Отступ пластины (музыка, звонок) сверху. v2 (03.12.2026, владелец:
+/// «мини-плеер далеко от папок»): 0 — зазор 4 pt до шапки или ленты папок
+/// дают они сами, как в переписке. Вне v2 — прежние 8.
+double get sharedTopIslandsTopGap => motionV2Active ? 0 : 8;
+
+/// Добавка к зазору между лентой папок и пластиной (музыка, голосовое,
+/// звонок). v2, 03.12.2026, владелец: «почти склеил — нужно такое же
+/// расстояние, как между верхними островами и папками». Снимок iPhone 11:
+/// шапка → папки — чистая тёмная полоса 4 pt (шапка отбрасывает тень вниз),
+/// папки → плеер при тех же 4 pt по раскладке — 0,5 pt: кант и свечение
+/// краёв обеих пластин съедают зазор. +4 pt — на глаз те же 4 pt.
+double get sharedTopIslandsUnderFoldersGap => motionV2Active ? 4 : 0;
+
 /// Полная высота пластины под шапкой (для места в списках).
-double sharedTopIslandsHeight(List<String> ids) {
+double sharedTopIslandsHeight(List<String> ids, {double extraTopGap = 0}) {
   if (ids.isEmpty) return 0;
-  var h = 8.0 + 6.0 + (ids.length - 1) * 0.5;
+  var h = sharedTopIslandsTopGap + extraTopGap + 6.0 + (ids.length - 1) * 0.5;
   for (final id in ids) {
     h += sharedTopIslandRowHeight(id, rowCount: ids.length);
   }
@@ -184,9 +209,13 @@ class SharedAudioTopIslandsReserve extends StatelessWidget {
     super.key,
     required this.controller,
     this.roomCallVisible = false,
+    this.extraTopGap = 0,
   });
 
   final AppController controller;
+
+  /// То же, что [SharedAudioTopIslands.extraTopGap].
+  final double extraTopGap;
 
   /// Звонок в комнате — строкой той же пластины ([SharedAudioTopIslands]).
   final bool roomCallVisible;
@@ -205,7 +234,7 @@ class SharedAudioTopIslandsReserve extends StatelessWidget {
             if (musicActive) 'music',
             if (callMinimized) 'call',
             if (roomCallVisible) 'room_call',
-          ]),
+          ], extraTopGap: extraTopGap),
         );
         if (manager == null) return reserve(false);
         return ValueListenableBuilder<CallState>(
@@ -331,7 +360,14 @@ class _NowPlayingIsland extends StatelessWidget {
             background: accent.withValues(alpha: isDark ? 0.22 : 0.14),
             onTap: onPlayPause,
             tooltip: isPlaying ? 'Pause' : 'Play',
-            child: AnimatedSwitcher(
+            child: GlyphSwap.active
+                ? GlyphSwap(child: Icon(
+                isPlaying ? AppIcons.pauseFill : AppIcons.playFill,
+                key: ValueKey<bool>(isPlaying),
+                size: 14,
+                color: accent,
+              ))
+                : AnimatedSwitcher(
               duration: const Duration(milliseconds: 160),
               transitionBuilder: (child, anim) =>
                   ScaleTransition(scale: anim, child: child),
@@ -350,7 +386,9 @@ class _NowPlayingIsland extends StatelessWidget {
               borderRadius: BorderRadius.circular(10),
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 6),
-                child: Text.rich(
+                child: LineSwap(
+                  key: ValueKey<String>(title),
+                  child: Text.rich(
                   TextSpan(
                     children: [
                       TextSpan(
@@ -372,6 +410,7 @@ class _NowPlayingIsland extends StatelessWidget {
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
+                ),
                 ),
               ),
             ),

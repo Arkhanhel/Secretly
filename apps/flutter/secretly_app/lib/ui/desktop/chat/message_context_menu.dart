@@ -44,6 +44,8 @@ class MessageContextMenu {
     VoidCallback? onForward,
     VoidCallback? onSave,
     VoidCallback? onSaveAs,
+    VoidCallback? onCopyImage,
+    VoidCallback? onCopyFile,
     VoidCallback? onContinueInTopic,
     VoidCallback? onCopySelection,
     VoidCallback? onCopy,
@@ -54,8 +56,27 @@ class MessageContextMenu {
     VoidCallback? onDelete,
     VoidCallback? onTranslate,
     bool translationShown = false,
+    VoidCallback? onRetrySend,
+    VoidCallback? onCancelSend,
   }) {
     final raw = <List<CtxMenuItem>>[
+      // 🔴 Красное (не ушедшее) сообщение — сначала то, что с ним делать
+      // (01.12.2026, как на телефоне): повторить или отменить отправку.
+      [
+        if (onRetrySend != null)
+          CtxMenuItem(
+            label: l10n.desktopMenuRetrySend,
+            icon: FluentIcons.arrow_clockwise_24_regular,
+            onTap: onRetrySend,
+          ),
+        if (onCancelSend != null)
+          CtxMenuItem(
+            label: l10n.desktopMediaCancelSend,
+            icon: FluentIcons.dismiss_24_regular,
+            isDanger: true,
+            onTap: onCancelSend,
+          ),
+      ],
       [
         if (onReply != null)
           CtxMenuItem(
@@ -117,6 +138,20 @@ class MessageContextMenu {
             label: l10n.desktopMenuCopyText,
             icon: FluentIcons.copy_24_regular,
             onTap: onCopy,
+          ),
+        // Вложение — в буфер: снимок картинкой, любой файл файлом (вставка
+        // в Finder или Проводник создаёт настоящий файл). 02.12.2026.
+        if (onCopyImage != null)
+          CtxMenuItem(
+            label: l10n.desktopMenuCopyImage,
+            icon: FluentIcons.image_copy_24_regular,
+            onTap: onCopyImage,
+          ),
+        if (onCopyFile != null)
+          CtxMenuItem(
+            label: l10n.desktopMenuCopyFile,
+            icon: FluentIcons.document_copy_24_regular,
+            onTap: onCopyFile,
           ),
         if (onSaveAs != null)
           CtxMenuItem(

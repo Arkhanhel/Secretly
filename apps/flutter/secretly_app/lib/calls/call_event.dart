@@ -110,11 +110,26 @@ CallRecordMediaType callRecordMediaTypeFromFlags({
   return isVideo ? CallRecordMediaType.video : CallRecordMediaType.audio;
 }
 
+/// Исход звонка для пузыря и журнала.
+///
+/// [answered] — на звонок ответили (фаза ушла дальше «звоним»); `null` —
+/// неизвестно (записи, собранные задним числом): тогда прежние правила.
+/// [remoteBusy] — собеседник отказал потому, что уже разговаривал.
+///
+/// 🔴 Разбор пузырей 30.11.2026: один `timeout` ставят ДВА таймера — 45 с
+/// звонка без ответа и 30 с соединения после ответа. Звонящий видел «Ошибка
+/// связи», когда ему просто не ответили. Новых значений результата не вводим:
+/// он ездит между устройствами строкой, и у выпущенных сборок незнакомое
+/// значение читается как «состоялся». «Нет ответа» — это `canceled` с
+/// причиной `timeout` (старые сборки покажут «Отменённый звонок»).
 CallRecordResult callRecordResultFromEndReason({
   required CallEndReason reason,
   required bool didConnect,
   required CallRecordDirection direction,
+  bool? answered,
+  bool remoteBusy = false,
 }) {
+  final incoming = direction == CallRecordDirection.incoming;
   switch (reason) {
     case CallEndReason.localHangup:
     case CallEndReason.remoteHangup:
@@ -138,15 +153,42 @@ CallRecordResult callRecordResultFromEndReason({
     case CallEndReason.remoteSuperseded:
       return CallRecordResult.failed;
     case CallEndReason.remoteDecline:
+      // Отказ занятого собеседника — «Абонент занят», а не «Отклонённый».
+      if (remoteBusy && !incoming) return CallRecordResult.busy;
+      return CallRecordResult.declined;
     case CallEndReason.localDecline:
       return CallRecordResult.declined;
     case CallEndReason.timeout:
-      return direction == CallRecordDirection.incoming
-          ? CallRecordResult.missed
-          : CallRecordResult.failed;
+      // Поговорили, и звонок кончился по сроку реле — это разговор.
+      if (didConnect) return CallRecordResult.completed;
+      if (incoming) {
+        // Ответили, но связь не поднялась — ошибка, а не «пропущенный».
+        return answered == true
+            ? CallRecordResult.failed
+            : CallRecordResult.missed;
+      }
+      // Звонили 45 с, никто не ответил — «Нет ответа», не «Ошибка связи».
+      if (answered == false) return CallRecordResult.canceled;
+      return CallRecordResult.failed;
     case CallEndReason.error:
+      // Поговорили, связь оборвалась — показываем разговор с длительностью.
+      if (didConnect) return CallRecordResult.completed;
+      // Ошибка у собеседника ещё до ответа — для него звонок пропущен.
+      if (incoming && answered == false) return CallRecordResult.missed;
       return CallRecordResult.failed;
   }
+}
+
+/// Исходящий звонок, на который не ответили за время звонка (см.
+/// [callRecordResultFromEndReason]): хранится как `canceled` + `timeout`.
+bool callRecordIsNoAnswer({
+  required CallRecordResult result,
+  required CallRecordDirection direction,
+  String? endReason,
+}) {
+  return result == CallRecordResult.canceled &&
+      direction == CallRecordDirection.outgoing &&
+      (endReason ?? '').trim() == CallEndReason.timeout.name;
 }
 
 String callRecordResultLabel(
@@ -155,8 +197,15 @@ String callRecordResultLabel(
   required bool isRu,
   required CallRecordDirection direction,
   required bool isVideo,
+  String? endReason,
 }) {
+  final noAnswer = callRecordIsNoAnswer(
+    result: result,
+    direction: direction,
+    endReason: endReason,
+  );
   if (l10n != null) {
+    if (noAnswer) return l10n.callRecordNoAnswer;
     switch (result) {
       case CallRecordResult.completed:
         if (direction == CallRecordDirection.outgoing) {
@@ -206,6 +255,7 @@ String callRecordResultLabel(
       if (isRu) return 'Ошибка связи';
       return 'Call failed';
     case CallRecordResult.canceled:
+      if (noAnswer) return isRu ? 'Нет ответа' : 'No answer';
       if (isRu) return 'Отменённый звонок';
       return 'Call canceled';
     case CallRecordResult.ongoing:
@@ -232,6 +282,7 @@ String buildCallEventPreviewText({
   required CallRecordDirection direction,
   required bool isVideo,
   required int durationMs,
+  String? endReason,
 }) {
   final label = callRecordResultLabel(
     result,
@@ -239,6 +290,7 @@ String buildCallEventPreviewText({
     isRu: isRu,
     direction: direction,
     isVideo: isVideo,
+    endReason: endReason,
   );
   if (result == CallRecordResult.completed && durationMs > 0) {
     return '$label · ${formatCallDurationShort(durationMs)}';

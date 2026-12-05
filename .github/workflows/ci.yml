@@ -108,8 +108,13 @@ jobs:
       # asked rustup for each target in parallel: two installs of the same
       # standard library collided ("detected conflict: rust-std-x86_64-apple-
       # darwin"). Installing both targets up front, one step, removes the race.
+      # Cargokit asks for the "stable" toolchain, not the one pinned in
+      # rust-toolchain.toml, so both get the targets (05.12.2026: installing
+      # them for the pinned one only left the race in place).
       - name: Install Rust targets for a universal build
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Cache CocoaPods
         uses: actions/cache@v4

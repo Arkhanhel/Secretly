@@ -55,7 +55,16 @@ class DesktopActiveCallBar extends StatefulWidget {
     this.onDirectReturn,
     this.onDirectToggleMic,
     this.onDirectEnd,
+    this.island = false,
+    this.compact = false,
   });
+
+  /// Остров над нижними островами левой панели (макет «Desktop Islands»)
+  /// вместо полосы во всю ширину окна.
+  final bool island;
+
+  /// Левая панель свёрнута в столбик: остров — одной кнопкой «вернуться».
+  final bool compact;
 
   /// Вернуться в окно созвона: получает комнату и её имя.
   final void Function(String roomId, String title) onReturn;
@@ -190,6 +199,20 @@ class _DesktopActiveCallBarState extends State<DesktopActiveCallBar> {
     final name = desktopCallPeerKnownName(s);
     final end = widget.onDirectEnd;
     final toggleMic = widget.onDirectToggleMic;
+    if (widget.island) {
+      return _CallIsland(
+        title: name.isEmpty ? l10n.contactDetailsCall : name,
+        subtitle: l10n.desktopCallReturn,
+        muted: s.isMuted,
+        micTooltip: s.isMuted ? l10n.desktopCallMicOn : l10n.desktopCallMicOff,
+        onMic: toggleMic == null ? null : () => toggleMic(),
+        endTooltip: l10n.callControlEnd,
+        onEnd: end,
+        returnTooltip: l10n.desktopCallReturn,
+        onReturn: widget.onDirectReturn,
+        compact: widget.compact,
+      );
+    }
     return _BarFrame(
       icon: FluentIcons.call_24_filled,
       text: name.isEmpty
@@ -231,6 +254,20 @@ class _DesktopActiveCallBarState extends State<DesktopActiveCallBar> {
     final muted =
         RoomCallManager.instance?.state.value.session?.selfParticipant?.muted ??
         false;
+    if (widget.island) {
+      return _CallIsland(
+        title: title.isEmpty ? l10n.desktopCallInProgress : title,
+        subtitle: l10n.desktopCallInProgress,
+        muted: muted,
+        micTooltip: muted ? l10n.desktopCallMicOn : l10n.desktopCallMicOff,
+        onMic: _busy ? null : _toggleMic,
+        endTooltip: l10n.desktopCallLeaveCall,
+        onEnd: widget.onLeave == null || _leaving ? null : _leave,
+        returnTooltip: l10n.desktopCallReturn,
+        onReturn: () => widget.onReturn(roomId, title),
+        compact: widget.compact,
+      );
+    }
     return _BarFrame(
       icon: FluentIcons.person_voice_20_filled,
       text: title.isEmpty
@@ -409,6 +446,320 @@ class _BarIconButton extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Идущий звонок — островом левой панели (макет «Desktop Islands»).
+///
+/// Зелёная кайма и динамик слева говорят «идёт разговор» боковым зрением;
+/// нажатие на текст возвращает в звонок, справа — микрофон и «завершить».
+/// В свёрнутой панели — одна зелёная кнопка «вернуться» с бегущим кольцом.
+class _CallIsland extends StatelessWidget {
+  const _CallIsland({
+    required this.title,
+    required this.subtitle,
+    required this.muted,
+    required this.micTooltip,
+    required this.onMic,
+    required this.endTooltip,
+    required this.onEnd,
+    required this.returnTooltip,
+    required this.onReturn,
+    required this.compact,
+  });
+
+  final String title;
+  final String subtitle;
+  final bool muted;
+  final String micTooltip;
+  final VoidCallback? onMic;
+  final String endTooltip;
+  final VoidCallback? onEnd;
+  final String returnTooltip;
+  final VoidCallback? onReturn;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = DColors.of(context);
+    final border = c.voice.withValues(alpha: 0.30);
+    if (compact) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Tooltip(
+          message: '$title · $returnTooltip',
+          child: HoverListener(
+            onTap: onReturn,
+            builder: (ctx, hovered, pressed) => DPressScale(
+              pressed: pressed,
+              scale: 0.88,
+              child: _Pulse(
+                color: c.voice,
+                child: Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    color: Color.alphaBlend(
+                      c.voice.withValues(alpha: hovered ? 0.30 : 0.20),
+                      c.elevated,
+                    ),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: border),
+                  ),
+                  child: Icon(
+                    FluentIcons.speaker_2_24_filled,
+                    size: 21,
+                    color: c.voice,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(28),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: c.isDark ? 0.40 : 0.12),
+              blurRadius: 30,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(28),
+          child: Container(
+            height: 56,
+            padding: const EdgeInsets.fromLTRB(8, 0, 6, 0),
+            decoration: BoxDecoration(
+              color: Color.alphaBlend(
+                c.voice.withValues(alpha: 0.08),
+                c.elevated.withValues(alpha: 0.92),
+              ),
+              borderRadius: BorderRadius.circular(28),
+              border: Border.all(color: border),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Tooltip(
+                    message: returnTooltip,
+                    child: HoverListener(
+                      onTap: onReturn,
+                      builder: (ctx, hovered, pressed) => DPressScale(
+                        pressed: pressed,
+                        scale: 0.97,
+                        child: Row(
+                          children: [
+                            _Pulse(
+                              color: c.voice,
+                              child: Container(
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: c.voice.withValues(alpha: 0.16),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  FluentIcons.speaker_2_24_filled,
+                                  size: 19,
+                                  color: c.voice,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: DType.label.copyWith(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: c.voice,
+                                    ),
+                                  ),
+                                  Text(
+                                    subtitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: DType.tiny.copyWith(
+                                      fontSize: 12,
+                                      color: hovered
+                                          ? c.textPrimary
+                                          : c.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                if (onMic != null) ...[
+                  _IslandRound(
+                    icon: muted
+                        ? FluentIcons.mic_off_24_filled
+                        : FluentIcons.mic_24_filled,
+                    tooltip: micTooltip,
+                    background: muted
+                        ? c.danger.withValues(alpha: 0.18)
+                        : c.textPrimary.withValues(alpha: 0.08),
+                    color: muted ? c.danger : c.textPrimary,
+                    onTap: onMic,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                _IslandRound(
+                  icon: FluentIcons.call_end_24_filled,
+                  tooltip: endTooltip,
+                  background: c.danger,
+                  color: Colors.white,
+                  onTap: onEnd,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _IslandRound extends StatelessWidget {
+  const _IslandRound({
+    required this.icon,
+    required this.tooltip,
+    required this.background,
+    required this.color,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final Color background;
+  final Color color;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      waitDuration: const Duration(milliseconds: 500),
+      child: Semantics(
+        button: true,
+        enabled: onTap != null,
+        label: tooltip,
+        child: HoverListener(
+          onTap: onTap,
+          cursor: onTap == null
+              ? SystemMouseCursors.basic
+              : SystemMouseCursors.click,
+          builder: (ctx, hovered, pressed) => Opacity(
+            opacity: onTap == null ? 0.5 : 1,
+            child: AnimatedScale(
+              scale: pressed && onTap != null ? 0.84 : (hovered ? 1.05 : 1),
+              duration: DMotion.of(
+                context,
+                pressed ? DMotion.press : const Duration(milliseconds: 360),
+              ),
+              curve: pressed ? DMotion.standard : DMotion.easeOutBack,
+              child: AnimatedContainer(
+                duration: DMotion.fast,
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: background,
+                  shape: BoxShape.circle,
+                ),
+                child: DMorphIcon(
+                  icon,
+                  size: 19,
+                  color: color,
+                  style: DMorphStyle.spin,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Мягко расходящееся кольцо — «на связи». С пониженным движением кольца нет.
+class _Pulse extends StatefulWidget {
+  const _Pulse({required this.color, required this.child});
+
+  final Color color;
+  final Widget child;
+
+  @override
+  State<_Pulse> createState() => _PulseState();
+}
+
+class _PulseState extends State<_Pulse> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1600),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (DMotion.reduced(context)) {
+      _c.stop();
+    } else if (!_c.isAnimating) {
+      _c.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Своя граница отрисовки: кольцо бежит, пока идёт звонок, и без неё
+    // перерисовывало бы всё окно (см. разбор нагрузки ПК от рамок, 15.11).
+    return RepaintBoundary(child: _ring());
+  }
+
+  Widget _ring() {
+    return AnimatedBuilder(
+      animation: _c,
+      builder: (ctx, child) {
+        final t = _c.value;
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            boxShadow: [
+              BoxShadow(
+                color: widget.color.withValues(alpha: 0.45 * (1 - t)),
+                spreadRadius: 6 * t,
+              ),
+            ],
+          ),
+          child: child,
+        );
+      },
+      child: widget.child,
     );
   }
 }

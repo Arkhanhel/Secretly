@@ -5,11 +5,11 @@ import '../../../../l10n/app_localizations.dart';
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/desktop_file_probe.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../../app/app_controller.dart';
@@ -222,7 +222,7 @@ class _GalleryLoadError extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
-              FluentIcons.error_circle_24_regular,
+              CupertinoIcons.exclamationmark_circle,
               size: 22,
               color: c.textTertiary,
             ),
@@ -322,7 +322,7 @@ class _LinkRow extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(FluentIcons.link_24_regular, size: 16, color: c.accentPrimary),
+            Icon(CupertinoIcons.link, size: 16, color: c.accentPrimary),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -525,7 +525,7 @@ class _MediaTileState extends State<_MediaTile> {
               if (_isVideo)
                 const Center(
                   child: Icon(
-                    FluentIcons.play_circle_24_filled,
+                    CupertinoIcons.play_circle_fill,
                     color: Colors.white,
                     size: 36,
                   ),
@@ -588,7 +588,7 @@ class _MediaTileState extends State<_MediaTile> {
       }
       return Center(
         child: Icon(
-          FluentIcons.play_circle_24_regular,
+          CupertinoIcons.play_circle,
           color: c.textSecondary,
           size: 28,
         ),
@@ -597,7 +597,7 @@ class _MediaTileState extends State<_MediaTile> {
     if (_phase == _TilePhase.gone) {
       return Center(
         child: Icon(
-          FluentIcons.image_off_24_regular,
+          CupertinoIcons.exclamationmark_triangle,
           color: c.textTertiary,
           size: 26,
         ),
@@ -616,7 +616,7 @@ class _MediaTileState extends State<_MediaTile> {
     }
     return Center(
       child: Icon(
-        FluentIcons.arrow_download_24_regular,
+        CupertinoIcons.arrow_down_circle,
         color: c.textSecondary,
         size: 26,
       ),
@@ -685,13 +685,13 @@ class _MediaTileState extends State<_MediaTile> {
           CtxMenuItem(
             label: _isVideo ? l10n.desktopGalleryOpen : l10n.desktopGalleryView,
             icon: _isVideo
-                ? FluentIcons.open_24_regular
-                : FluentIcons.eye_24_regular,
+                ? CupertinoIcons.arrow_up_right_square
+                : CupertinoIcons.eye,
             onTap: () => _primaryTap(context),
           ),
           CtxMenuItem(
             label: l10n.desktopGalleryOpenInSystem,
-            icon: FluentIcons.window_apps_24_regular,
+            icon: CupertinoIcons.square_grid_2x2,
             onTap: () => _openInDefaultApp(context),
           ),
         ],
@@ -702,12 +702,12 @@ class _MediaTileState extends State<_MediaTile> {
                 : (Platform.isWindows
                       ? l10n.desktopGalleryRevealExplorer
                       : l10n.desktopGalleryOpenFolder),
-            icon: FluentIcons.folder_open_24_regular,
+            icon: CupertinoIcons.folder,
             onTap: () => _revealInFinder(context),
           ),
           CtxMenuItem(
             label: l10n.desktopGalleryCopyPath,
-            icon: FluentIcons.copy_24_regular,
+            icon: CupertinoIcons.doc_on_doc,
             onTap: () => _copyPath(context),
           ),
         ],
@@ -790,8 +790,8 @@ class _FileTile extends StatelessWidget {
     final mo = dt.month.toString().padLeft(2, '0');
     final size = _formatSize(item.attachment.sizeBytes, l10n);
     final icon = kind == _ListKind.audio
-        ? FluentIcons.music_note_2_24_regular
-        : FluentIcons.document_24_regular;
+        ? CupertinoIcons.music_note
+        : CupertinoIcons.doc;
 
     return GestureDetector(
       onSecondaryTapDown: (d) => _openMenu(context, d.globalPosition),
@@ -896,7 +896,7 @@ class _FileTile extends StatelessWidget {
         [
           CtxMenuItem(
             label: l10n.desktopGalleryOpen,
-            icon: FluentIcons.open_24_regular,
+            icon: CupertinoIcons.arrow_up_right_square,
             onTap: () => _openInDefaultApp(context),
           ),
         ],
@@ -907,12 +907,12 @@ class _FileTile extends StatelessWidget {
                 : (Platform.isWindows
                       ? l10n.desktopGalleryRevealExplorer
                       : l10n.desktopGalleryOpenFolder),
-            icon: FluentIcons.folder_open_24_regular,
+            icon: CupertinoIcons.folder,
             onTap: () => _revealInFinder(context),
           ),
           CtxMenuItem(
             label: l10n.desktopGalleryCopyPath,
-            icon: FluentIcons.copy_24_regular,
+            icon: CupertinoIcons.doc_on_doc,
             onTap: () => _copyPath(context),
           ),
         ],

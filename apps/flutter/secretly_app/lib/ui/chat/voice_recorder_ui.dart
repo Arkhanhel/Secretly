@@ -18,9 +18,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show Ticker;
 
 import '../icons/adaptive_icons.dart';
 import '../motion/motion.dart';
+import 'composer_drops.dart' show ComposerDropIcons;
+import 'record_aura.dart';
 import 'voice_recorder_controller.dart';
 
 const Color kVoiceRed = Color(0xFFFF5A5F);
@@ -505,7 +508,8 @@ class _LiveWavePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    const bar = 3.0, gap = 2.0;
+    // 29.11.2026: уже и чаще (как в пузыре), высота — с контрастом.
+    const bar = 2.0, gap = 1.5;
     final n = (size.width / (bar + gap)).floor();
     final paint = Paint()
       ..color = color
@@ -514,7 +518,7 @@ class _LiveWavePainter extends CustomPainter {
     final start = math.max(0, samples.length - n);
     var x = size.width - bar / 2;
     for (var i = samples.length - 1; i >= start; i--) {
-      final h = 3 + samples[i] * (size.height - 6);
+      final h = 3 + voiceLevelContrast(samples[i]) * (size.height - 6);
       final cy = size.height / 2;
       canvas.drawLine(Offset(x, cy - h / 2), Offset(x, cy + h / 2), paint);
       x -= bar + gap;
@@ -768,9 +772,23 @@ class VoiceRecorderOverlay extends StatelessWidget {
         final c = rect.center;
         final holding = phase == VoicePhase.holding;
         final locked = phase == VoicePhase.locked;
+        final v2 = motionV2Active;
         return Stack(
           clipBehavior: Clip.none,
           children: [
+            // Движение v2: круг с аурой-каплями — под пальцем, а в замке на
+            // месте кнопки отправки; позади капсулы замка и «Стоп».
+            if (v2)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: VoiceRecordOrb(
+                    controller: controller,
+                    anchor: anchor,
+                    accentTop: accentTop,
+                    accentBottom: accentBottom,
+                  ),
+                ),
+              ),
             // Капсула замка: тянешь вверх — сжимается, замок закрывается.
             if (holding)
               ValueListenableBuilder<Offset>(
@@ -831,7 +849,7 @@ class VoiceRecorderOverlay extends StatelessWidget {
                 ),
               ),
             // Большой круг под пальцем.
-            if (holding)
+            if (holding && !v2)
               Positioned.fill(
                 child: IgnorePointer(
                   child: _BigCircle(
@@ -960,6 +978,276 @@ class _BigCircle extends StatelessWidget {
       ),
     );
   }
+}
+
+enum _OrbGlyph { mic, trash, send }
+
+/// Движение v2 (docs/TZ_MOTION_TELEGRAM_2026-12.md, § 10): круг записи с
+/// аурой, как у Telegram. При удержании — под пальцем; после замка плавно
+/// садится на кнопку отправки, внутри стрелка, волны продолжают слушать
+/// голос; при отправке, просмотре и отмене — уходит в кнопку. Касаний не
+/// ловит: отправку в замке принимает кнопка под ним.
+class VoiceRecordOrb extends StatefulWidget {
+  const VoiceRecordOrb({
+    super.key,
+    required this.controller,
+    required this.anchor,
+    required this.accentTop,
+    required this.accentBottom,
+  });
+
+  final VoiceRecorderController controller;
+  final Rect? Function() anchor;
+  final Color accentTop;
+  final Color accentBottom;
+
+  /// Радиус круга, pt (84 pt в поперечнике, как прежде).
+  static const double radius = 42;
+
+  @override
+  State<VoiceRecordOrb> createState() => _VoiceRecordOrbState();
+}
+
+class _VoiceRecordOrbState extends State<VoiceRecordOrb>
+    with TickerProviderStateMixin {
+  final RecordAura _aura = RecordAura();
+  final _OrbFrame _frame = _OrbFrame();
+  late final Ticker _ticker;
+  late final AnimationController _presence = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 340),
+    reverseDuration: const Duration(milliseconds: 220),
+  );
+  late final CurvedAnimation _presenceCurve = CurvedAnimation(
+    parent: _presence,
+    curve: Springs.glassMorph.curve,
+    reverseCurve: Curves.easeInCubic,
+  );
+  final ValueNotifier<_OrbGlyph> _glyph = ValueNotifier(_OrbGlyph.mic);
+  Duration _last = Duration.zero;
+  Offset? _pos;
+  double _red = 0;
+  bool _still = false;
+
+  VoiceRecorderController get _c => widget.controller;
+
+  bool get _shown {
+    final p = _c.phase.value;
+    return p == VoicePhase.holding || p == VoicePhase.locked;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_onTick);
+    _c.phase.addListener(_sync);
+    _c.cancelArmed.addListener(_sync);
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(VoiceRecordOrb old) {
+    super.didUpdateWidget(old);
+    if (old.controller != widget.controller) {
+      old.controller.phase.removeListener(_sync);
+      old.controller.cancelArmed.removeListener(_sync);
+      _c.phase.addListener(_sync);
+      _c.cancelArmed.addListener(_sync);
+      _sync();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _still = motionReduced(context);
+  }
+
+  void _sync() {
+    final p = _c.phase.value;
+    final armed = _c.cancelArmed.value || p == VoicePhase.cancelling;
+    if (_shown) {
+      _glyph.value = armed
+          ? _OrbGlyph.trash
+          : (p == VoicePhase.locked ? _OrbGlyph.send : _OrbGlyph.mic);
+      _presence.forward();
+      if (!_ticker.isActive) {
+        _last = Duration.zero;
+        _ticker.start();
+      }
+    } else {
+      if (armed) _glyph.value = _OrbGlyph.trash;
+      _presence.reverse();
+    }
+  }
+
+  Offset? _target() {
+    final rect = widget.anchor();
+    if (rect == null) return null;
+    final c = rect.center;
+    if (_c.phase.value != VoicePhase.holding) return c;
+    // Те же отклонения за пальцем, что у прежнего круга.
+    final d = _c.drag.value;
+    final vertical = d.dy.abs() > d.dx.abs();
+    final ox = vertical ? d.dx * 0.25 : math.max(d.dx, -170.0);
+    final oy = vertical
+        ? math.max(d.dy, -_c.lockDistance) * 0.9
+        : d.dy * 0.25;
+    return c + Offset(ox, oy);
+  }
+
+  void _onTick(Duration elapsed) {
+    final dt = (elapsed - _last).inMicroseconds / 1e6;
+    _last = elapsed;
+    final shown = _shown;
+    final target = shown ? _target() : null;
+    if (target != null) {
+      final holding = _c.phase.value == VoicePhase.holding;
+      final pos = _pos;
+      if (pos == null) {
+        _pos = target;
+      } else {
+        // За пальцем — почти вплотную; к кнопке в замке — мягко садится.
+        final tau = holding ? 0.03 : 0.11;
+        final k = 1 - math.exp(-dt.clamp(0.0, 0.05) / tau);
+        _pos = Offset.lerp(pos, target, k);
+      }
+    }
+    final armed = _c.cancelArmed.value || _c.phase.value == VoicePhase.cancelling;
+    _red += ((armed ? 1.0 : 0.0) - _red) *
+        (1 - math.exp(-dt.clamp(0.0, 0.05) / 0.09));
+    final live = _c.phase.value == VoicePhase.holding ||
+        _c.phase.value == VoicePhase.locked;
+    _aura.tick(
+      dt,
+      live ? recordAuraEnergy(_c.level.value) : 0,
+      still: _still,
+    );
+    if (!shown && _presence.value <= 0) {
+      _ticker.stop();
+      _pos = null;
+    }
+    _frame.ping();
+  }
+
+  @override
+  void dispose() {
+    _c.phase.removeListener(_sync);
+    _c.cancelArmed.removeListener(_sync);
+    _ticker.dispose();
+    _presenceCurve.dispose();
+    _presence.dispose();
+    _glyph.dispose();
+    _frame.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = ValueListenableBuilder<_OrbGlyph>(
+      valueListenable: _glyph,
+      builder: (context, g, _) => AnimatedSwitcher(
+        duration: const Duration(milliseconds: 260),
+        reverseDuration: const Duration(milliseconds: 140),
+        transitionBuilder: (c, a) => FadeTransition(
+          opacity: a,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.4, end: 1).animate(
+              CurvedAnimation(parent: a, curve: Springs.glassMorph.curve),
+            ),
+            child: c,
+          ),
+        ),
+        child: Icon(
+          switch (g) {
+            _OrbGlyph.mic => VoiceIcons.mic,
+            _OrbGlyph.trash => VoiceIcons.trash,
+            _OrbGlyph.send => ComposerDropIcons.sendAndroid,
+          },
+          key: ValueKey(g),
+          size: g == _OrbGlyph.send ? 30 : 32,
+          color: Colors.white,
+        ),
+      ),
+    );
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Positioned.fill(
+          child: RepaintBoundary(
+            child: CustomPaint(painter: _OrbPainter(this)),
+          ),
+        ),
+        AnimatedBuilder(
+          animation: _frame,
+          child: icon,
+          builder: (context, child) {
+            final p = _pos;
+            final t = _presenceCurve.value;
+            if (p == null || t <= 0) return const SizedBox.shrink();
+            const r = VoiceRecordOrb.radius;
+            return Positioned(
+              left: p.dx - r,
+              top: p.dy - r,
+              width: r * 2,
+              height: r * 2,
+              child: Opacity(
+                opacity: t.clamp(0.0, 1.0),
+                child: Transform.scale(
+                  scale: 0.5 + 0.5 * t,
+                  child: Center(child: child),
+                ),
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
+
+class _OrbFrame extends ChangeNotifier {
+  void ping() => notifyListeners();
+}
+
+class _OrbPainter extends CustomPainter {
+  _OrbPainter(this.s) : super(repaint: s._frame);
+  final _VoiceRecordOrbState s;
+
+  static const Color _redTop = Color(0xFFFF7A7E);
+  static const Color _redBottom = Color(0xFFE0404A);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = s._pos;
+    final t = s._presenceCurve.value;
+    if (p == null || t <= 0) return;
+    final e = s._aura.energy;
+    final red = s._red;
+    final w = s.widget;
+    final top = Color.lerp(recordAuraTint(w.accentTop, e * 0.6), _redTop, red)!;
+    final bottom = Color.lerp(w.accentBottom, _redBottom, red)!;
+    final halo = Color.lerp(recordAuraTint(w.accentTop, e), kVoiceRed, red)!;
+    const r = VoiceRecordOrb.radius;
+    s._aura.paint(canvas, p, r, halo, presence: t, still: s._still);
+    // Сам круг: чуть «дышит» с голосом, при появлении растёт из кнопки.
+    final cr = r * (0.5 + 0.5 * t) * (1 + 0.045 * e);
+    final rect = Rect.fromCircle(center: p, radius: cr);
+    final paint = Paint()
+      ..isAntiAlias = true
+      ..shader = LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [
+          top.withValues(alpha: t.clamp(0.0, 1.0)),
+          bottom.withValues(alpha: t.clamp(0.0, 1.0)),
+        ],
+      ).createShader(rect);
+    canvas.drawCircle(p, cr, paint);
+  }
+
+  @override
+  bool shouldRepaint(_OrbPainter old) => old.s != s;
 }
 
 class RecordLockPill extends StatefulWidget {

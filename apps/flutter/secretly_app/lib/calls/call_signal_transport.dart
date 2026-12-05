@@ -70,6 +70,9 @@ class CallSignalDeliveryPolicy {
   }) {
     switch (action.trim().toLowerCase()) {
       case 'ice':
+      // ТЗ звонков п. 2.4/2.6: «звонит» и пачка ICE — не критичные сигналы.
+      case 'ice_batch':
+      case 'ringing':
         return recovery ? recoveryIce : ice;
       case 'invite':
       case 'decline':

@@ -148,6 +148,40 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets(
+      '🔴 смена текстуры стекла не уничтожает прежнюю сразу '
+      '(29.11: фиолетовые рамки вокруг фото на iPhone)', (tester) async {
+    final controller = WallpaperBlurController();
+    controller.configureGradient(
+      cacheKey: 'solid:a',
+      colors: const <Color>[Color(0xFF112233), Color(0xFF445566)],
+      viewportSize: const Size(400, 800),
+      devicePixelRatio: 2.0,
+    );
+    final first = controller.texture!;
+    controller.configureGradient(
+      cacheKey: 'solid:b',
+      colors: const <Color>[Color(0xFF223344), Color(0xFF556677)],
+      viewportSize: const Size(400, 800),
+      devicePixelRatio: 2.0,
+    );
+    expect(identical(controller.texture, first), isFalse);
+    // Записанный кадр ещё может рисовать прежнюю текстуру — она жива.
+    expect(first.debugDisposed, isFalse);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(first.debugDisposed, isTrue, reason: 'освобождена через кадры');
+
+    final last = controller.texture!;
+    controller.dispose();
+    expect(last.debugDisposed, isFalse, reason: 'и при закрытии чата — не сразу');
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(last.debugDisposed, isTrue);
+  });
+
   testWidgets('configureStill decodes, blurs and swaps the texture',
       (tester) async {
     await tester.runAsync(() async {

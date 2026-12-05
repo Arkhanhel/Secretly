@@ -157,10 +157,12 @@ void main() {
       expect(p.contains('resendBudgetHasRoom('), isTrue, reason: 'бюджет Э-0');
     });
 
-    test('заявка — одному устройству, только в доле', () {
+    // Н-9 (28.11.2026): адресно — всегда, не только в доле NACK v2; веер
+    // уносил заявку чужим устройствам собеседника, и те сбрасывали сессию.
+    test('заявка — одному устройству, всегда', () {
       final flush = body('Future<int> _flushPendingReceiptsBestEffort()', 9000);
       expect(flush.contains('if (nackOnlyToSender) break;'), isTrue);
-      expect(flush.contains('_nackV2Active &&'), isTrue);
+      expect(flush.contains('final nackOnlyToSender = isNackRecord;'), isTrue);
     });
 
     test('прежний сброс по-прежнему не ждёт', () {

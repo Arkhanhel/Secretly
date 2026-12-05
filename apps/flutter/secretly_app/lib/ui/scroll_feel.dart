@@ -354,8 +354,23 @@ const Duration kTouchSamplingOffset = Duration(milliseconds: -8);
 /// неровно и «зернит». Telegram (обычные View Android) получает касания,
 /// уже пересчитанные системой на время кадра. Flutter умеет так же, но по
 /// умолчанию выключено. iPhone касания отдаёт в такт экрану — не трогаем.
+/// Опыт 29.11.2026 (владелец: «при листании пузыри очень мелко
+/// подтормаживают», замер: ровные 60 к/с без пропусков): то же сглаживание на
+/// iPhone — только в проверочной сборке с флагом, пока не сравнили на ощупь.
+///
+/// 03.12.2026 — включено на iPhone по умолчанию. Замер iPhone 11 (iOS 850,
+/// зонд `SECRETLY_SCROLL_PROBE`): кадр ~2 мс при бюджете 16,7, пропусков нет,
+/// но под пальцем 58 % кадров с неровным шагом — касания идут чаще экрана и не
+/// в такт кадрам. Сборка 851 со сглаживанием — владелец: «теперь всё плавно».
+/// Откат — сборка с `--dart-define=SECRETLY_IOS_TOUCH_RESAMPLING=false`.
+const bool kIosTouchResampling = bool.fromEnvironment(
+  'SECRETLY_IOS_TOUCH_RESAMPLING',
+  defaultValue: true,
+);
+
 void enableTouchResamplingForAndroid() {
-  if (!kTouchResampling || !Platform.isAndroid) return;
+  final ios = kIosTouchResampling && Platform.isIOS;
+  if (!kTouchResampling || !(Platform.isAndroid || ios)) return;
   GestureBinding.instance
     ..resamplingEnabled = true
     ..samplingOffset = kTouchSamplingOffset;

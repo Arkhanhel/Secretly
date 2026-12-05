@@ -18,6 +18,7 @@ import 'details_panel.dart';
 import 'pane_widths.dart';
 import 'shortcuts_help.dart';
 import 'resizable_divider.dart';
+import 'nav_islands.dart';
 import 'sidebar.dart';
 import 'dnd_button.dart';
 import 'window_chrome.dart';
@@ -49,7 +50,25 @@ class DesktopShell extends StatefulWidget {
     this.onNavigateHistory,
     this.windowTitle = 'Secretly',
     this.activeCallBar,
+    this.navIslandsBuilder,
+    this.activeCallIslandBuilder,
   });
+
+  /// Идущий звонок островом в левой панели — вместо [activeCallBar] над
+  /// окном, когда панель собрана островами ([navIslandsBuilder]).
+  final Widget Function(bool compact)? activeCallIslandBuilder;
+
+  /// Нижние острова панели списка вместо рейки значков (см. [kDesktopIslandsNav]).
+  ///
+  /// Задан — рейки нет вовсе, а каждый раздел получает свою панель списка уже
+  /// с островами поверх нижнего края ([DesktopShellApi.listChrome]).
+  final Widget Function(
+    BuildContext context,
+    DesktopSection section,
+    ValueChanged<DesktopSection> selectSection,
+    bool compact,
+  )?
+  navIslandsBuilder;
 
   final Widget Function(
     BuildContext,
@@ -149,7 +168,16 @@ class DesktopShellApi {
     this.folderCycle,
     this.muteRequests,
     this.closeChatRequests,
+    this.listChrome,
+    this.openSpotlight,
   });
+
+  /// ⌘K — общий поиск и команды (подсказка в поле поиска списка).
+  final VoidCallback? openSpotlight;
+
+  /// Обернуть панель списка раздела островами навигации. `null` — островов
+  /// нет (рейка на месте).
+  final Widget Function(Widget list)? listChrome;
 
   final bool detailsOpen;
   final VoidCallback toggleDetails;
@@ -240,7 +268,10 @@ class _DesktopShellState extends State<DesktopShell> {
   /// Всё, что стоит в ряду помимо самих колонок: рейка, шов «список |
   /// переписка» в точку и — при открытой панели — её ручка в восемь точек.
   /// Без них переписка уходила под свой пол ровно на их ширину.
-  double get _fixedW => kRailWidth + 1 + (_detailsOpen ? 8 : 0);
+  double get _fixedW =>
+      (widget.navIslandsBuilder == null ? kRailWidth : 0) +
+      1 +
+      (_detailsOpen ? 8 : 0);
 
   /// Incremented on every Cmd+F. The open conversation watches this and opens
   /// its search bar; the shell does not need to know which chat that is.
@@ -563,6 +594,20 @@ class _DesktopShellState extends State<DesktopShell> {
       onListResizeEnd: _endListDrag,
       listCompact: _listCompact,
       onListExpand: _expandList,
+      openSpotlight: widget.onOpenSpotlight,
+      listChrome: widget.navIslandsBuilder == null
+          ? null
+          : (list) => DesktopNavFrame(
+              compact: _listCompact,
+              list: list,
+              callIsland: widget.activeCallIslandBuilder?.call(_listCompact),
+              islands: widget.navIslandsBuilder!(
+                context,
+                _section,
+                _selectSection,
+                _listCompact,
+              ),
+            ),
     );
 
     return Shortcuts(
@@ -755,11 +800,16 @@ class _DesktopShellState extends State<DesktopShell> {
                     navForward: forward,
                   ),
                 ),
-                if (widget.activeCallBar != null) widget.activeCallBar!,
+                if (widget.activeCallBar != null &&
+                    (widget.navIslandsBuilder == null ||
+                        widget.activeCallIslandBuilder == null))
+                  widget.activeCallBar!,
                 Expanded(
                   child: Row(
                     children: [
-                      if (widget.sidebarBuilder != null)
+                      if (widget.navIslandsBuilder != null)
+                        const SizedBox.shrink()
+                      else if (widget.sidebarBuilder != null)
                         widget.sidebarBuilder!(
                           context,
                           _section,

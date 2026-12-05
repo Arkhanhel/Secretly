@@ -35,10 +35,11 @@ does, not after.
 ## Supported versions
 
 We fix security issues in the current release on each platform and do not
-backport. On 26 September 2026 that is Android 1.8.61, macOS 1.8.61 and
-Windows 1.8.61; the App Store still serves iOS 1.8.39, with 1.8.61 in
-TestFlight. [docs/VERIFY.md](docs/VERIFY.md) lists every released build with
-its checksum and the git tag of its source.
+backport. On 5 December 2026 that is 1.9.2 on every platform: build 825 for
+iOS and Android (handed to the stores on 1 December 2026; each store's listing
+shows what it serves) and build 830 for macOS and Windows.
+[docs/VERIFY.md](docs/VERIFY.md) lists every released build with its checksum
+and the git tag of its source.
 
 ## Scope
 

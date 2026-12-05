@@ -37,6 +37,9 @@ class AppBackground extends InheritedWidget {
   static AppBackground? _scope(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<AppBackground>();
 
+  /// Весь фон страницы (градиент, свой «Фон», тема) или `null` вне его.
+  static AppBackground? scopeOf(BuildContext context) => _scope(context);
+
   static Gradient? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<AppBackground>()?.gradient;
 

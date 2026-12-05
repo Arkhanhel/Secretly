@@ -12,6 +12,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app/app_controller.dart';
+import '../app/calls2_flags.dart';
 import '../app/contact_action_failure.dart';
 import '../diagnostics/diag_log.dart';
 import '../push/push_wake_service.dart';
@@ -1764,6 +1765,14 @@ class CallManager {
       isUiMinimized: false,
     );
 
+    // 🔴 30.11.2026 (проверочная 820, Android заблокирован, звонок с iPhone):
+    // имя и фото подтягиваются ДО разбора нажатой кнопки. Раньше вызов стоял
+    // ниже раннего выхода: «Принять» из уведомления → выход → экран звонка с
+    // «Звонок» и «?» вместо имени и фото на весь разговор.
+    if (peerProfileId.isNotEmpty) {
+      unawaited(_refreshIncomingPeerDetails(peerProfileId));
+    }
+
     // К-4: буфер нативного действия — на ОДИН слот, и «Принять», нажатое в
     // уведомлении, лежит именно в нём. Порядок тот же, что у приглашения.
     if (_consumePendingNativeActionForCurrentRinging()) return;
@@ -1777,9 +1786,6 @@ class CallManager {
     // тронет, потому что обработчик пропустит его целиком.
     if (!_shouldSuppressFlutterIncomingRingtone()) {
       unawaited(_startRingtone(incoming: true));
-    }
-    if (peerProfileId.isNotEmpty) {
-      unawaited(_refreshIncomingPeerDetails(peerProfileId));
     }
   }
 
@@ -2014,7 +2020,7 @@ class CallManager {
         'CallManager',
         'connectivity changed while transport is degraded; reopening ICE restart budget',
       );
-      _iceRestartAttempts = 0;
+      _reopenIceRestartBudget();
     }
     _ensureReconnectWatchdog();
     _ensureReconnectingPoll();
@@ -2476,7 +2482,7 @@ class CallManager {
     );
     _connectivityFollowUpRecoveryAttempts += 1;
     if (_iceRestartAttempts > 0) {
-      _iceRestartAttempts = 0;
+      _reopenIceRestartBudget();
     }
     _ensureReconnectWatchdog();
     _refreshCallIceConfigForRecoveryInBackground(
@@ -2605,7 +2611,7 @@ class CallManager {
         'CallManager',
         'relay reconnected while call transport is degraded; reopening ICE restart budget',
       );
-      _iceRestartAttempts = 0;
+      _reopenIceRestartBudget();
     }
 
     _ensureReconnectWatchdog();
@@ -2682,6 +2688,7 @@ class CallManager {
           peerProfileId: peerProfileId,
           video: video,
           callId: callId,
+          createdAtMs: _outgoingInviteCreatedAtMs,
         );
         inviteOk = true;
       } catch (e) {
@@ -2762,7 +2769,7 @@ class CallManager {
         callId: callId,
         callAttemptId: callAttemptId,
         direction: CallDirection.outgoing,
-        startedAtMs: DateTime.now().millisecondsSinceEpoch,
+        startedAtMs: _outgoingInviteStartedAtMs(),
         peerProfileId: peerProfileId,
         peerName: peerName,
         peerAvatarPath: peerAvatarPath,
@@ -2941,6 +2948,21 @@ class CallManager {
         },
       );
       return;
+    }
+    // П. 2.11: фаза меняется только после `await _stopRingtone`, и второе
+    // нажатие успевало пройти проверку фазы — лишний need_offer, а в голосовом
+    // звонке ещё и «свежая сессия» у звонящего.
+    if (controller.calls2On(Calls2Feature.acceptGuard)) {
+      final key = s.callAttemptId.isEmpty ? s.callId : s.callAttemptId;
+      if (key.isNotEmpty && key == _acceptInFlightAttemptKey) {
+        callOpLog(
+          'CallManager',
+          'accept_duplicate_ignored',
+          fields: <String, Object?>{'callId': s.callId},
+        );
+        return;
+      }
+      _acceptInFlightAttemptKey = key;
     }
     // Stamp the accept time so onAppLifecycleStateChanged can skip
     // the redundant _pushCallScreen triggered by the activity transition.
@@ -3165,6 +3187,19 @@ class CallManager {
     final next = !s.isMuted;
     await _session?.setAudioEnabled(!next);
     state.value = s.copyWith(isMuted: next);
+  }
+
+  Future<void> _applyNativeMute(bool muted) async {
+    await _session?.setAudioEnabled(!muted);
+    final s = state.value;
+    if (s.isActive && s.isMuted != muted) {
+      state.value = s.copyWith(isMuted: muted);
+    }
+    callOpLog(
+      'CallManager',
+      'native_mute_applied',
+      fields: <String, Object?>{'muted': muted, 'callId': s.callId},
+    );
   }
 
   bool _shouldUseRecoveryIceDelivery() {
@@ -3624,13 +3659,18 @@ class CallManager {
             );
             return;
           }
-          // Busy — decline automatically.
+          // Busy — decline automatically. Причина `busy`: звонящий увидит
+          // «Абонент занят», а не «Отклонённый» (30.11.2026).
           await controller.sendCallDecline(
             peerProfileId: sig.fromProfileId,
             toDeviceIds: _busyDeclineTargets(sig),
             callId: sig.callId,
             callAttemptId: sig.callAttemptId,
+            reason: 'busy',
           );
+          // А занятый должен узнать, что ему звонили: «Пропущенный звонок».
+          // Раньше звонок пропадал бесследно (разбор 30.11.2026).
+          unawaited(_recordBusyMissedCall(sig));
           return;
         }
         // Guard: drop stale invites (relay can re-deliver up to 90s; ring
@@ -3729,6 +3769,7 @@ class CallManager {
         }
         _setCallActive(true);
         await _presentIncomingCallSurface();
+        _maybeSendRinging(sig);
         _startRingTimeout();
         if (!_shouldSuppressFlutterIncomingRingtone()) {
           unawaited(_startRingtone(incoming: true));
@@ -3920,6 +3961,27 @@ class CallManager {
             phase: s.phase,
             awaitingRemoteAnswer: awaitingRemoteAnswer,
           );
+          // 🔴 30.11.2026 (разбор 819): собеседник прислал ПОВТОР уже
+          // отвеченного предложения (старые сборки Android так делали,
+          // включая камеру в ответ на наше видео). Вежливая сторона
+          // откатывала своё видео-предложение и соглашалась на «только
+          // звук». Старее применённого — повтор всегда; та же версия во
+          // время нашего ожидания ответа — тоже повтор, а не встречное
+          // предложение. Ту же версию в покое не трогаем: так приходит
+          // переотправка предложения, на которое потерялся наш ответ.
+          final cmp = await offerSession.compareWithAppliedRemote(sdp);
+          if (cmp != null && (cmp < 0 || (cmp == 0 && awaitingRemoteAnswer))) {
+            callOpLog(
+              'CallManager',
+              'stale_remote_offer_ignored',
+              fields: <String, Object?>{
+                'callId': s.callId,
+                'cmp': cmp,
+                'awaitingAnswer': awaitingRemoteAnswer,
+              },
+            );
+            return;
+          }
           if (shouldIgnoreIncomingOffer(
             phase: s.phase,
             awaitingRemoteAnswer: awaitingRemoteAnswer,
@@ -3988,7 +4050,8 @@ class CallManager {
           return;
         }
         final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (nowMs - _lastNeedOfferHandledAtMs < 1000) {
+        if (nowMs - _lastNeedOfferHandledAtMs <
+            (_recoveryBackoffOn ? 5000 : 1000)) {
           return;
         }
         if (shouldDeferNeedOfferDuringOutgoingBootstrap(
@@ -4165,6 +4228,25 @@ class CallManager {
         );
         break;
 
+      case 'ringing':
+        // ТЗ звонков п. 2.4: устройство собеседника показало входящий.
+        if (s.phase == CallPhase.ringingOutgoing &&
+            !s.remoteRinging &&
+            shouldAcceptSignalForCurrentCall(
+              currentCallId: s.callId,
+              currentCallAttemptId: s.callAttemptId,
+              signalCallId: sig.callId,
+              signalCallAttemptId: sig.callAttemptId,
+            )) {
+          state.value = s.copyWith(remoteRinging: true);
+          callOpLog(
+            'CallManager',
+            'remote_ringing',
+            fields: <String, Object?>{'callId': s.callId},
+          );
+        }
+        break;
+
       case 'decline':
         if (shouldAcceptSignalForCurrentCall(
           currentCallId: s.callId,
@@ -4172,7 +4254,10 @@ class CallManager {
           signalCallId: sig.callId,
           signalCallAttemptId: sig.callAttemptId,
         )) {
-          await _endCall(CallEndReason.remoteDecline);
+          await _endCall(
+            CallEndReason.remoteDecline,
+            remoteBusy: sig.reason == 'busy',
+          );
         }
         break;
 
@@ -4303,7 +4388,11 @@ class CallManager {
             priorIceRestartAttempts: _iceRestartAttempts,
             preferHardRecovery: true,
           );
-      if (shouldUseFreshTransport) {
+      if (existingSession == null ||
+          _capFreshSessionRecovery(
+            shouldUseFreshTransport,
+            source: '_resendOfferRecovery',
+          )) {
         await _startRecoveryOfferWithFreshSession(
           snapshot: current,
           reason: reason,
@@ -4774,6 +4863,8 @@ class CallManager {
     required bool forceIceRefresh,
   }) async {
     final session = WebRtcCallSession();
+    session.mediaQualityEnabled =
+        () => controller.calls2On(Calls2Feature.mediaQuality);
     final fetchedIceConfig = await _getCallIceConfigForRecovery(
       forceRefresh: forceIceRefresh,
     );
@@ -5051,6 +5142,7 @@ class CallManager {
       _iceRestartInFlightSafetyTimer = null;
       _iceRestartAttempts = 0;
       _iceRestartInFlight = false;
+      _resetRecoveryEpisode();
       // Cancel any pending connectivity-handoff recovery — the call is
       // connected, so the follow-up recovery attempt is no longer needed.
       _connectivityHandoffRecoveryTimer?.cancel();
@@ -5344,6 +5436,144 @@ class CallManager {
 
   int _iceRestartAttempts = 0;
 
+  // ── ТЗ звонков этап 2, п. 2.1 `recovery_backoff` (30.11.2026) ─────────────
+  // Прод 29.11: 2 352 отброшенных сигнала за 4,3 мин от одной пары — опрос
+  // «переподключение» раз в 1,5 с снимал свою же блокировку, сбрасывал счётчик
+  // 6→3 и со 2-й попытки каждый раз пересоздавал соединение. Под флагом:
+  // попытки с паузами, «свежая сессия» — не чаще раза за эпизод, лимит
+  // попыток открывается сменой сети не чаще раза в 5 с. Флаг выключен —
+  // поведение 1.9.2 (817) без изменений.
+  bool get _recoveryBackoffOn =>
+      controller.calls2On(Calls2Feature.recoveryBackoff);
+  int _lastRecoveryKickAtMs = 0;
+  int _lastIceBudgetReopenAtMs = 0;
+  int _freshSessionRecoveriesThisEpisode = 0;
+  int _lastOfferResendAtMs = 0;
+  int _offerResendCount = 0;
+  int _lastNeedOfferSentAtMs = 0;
+
+  // ── ТЗ звонков этап 2: п. 2.7 `glare_clock`, п. 2.11 `accept_guard` ──
+  /// Время приглашения, которое уходит собеседнику и хранится как своё
+  /// `startedAtMs` (п. 2.7): обе стороны сравнивают одни и те же числа.
+  int? _outgoingInviteCreatedAtMs;
+  /// Ключ попытки, которую уже принимаем (п. 2.11): второе «Принять» той же
+  /// попытки игнорируется.
+  String _acceptInFlightAttemptKey = '';
+
+  // ── ТЗ звонков п. 2.4 `ringing` ──
+  /// Попытка, по которой «звонит» уже отправлен (по одному разу).
+  String _ringingSentAttemptKey = '';
+
+  /// Сообщить звонящему «звонит» — только если он сам объявил `ringing` в
+  /// приглашении (значит, его сборка это понимает) и у нас включена доля.
+  /// Только устройству, приславшему приглашение.
+  void _maybeSendRinging(CallSignalEvent sig) {
+    if (!sig.caps.contains('ringing')) return;
+    if (!controller.calls2On(Calls2Feature.ringing)) return;
+    final key = sig.callAttemptId.isEmpty ? sig.callId : sig.callAttemptId;
+    if (key.isEmpty || key == _ringingSentAttemptKey) return;
+    _ringingSentAttemptKey = key;
+    final fromDevice = (sig.fromDeviceId ?? '').trim();
+    unawaited(
+      controller
+          .sendCallRinging(
+            peerProfileId: sig.fromProfileId,
+            callId: sig.callId,
+            callAttemptId: sig.callAttemptId,
+            toDeviceIds: fromDevice.isEmpty ? null : <String>{fromDevice},
+          )
+          .catchError((Object e) {
+            callLog('CallManager', 'ringing send failed (best-effort): $e');
+          }),
+    );
+  }
+
+  /// Попытка восстановления моложе этого — ещё идёт, блокировку не трогаем.
+  @visibleForTesting
+  static const int recoveryLockStaleMs = 12000;
+
+  /// Пауза перед очередной попыткой восстановления (сделано попыток →
+  /// пауза): первая сразу, потом 2, 4 и 8 с.
+  @visibleForTesting
+  static int recoveryBackoffDelayMs(int attemptsSoFar) {
+    if (attemptsSoFar <= 0) return 0;
+    if (attemptsSoFar == 1) return 2000;
+    if (attemptsSoFar == 2) return 4000;
+    return 8000;
+  }
+
+  /// Решение тика опроса «переподключение» под флагом (п. 2.1): ждать или
+  /// запускать попытку. Чистая функция — проверяется тестом на модели шторма.
+  @visibleForTesting
+  static bool recoveryPollShouldKick({
+    required bool inFlight,
+    required int inFlightAgeMs,
+    required int msSinceLastKick,
+    required int attemptsSoFar,
+  }) {
+    if (inFlight && inFlightAgeMs < recoveryLockStaleMs) return false;
+    return msSinceLastKick >= recoveryBackoffDelayMs(attemptsSoFar);
+  }
+
+  /// Пауза между переотправками одного и того же offer / need_offer:
+  /// 2, 4, 8, 8… с.
+  @visibleForTesting
+  static int recoveryResendGapMs(int sentSoFar) {
+    if (sentSoFar <= 0) return 2000;
+    if (sentSoFar == 1) return 4000;
+    return 8000;
+  }
+
+  /// Смена сети снова открывает лимит попыток (под флагом — не чаще раза в 5 с,
+  /// иначе «мигающая» сеть превращала это в бесконечный поток попыток).
+  void _reopenIceRestartBudget() {
+    if (_recoveryBackoffOn) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (nowMs - _lastIceBudgetReopenAtMs < 5000) return;
+      _lastIceBudgetReopenAtMs = nowMs;
+      // Настоящая смена сети — повод попробовать сразу, без паузы.
+      _lastRecoveryKickAtMs = 0;
+    }
+    _iceRestartAttempts = 0;
+  }
+
+  /// Своё время начала исходящего звонка (п. 2.7). Под флагом — по часам
+  /// сервера, и ровно оно же уходит в приглашении (включая повторы), чтобы
+  /// при встречном звонке обе стороны сравнивали одинаковые числа. Флаг
+  /// выключен — часы устройства и свежее время в каждом приглашении, как в 817.
+  int _outgoingInviteStartedAtMs() {
+    if (controller.calls2On(Calls2Feature.glareClock)) {
+      final ms = ServerClock.instance.nowMs();
+      _outgoingInviteCreatedAtMs = ms;
+      return ms;
+    }
+    _outgoingInviteCreatedAtMs = null;
+    return DateTime.now().millisecondsSinceEpoch;
+  }
+
+  /// Эпизод восстановления кончился (соединились или звонок завершён).
+  void _resetRecoveryEpisode() {
+    _freshSessionRecoveriesThisEpisode = 0;
+    _lastRecoveryKickAtMs = 0;
+    _lastOfferResendAtMs = 0;
+    _offerResendCount = 0;
+    _lastNeedOfferSentAtMs = 0;
+  }
+
+  /// Под флагом «свежая сессия» (новое соединение) — не чаще раза за эпизод.
+  bool _capFreshSessionRecovery(bool wanted, {required String source}) {
+    if (!wanted || !_recoveryBackoffOn) return wanted;
+    if (_freshSessionRecoveriesThisEpisode >= 1) {
+      callLog(
+        'CallManager',
+        'fresh-session recovery capped (once per episode) source=$source; soft ICE restart instead',
+      );
+      return false;
+    }
+    _freshSessionRecoveriesThisEpisode++;
+    return true;
+  }
+
   void _ensureReconnectWatchdog() {
     _ensureReconnectingPoll();
     _reconnectWatchdogTimer ??= Timer(_reconnectWatchdogWindow, () async {
@@ -5484,6 +5714,15 @@ class CallManager {
       }
       final awaitingRemoteAnswer = await session.isAwaitingRemoteAnswer();
       if (awaitingRemoteAnswer && (_lastLocalOfferSdp?.isNotEmpty ?? false)) {
+        if (_recoveryBackoffOn) {
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - _lastOfferResendAtMs <
+              recoveryResendGapMs(_offerResendCount)) {
+            return;
+          }
+          _lastOfferResendAtMs = nowMs;
+          _offerResendCount++;
+        }
         callLog(
           'CallManager',
           'autoRestartIce suppressed while awaiting answer; resending cached offer',
@@ -5506,7 +5745,10 @@ class CallManager {
         priorIceRestartAttempts: _iceRestartAttempts,
         preferHardRecovery: preferHardRecovery,
       );
-      if (shouldUseFreshTransport) {
+      if (_capFreshSessionRecovery(
+        shouldUseFreshTransport,
+        source: '_autoRestartIce',
+      )) {
         await _startRecoveryOfferWithFreshSession(
           snapshot: s,
           reason: preferHardRecovery
@@ -5612,6 +5854,32 @@ class CallManager {
         return;
       }
     }
+    if (_recoveryBackoffOn) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      // Попытка ещё идёт — не трогаем её, пока она не «зависла»; новая —
+      // только после паузы.
+      if (!recoveryPollShouldKick(
+        inFlight: _iceRestartInFlight,
+        inFlightAgeMs: nowMs - _iceRestartInFlightStartedAtMs,
+        msSinceLastKick: nowMs - _lastRecoveryKickAtMs,
+        attemptsSoFar: _iceRestartAttempts,
+      )) {
+        return;
+      }
+      if (_iceRestartInFlight) {
+        _forceReleaseIceRestartLockIfStale(reason: 'reconnecting_poll_stale');
+      }
+      _lastRecoveryKickAtMs = nowMs;
+      callLog(
+        'CallManager',
+        'reconnecting poll tick: recovery attempt #${_iceRestartAttempts + 1} (backoff)',
+      );
+      await _autoRestartIce(
+        preferHardRecovery: false,
+        skipRelayReconcile: true,
+      );
+      return;
+    }
     callLog(
       'CallManager',
       'reconnecting poll tick: kicking another recovery attempt',
@@ -5657,7 +5925,40 @@ class CallManager {
     await _endCall(CallEndReason.error, failure: failure);
   }
 
-  Future<void> _endCall(CallEndReason reason, {CallFailure? failure}) async {
+  /// Пропущенный звонок у того, кто был занят другим разговором.
+  Future<void> _recordBusyMissedCall(CallSignalEvent sig) async {
+    if (sig.fromProfileId.isEmpty || sig.callId.isEmpty) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    try {
+      await controller.recordCallOutcome(
+        callId: sig.callId,
+        callAttemptId: sig.callAttemptId.isEmpty
+            ? sig.callId
+            : sig.callAttemptId,
+        peerProfileId: sig.fromProfileId,
+        peerName: '',
+        peerAvatarPath: null,
+        direction: CallRecordDirection.incoming,
+        isVideo: sig.media == CallMedia.video,
+        hadScreenShare: false,
+        startedAtMs: nowMs,
+        connectedAtMs: null,
+        endedAtMs: nowMs,
+        endReason: CallEndReason.timeout,
+        answered: false,
+        // Повторное приглашение того же звонка не плодит записей.
+        onlyIfAbsent: true,
+      );
+    } catch (e) {
+      callLog('CallManager', 'busy missed-call record failed: $e');
+    }
+  }
+
+  Future<void> _endCall(
+    CallEndReason reason, {
+    CallFailure? failure,
+    bool remoteBusy = false,
+  }) async {
     _incomingScreenRequested = false;
     // Желание «громкая при соединении» не переживает звонок (иначе громкая
     // включилась бы сама в следующем или при переподключении).
@@ -5751,6 +6052,7 @@ class CallManager {
     _lastSentOfferAtMs = 0;
     _iceRestartAttempts = 0;
     _iceRestartInFlight = false;
+    _resetRecoveryEpisode();
     _connectivityFollowUpRecoveryAttempts = 0;
     _queuedConnectivityHandoffRecovery = false;
     _pendingRelayConnectivityRecovery = false;
@@ -5788,7 +6090,18 @@ class CallManager {
     );
     state.value = state.value.copyWith(isUiMinimized: false);
     final metrics = _session?.qualityMetrics.value;
-    if (endingSnapshot.callId.isNotEmpty &&
+    // Ответили ли на звонок: исходящий до ответа остаётся в «звоним», входящий
+    // уходит в «соединяемся» по «Принять». Только это отличает «Нет ответа» от
+    // «Ошибки связи» — обоим кончается один `timeout` (разбор 30.11.2026).
+    final answered =
+        (endingSnapshot.connectedAtMs ?? 0) > 0 ||
+        endingSnapshot.phase == CallPhase.connecting ||
+        endingSnapshot.phase == CallPhase.connected ||
+        endingSnapshot.phase == CallPhase.reconnecting;
+    // Попытку сменила новая того же звонка: у новой будет свой пузырь, а
+    // «Ошибка связи» за старую — лишняя и неверная (разбор 30.11.2026).
+    if (reason != CallEndReason.remoteSuperseded &&
+        endingSnapshot.callId.isNotEmpty &&
         endingSnapshot.peerProfileId.isNotEmpty &&
         endingSnapshot.startedAtMs != null) {
       final qualitySummary = metrics == null
@@ -5821,6 +6134,8 @@ class CallManager {
           endReason: reason,
           failureCode: failure?.code ?? state.value.failure?.code,
           qualitySummary: qualitySummary,
+          answered: answered,
+          remoteBusy: remoteBusy,
         ),
       );
     }
@@ -6050,8 +6365,21 @@ class CallManager {
       _ringtoneMode = null;
       if (stoppedMode != null) {
         callLog('CallManager', 'ringtone stopped (was $stoppedMode)');
+        // П. 2.8: на iPhone посреди звонка снятие звуковой сессии
+        // (AVAudioSession.setActive(false)) грозит тишиной — под флагом
+        // снимаем её только вне разговора; в конце звонка фаза уже «ended».
+        final keepForLiveCall =
+            defaultTargetPlatform == TargetPlatform.iOS &&
+            controller.calls2On(Calls2Feature.iosAudioKeep) &&
+            (state.value.phase == CallPhase.connecting ||
+                state.value.phase == CallPhase.connected ||
+                state.value.phase == CallPhase.reconnecting);
+        if (keepForLiveCall) {
+          callLog('CallManager', 'ringtone stop: keep iOS audio session for live call');
+        }
         // Restore normal audio mode after ringtone ends.
         if (!keepNativeAudioActive &&
+            !keepForLiveCall &&
             (defaultTargetPlatform == TargetPlatform.android ||
                 defaultTargetPlatform == TargetPlatform.iOS) &&
             (stoppedMode == _RingtoneMode.incoming ||
@@ -6210,6 +6538,7 @@ class CallManager {
     _iceRestartInFlightSafetyTimer = null;
     _iceRestartAttempts = 0;
     _iceRestartInFlight = false;
+    _resetRecoveryEpisode();
     _connectivityHandoffRecoveryTimer?.cancel();
     _connectivityHandoffRecoveryTimer = null;
     _connectivityFollowUpRecoveryAttempts = 0;
@@ -6372,6 +6701,11 @@ class CallManager {
         _offerRequestTimer = null;
         return;
       }
+      if (_recoveryBackoffOn &&
+          DateTime.now().millisecondsSinceEpoch - _lastNeedOfferSentAtMs <
+              recoveryResendGapMs(_needOfferAttempts)) {
+        return;
+      }
       final reconciled = await _reconcileActiveCallWithRelay(
         trigger: 'need_offer_retry',
       );
@@ -6379,6 +6713,7 @@ class CallManager {
         return;
       }
       _needOfferAttempts++;
+      _lastNeedOfferSentAtMs = DateTime.now().millisecondsSinceEpoch;
       callLog(
         'CallManager',
         'offer missing while ${current.phase}; need_offer retry #$_needOfferAttempts',
@@ -7150,6 +7485,17 @@ class CallManager {
       case 'hangup':
         if (current.isActive) {
           unawaited(hangup());
+        }
+        return;
+      // 30.11.2026: микрофон выключили или включили в системном окне звонка
+      // (CallKit, iOS) — или система перенесла туда кнопку из приложения.
+      // Состояние звонка следует за системой; совпало — ничего не делаем,
+      // поэтому круга «приложение → система → приложение» нет.
+      case 'mute':
+      case 'unmute':
+        final wantMuted = action == 'mute';
+        if (current.isActive && current.isMuted != wantMuted) {
+          unawaited(_applyNativeMute(wantMuted));
         }
         return;
       // PR-G (bug 18): CallKit on iOS emits "cancel" when the caller hangs

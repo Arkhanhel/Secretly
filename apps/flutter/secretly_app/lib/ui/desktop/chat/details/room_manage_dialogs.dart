@@ -20,8 +20,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../../../l10n/app_localizations.dart';
 import '../../../../rooms/room_models.dart';
@@ -224,7 +224,7 @@ class _RoomEditFormState extends State<_RoomEditForm> {
                 children: [
                   DesktopButton(
                     label: l10n.desktopRoomEditPhotoChoose,
-                    icon: FluentIcons.image_24_regular,
+                    icon: CupertinoIcons.photo,
                     kind: DButtonKind.tonal,
                     size: DButtonSize.small,
                     onPressed: _pickPhoto,
@@ -232,7 +232,7 @@ class _RoomEditFormState extends State<_RoomEditForm> {
                   if (_hasPhoto)
                     DesktopButton(
                       label: l10n.desktopRoomEditPhotoRemove,
-                      icon: FluentIcons.delete_24_regular,
+                      icon: CupertinoIcons.trash,
                       kind: DButtonKind.ghost,
                       size: DButtonSize.small,
                       onPressed: () => setState(() {
@@ -620,8 +620,8 @@ class _OwnerLeaveFormState extends State<_OwnerLeaveForm> {
                         children: [
                           Icon(
                             picked?.profileId == m.profileId
-                                ? FluentIcons.radio_button_24_filled
-                                : FluentIcons.radio_button_24_regular,
+                                ? CupertinoIcons.check_mark_circled_solid
+                                : CupertinoIcons.circle,
                             size: 18,
                             color: picked?.profileId == m.profileId
                                 ? c.accentPrimary
@@ -654,7 +654,7 @@ class _OwnerLeaveFormState extends State<_OwnerLeaveForm> {
           alignment: Alignment.centerLeft,
           child: DesktopButton(
             label: l10n.desktopRoomDelete,
-            icon: FluentIcons.delete_24_regular,
+            icon: CupertinoIcons.trash,
             kind: DButtonKind.ghost,
             size: DButtonSize.small,
             onPressed: widget.onDelete,
@@ -775,7 +775,7 @@ class _AddMembersFormState extends State<_AddMembersForm> {
           controller: _query,
           autofocus: true,
           hintText: l10n.desktopRoomAddMembersSearch,
-          prefixIcon: FluentIcons.search_24_regular,
+          prefixIcon: CupertinoIcons.search,
           onChanged: (_) => setState(() {}),
         ),
         const SizedBox(height: DSpace.s),
@@ -850,8 +850,8 @@ class _AddMembersFormState extends State<_AddMembersForm> {
                               const SizedBox(width: DSpace.s),
                               Icon(
                                 m.inRoom || checked
-                                    ? FluentIcons.checkmark_circle_24_filled
-                                    : FluentIcons.circle_24_regular,
+                                    ? CupertinoIcons.check_mark_circled_solid
+                                    : CupertinoIcons.circle,
                                 size: 20,
                                 color: m.inRoom
                                     ? c.textTertiary.withValues(alpha: 0.5)
@@ -936,7 +936,7 @@ class _AuditLogBody extends StatelessWidget {
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Icon(
-                          FluentIcons.history_24_regular,
+                          CupertinoIcons.clock,
                           size: 16,
                           color: c.textTertiary,
                         ),

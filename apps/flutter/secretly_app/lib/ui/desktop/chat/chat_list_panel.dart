@@ -5,13 +5,16 @@ import '../../../l10n/app_localizations.dart';
 import 'dart:async';
 
 import 'package:desktop_drop/desktop_drop.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../widgets/avatar_initials.dart';
+import '../../widgets/elite_badge_mark.dart' show EliteBadgeMark;
 import '../primitives/verified_badge.dart';
 import '../../../app/message_command_utils.dart' show RoomTopicRef;
+import '../../../app/official_chat.dart' show kOfficialConvoId;
 import '../../room_topic_marks.dart';
 import '../design/tokens.dart';
 import '../primitives/glass.dart';
@@ -26,6 +29,7 @@ import '../primitives/desktop_tooltip.dart';
 import '../primitives/hover_listener.dart';
 import '../primitives/motion_widgets.dart';
 import 'chat_category_bar.dart';
+import 'list_top_islands.dart';
 import 'mute_choice.dart';
 
 export 'chat_category_bar.dart' show ChatCategory, ChatCategoryIds;
@@ -119,7 +123,12 @@ class ChatListItem {
     this.delivery = ChatDelivery.none,
     this.timestampMs = 0,
     this.roomCall,
+    this.missedCalls = 0,
   });
+
+  /// Пропущенные звонки в этой переписке — красный счётчик с трубкой, как у
+  /// телефона (11b05d29). 0 — счётчика нет.
+  final int missedCalls;
 
   /// Значок перед текстом превью: вложение, голосовое, ссылка.
   final ChatPreviewIcon previewIcon;
@@ -229,7 +238,24 @@ class ChatListPanel extends StatefulWidget {
     this.onFilters,
     this.compact = false,
     this.onExpand,
+    this.islandHeader = false,
+    this.onCreateTopic,
+    this.onOpenCalls,
+    this.onOpenSpotlight,
   });
+
+  /// Шапка островами из макета «Desktop Islands»: поиск капсулой с ⌘K и
+  /// остров «Звонки · +». `false` — прежняя шапка (поле, папки, «Создать»).
+  final bool islandHeader;
+
+  /// «Новая тема» последней веткой дерева тем. `null` — права нет.
+  final VoidCallback? onCreateTopic;
+
+  /// Кнопка звонков в острове шапки.
+  final VoidCallback? onOpenCalls;
+
+  /// Подсказка ⌘K в поиске.
+  final VoidCallback? onOpenSpotlight;
 
   /// 🔴 СВЁРНУТЫЙ СПИСОК — СТОЛБИК ПОРТРЕТОВ, КАК В ТЕЛЕГРАМЕ (указание
   /// владельца 16.09.2026).
@@ -271,7 +297,7 @@ class ChatListPanel extends StatefulWidget {
   /// 🔴 Кнопка без действия хуже её отсутствия: человек нажимает, ничего не
   /// происходит, и дальше он не верит остальным кнопкам тоже. Поэтому
   /// отсутствие обработчика убирает саму кнопку, а не делает её серой.
-  final void Function(Offset globalPosition)? onCompose;
+  final FutureOr<void> Function(Offset globalPosition)? onCompose;
 
   /// Меню папок. `null` — кнопки нет, по той же причине.
   final void Function(Offset globalPosition)? onFilters;
@@ -391,35 +417,75 @@ class _ListEntry {
   const _ListEntry.header(this.header)
     : item = null,
       topic = null,
-      isBaseTopic = false;
+      isBaseTopic = false,
+      isNewTopic = false;
   const _ListEntry.chat(this.item)
     : header = null,
       topic = null,
-      isBaseTopic = false;
+      isBaseTopic = false,
+      isNewTopic = false;
 
   /// Ветка открытой комнаты. `topic == null && isBaseTopic` — «Основа».
   const _ListEntry.topic(this.topic)
     : header = null,
       item = null,
-      isBaseTopic = false;
+      isBaseTopic = false,
+      isNewTopic = false;
   const _ListEntry.baseTopic()
     : header = null,
       item = null,
       topic = null,
-      isBaseTopic = true;
+      isBaseTopic = true,
+      isNewTopic = false;
+
+  /// «Новая тема» — последняя ветка дерева, если заводить темы можно.
+  const _ListEntry.newTopic()
+    : header = null,
+      item = null,
+      topic = null,
+      isBaseTopic = false,
+      isNewTopic = true;
 
   final String? header;
   final ChatListItem? item;
   final RoomTopicRef? topic;
   final bool isBaseTopic;
+  final bool isNewTopic;
 
-  bool get isTopicRow => topic != null || isBaseTopic;
+  bool get isTopicRow => topic != null || isBaseTopic || isNewTopic;
 }
 
 class _ChatListPanelState extends State<ChatListPanel> {
   /// Высота плавающей шапки — на неё список отступает сверху. Начальное
   /// значение — шапка с поиском и папками, чтобы первый кадр не прыгал.
   double _headerHeight = 132;
+
+  /// Высота подвала (синхронизация, архив), когда он плавает над нижними
+  /// островами, — на неё список отступает снизу.
+  double _footerHeight = 0;
+
+  /// Сколько снизу занимают острова навигации (их рамка сообщает об этом
+  /// через `MediaQuery.padding.bottom`). Ноль — островов нет.
+  double get _navInset => MediaQuery.paddingOf(context).bottom;
+
+  /// Подвал плавает над островами, а не стоит под списком.
+  bool get _footerFloats => _navInset > 0 && widget.footer != null;
+
+  double get _listBottomPad =>
+      _navInset + (_footerFloats ? _footerHeight : 0);
+
+  Widget _floatingFooter() => Positioned(
+    left: 0,
+    right: 0,
+    bottom: _navInset,
+    child: DesktopSizeReporter(
+      onSize: (s) {
+        if (!mounted || (s.height - _footerHeight).abs() < 0.5) return;
+        setState(() => _footerHeight = s.height);
+      },
+      child: widget.footer!,
+    ),
+  );
 
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
@@ -525,6 +591,9 @@ class _ChatListPanelState extends State<ChatListPanel> {
     for (final t in widget.topics) {
       out.add(_ListEntry.topic(t));
     }
+    if (widget.islandHeader && widget.onCreateTopic != null) {
+      out.add(const _ListEntry.newTopic());
+    }
   }
 
   @override
@@ -564,6 +633,9 @@ class _ChatListPanelState extends State<ChatListPanel> {
         // поиском стояла строка «Чаты» с двумя кнопками — 50 точек заголовка
         // раздела, который и так назван в рейке слева. Как у Telegram: поиск
         // во всю строку, кнопки «Папки» и «Создать» справа от него.
+        if (widget.islandHeader)
+          _islandSearchRow()
+        else
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
           child: Row(
@@ -632,7 +704,7 @@ class _ChatListPanelState extends State<ChatListPanel> {
                   icon: FluentIcons.compose_24_regular,
                   tooltip: l10n.desktopListCreate,
                   accent: true,
-                  onTap: widget.onCompose!,
+                  onTap: (at) => widget.onCompose!(at),
                 ),
               ],
             ],
@@ -722,16 +794,62 @@ class _ChatListPanelState extends State<ChatListPanel> {
                       child: header,
                     ),
                   ),
+                  if (_footerFloats) _floatingFooter(),
                 ],
               ),
             ),
           ),
-          if (widget.footer != null) widget.footer!,
+          if (widget.footer != null && !_footerFloats) widget.footer!,
         ],
       ),
     );
 
     return body;
+  }
+
+  /// Шапка островами — см. [ChatListPanel.islandHeader].
+  Widget _islandSearchRow() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: CallbackShortcuts(
+              bindings: <ShortcutActivator, VoidCallback>{
+                const SingleActivator(LogicalKeyboardKey.escape): () {
+                  if (_search.text.isNotEmpty) {
+                    _search.clear();
+                    setState(() => _query = '');
+                  } else {
+                    _searchFocus.unfocus(
+                      disposition: UnfocusDisposition.previouslyFocusedChild,
+                    );
+                  }
+                },
+              },
+              child: ListSearchIsland(
+                controller: _search,
+                focusNode: _searchFocus,
+                onChanged: (v) => setState(() => _query = v),
+                onClear: () {
+                  setState(() => _query = '');
+                  _search.clear();
+                },
+                onOpenSpotlight: widget.onOpenSpotlight,
+                onFilters: widget.onFilters,
+              ),
+            ),
+          ),
+          if (widget.onOpenCalls != null || widget.onCompose != null) ...[
+            const SizedBox(width: 10),
+            ListActionIsland(
+              onOpenCalls: widget.onOpenCalls,
+              onCompose: widget.onCompose,
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   /// Свёрнутый вид — см. [ChatListPanel.compact].
@@ -740,6 +858,9 @@ class _ChatListPanelState extends State<ChatListPanel> {
     // оставался бы отфильтрованным по слову, которого человек не видит.
     final visible = _pinnedFirst(widget.items);
     final pinnedCount = visible.where((i) => i.pinned).length;
+    if (widget.islandHeader) {
+      return _buildCompactIslands(c, visible, pinnedCount);
+    }
     return Container(
       width: widget.width,
       color: c.chatList,
@@ -785,6 +906,115 @@ class _ChatListPanelState extends State<ChatListPanel> {
     );
   }
 
+  /// Свёрнутая панель островами: портреты во всю высоту, сверху плавает
+  /// вертикальный остров (поиск, звонки, «+», папки), снизу — острова
+  /// навигации рамки.
+  Widget _buildCompactIslands(
+    DColorSet c,
+    List<ChatListItem> visible,
+    int pinnedCount,
+  ) {
+    final l10n = AppLocalizations.of(context)!;
+    final compose = widget.onCompose;
+    final filters = widget.onFilters;
+    final topIsland = CompactListIsland(
+      children: [
+        if (widget.onExpand != null)
+          IslandIconButton(
+            icon: CupertinoIcons.search,
+            tooltip: l10n.search,
+            size: 44,
+            onTap: (_) => _expandForSearch(),
+          ),
+        if (widget.onOpenCalls != null)
+          IslandIconButton(
+            icon: CupertinoIcons.phone,
+            activeIcon: CupertinoIcons.phone_fill,
+            tooltip: l10n.desktopPrivacyCalls,
+            size: 44,
+            onTap: (_) => widget.onOpenCalls!(),
+          ),
+        if (compose != null)
+          IslandIconButton(
+            icon: CupertinoIcons.plus,
+            tooltip: l10n.desktopListCreate,
+            size: 44,
+            onTap: (at) => compose(at),
+          ),
+        if (filters != null)
+          IslandIconButton(
+            icon: CupertinoIcons.line_horizontal_3_decrease,
+            tooltip: l10n.desktopListFolders,
+            size: 44,
+            onTap: filters,
+          ),
+      ],
+    );
+    return Container(
+      width: widget.width,
+      color: c.chatList,
+      child: BackdropGroup(
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: ListView.builder(
+                padding: EdgeInsets.fromLTRB(
+                  DSpace.p5,
+                  _headerHeight + DSpace.xs,
+                  DSpace.p5,
+                  DSpace.xs + _listBottomPad,
+                ),
+                itemCount: visible.length,
+                itemBuilder: (ctx, i) {
+                  final item = visible[i];
+                  final row = _CompactChatRow(
+                    item: item,
+                    selected: item.id == widget.selectedId,
+                    dividerAbove: pinnedCount > 0 && i == pinnedCount,
+                    onTap: () => widget.onSelect(item.id),
+                    onMore: () => _moreSections(item),
+                  );
+                  final onDrop = widget.onDropOnChat;
+                  if (onDrop == null) return row;
+                  return _RowDropTarget(
+                    onDrop: (paths) => onDrop(item.id, paths),
+                    child: row,
+                  );
+                },
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              height: _headerHeight + 18,
+              child: DesktopEdgeShade(color: c.chatList),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              child: DesktopSizeReporter(
+                onSize: (s) {
+                  if (!mounted ||
+                      (s.height - _headerHeight).abs() < 0.5) {
+                    return;
+                  }
+                  setState(() => _headerHeight = s.height);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 12, bottom: 8),
+                  child: Center(child: topIsland),
+                ),
+              ),
+            ),
+            if (_footerFloats) _floatingFooter(),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// Сам список — вынесен из [build], чтобы затенение снизу не пришлось
   /// заворачивать вокруг двухсот строк разметки.
   AppLocalizations get l10n => AppLocalizations.of(context)!;
@@ -822,7 +1052,7 @@ class _ChatListPanelState extends State<ChatListPanel> {
                       DSpace.s,
                       _headerHeight + DSpace.xs,
                       DSpace.s,
-                      DSpace.xs,
+                      DSpace.xs + _listBottomPad,
                     ),
                     itemCount: entries.length,
                     itemBuilder: (ctx, i) {
@@ -835,6 +1065,54 @@ class _ChatListPanelState extends State<ChatListPanel> {
                           icon: header == _kPinnedHeader
                               ? FluentIcons.pin_24_filled
                               : null,
+                        );
+                      }
+                      if (entry.isTopicRow && widget.islandHeader) {
+                        // Номер ветки от строки комнаты — для лесенки
+                        // появления и для того, где кончается ствол.
+                        var branch = 0;
+                        for (var k = i - 1;
+                            k >= 0 && entries[k].isTopicRow;
+                            k--) {
+                          branch++;
+                        }
+                        final last =
+                            i == entries.length - 1 ||
+                            !entries[i + 1].isTopicRow;
+                        final owner = widget.selectedId ?? '';
+                        if (entry.isNewTopic) {
+                          return _TopicTreeRow(
+                            key: ValueKey<String>('topic-new:$owner'),
+                            colors: c,
+                            branch: branch,
+                            last: last,
+                            label: l10n.desktopChatsNewTopicEllipsis,
+                            icon: CupertinoIcons.plus,
+                            selected: false,
+                            unread: 0,
+                            muted: true,
+                            onTap: widget.onCreateTopic!,
+                          );
+                        }
+                        final t = entry.topic;
+                        final id = t?.id;
+                        return _TopicTreeRow(
+                          key: ValueKey<String>('topic:$owner:${id ?? ''}'),
+                          colors: c,
+                          branch: branch,
+                          last: last,
+                          icon: t == null
+                              ? roomTopicIconFor(widget.baseTopicMark)
+                              : roomTopicIcon(t),
+                          iconColor: t == null
+                              ? roomTopicIconColorFor(widget.baseTopicMark)
+                              : roomTopicIconColor(t),
+                          label: t == null
+                              ? kRoomBaseTopicTitleRu
+                              : normalizeRoomTopicTitle(t.title),
+                          selected: widget.currentTopicId == id,
+                          unread: widget.topicUnread[id ?? ''] ?? 0,
+                          onTap: () => widget.onSelectTopic?.call(id),
                         );
                       }
                       if (entry.isTopicRow) {
@@ -882,6 +1160,9 @@ class _ChatListPanelState extends State<ChatListPanel> {
   }
 
   List<List<CtxMenuItem>> _moreSections(ChatListItem item) {
+    // Официальный чат — лента, а не переписка: архив, удаление, закрепление
+    // к нему не относятся (у телефона у него своё короткое меню).
+    if (item.id == kOfficialConvoId) return const <List<CtxMenuItem>>[];
     // Folder / personal / archive rows sit between the quick toggles and the
     // destructive ones, so a mis-click near "Удалить" cannot land on them.
     final extra =
@@ -1258,6 +1539,15 @@ class _ChatRow extends StatelessWidget {
                                     const SizedBox(width: 3),
                                     const DesktopVerifiedBadge(size: 13),
                                   ],
+                                  // Знак «важного» (H2) — у личных, как у
+                                  // телефона (ebf7b1b0); выдаёт оператор.
+                                  if (item.kind == ChatKind.direct)
+                                    EliteBadgeMark(
+                                      profileId: item.seed,
+                                      size: 15,
+                                      gap: 4,
+                                      interactive: false,
+                                    ),
                                   ],
                                 ),
                               ),
@@ -1318,6 +1608,13 @@ class _ChatRow extends StatelessWidget {
                                   ),
                                 ),
                               ),
+                              if (item.missedCalls > 0)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 6),
+                                  child: _MissedCallsBadge(
+                                    count: item.missedCalls,
+                                  ),
+                                ),
                               // Счётчик всплывает и уходит, превью рядом
                               // сдвигается плавно (05.10.2026).
                               DPopSwitcher(
@@ -1734,7 +2031,7 @@ class _CompactHeader extends StatelessWidget {
 
   final VoidCallback? onSearch;
   final void Function(Offset globalPosition)? onFilters;
-  final void Function(Offset globalPosition)? onCompose;
+  final FutureOr<void> Function(Offset globalPosition)? onCompose;
 
   @override
   Widget build(BuildContext context) {
@@ -1748,7 +2045,7 @@ class _CompactHeader extends StatelessWidget {
           icon: FluentIcons.compose_24_regular,
           tooltip: l10n.desktopListCreate,
           accent: true,
-          onTap: compose,
+          onTap: (at) => compose(at),
         ),
       if (search != null)
         _HeaderButton(
@@ -2056,6 +2353,230 @@ class _DeliveryTick extends StatelessWidget {
 /// Отступ слева и меньший рост — чтобы ветки читались ПРИНАДЛЕЖАЩИМИ комнате,
 /// а не соседними чатами: список с одинаковыми по весу строками потерял бы
 /// границу между «комнатой» и «веткой внутри неё».
+/// Ветка дерева тем под открытой комнатой (макет «Desktop Islands»).
+///
+/// Ствол идёт от середины портрета комнаты, к каждой теме — отвод со
+/// скруглением. Ветки появляются лесенкой: каждая чуть позже соседки сверху,
+/// раскрываясь по высоте — строки ниже съезжают плавно, а не прыжком.
+class _TopicTreeRow extends StatelessWidget {
+  const _TopicTreeRow({
+    super.key,
+    required this.colors,
+    required this.branch,
+    required this.last,
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.unread,
+    required this.onTap,
+    this.iconColor,
+    this.muted = false,
+  });
+
+  final DColorSet colors;
+
+  /// Номер ветки сверху (0 — первая).
+  final int branch;
+
+  /// Последняя ветка — ствол на ней кончается.
+  final bool last;
+  final IconData icon;
+  final Color? iconColor;
+  final String label;
+  final bool selected;
+  final int unread;
+
+  /// Служебная ветка («Новая тема») — приглушённым цветом.
+  final bool muted;
+  final VoidCallback onTap;
+
+  /// Середина портрета строки комнаты: отступ строки 10 + полпортрета.
+  static const double _trunkX = DSpace.p10 + ChatRowGeometry.avatar / 2;
+  static const double _rowH = 38;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = colors;
+    final reduce = DMotion.reduced(context);
+    final row = HoverListener(
+      onTap: onTap,
+      cursor: SystemMouseCursors.click,
+      builder: (ctx, hovered, pressed) {
+        final fill = selected
+            ? c.accentPrimary
+            : (hovered ? c.hover : Colors.transparent);
+        final fg = selected
+            ? Colors.white
+            : (muted ? c.textTertiary : c.textPrimary);
+        return AnimatedScale(
+          scale: pressed ? 0.98 : 1,
+          duration: DMotion.of(
+            context,
+            pressed ? DMotion.press : DMotion.release,
+          ),
+          curve: pressed ? DMotion.standard : DMotion.easeOutBack,
+          child: AnimatedContainer(
+            duration: DMotion.of(context, DMotion.medium),
+            curve: DMotion.standard,
+            height: _rowH,
+            margin: const EdgeInsets.symmetric(vertical: 1),
+            padding: const EdgeInsets.only(left: 10, right: 8),
+            decoration: BoxDecoration(
+              color: fill,
+              borderRadius: BorderRadius.circular(12),
+              boxShadow: selected
+                  ? [
+                      BoxShadow(
+                        color: c.accentPrimary.withValues(alpha: 0.35),
+                        blurRadius: 14,
+                        offset: const Offset(0, 4),
+                      ),
+                    ]
+                  : const <BoxShadow>[],
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 18,
+                  child: Icon(
+                    icon,
+                    size: 15,
+                    color: selected
+                        ? Colors.white.withValues(alpha: 0.9)
+                        : (iconColor ?? c.textTertiary),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: AnimatedDefaultTextStyle(
+                    duration: DMotion.of(context, DMotion.medium),
+                    style: DType.label.copyWith(
+                      fontSize: 14,
+                      color: fg,
+                      fontWeight: selected || unread > 0
+                          ? FontWeight.w700
+                          : FontWeight.w600,
+                    ),
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+                if (unread > 0)
+                  Container(
+                    constraints: const BoxConstraints(
+                      minWidth: 22,
+                      minHeight: 20,
+                    ),
+                    alignment: Alignment.center,
+                    // Строго 20 в высоту: с выравниванием по центру плашка
+                    // иначе растягивалась на всю строку.
+                    height: 20,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? Colors.white.withValues(alpha: 0.25)
+                          : c.unreadRoom,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      unread > 99 ? '99+' : '$unread',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    final tree = CustomPaint(
+      painter: _TopicBranchPainter(
+        color: c.textPrimary.withValues(alpha: c.isDark ? 0.14 : 0.16),
+        trunkX: _trunkX,
+        last: last,
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(left: _trunkX + 16, right: 4),
+        child: row,
+      ),
+    );
+
+    if (reduce) return tree;
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: 0, end: 1),
+      duration: Duration(milliseconds: 340 + 40 * branch.clamp(0, 8)),
+      curve: Interval(
+        (0.11 * branch.clamp(0, 8)) / (1 + 0.11 * branch.clamp(0, 8)),
+        1,
+        curve: DMotion.glideCurve,
+      ),
+      builder: (ctx, t, child) => ClipRect(
+        child: Align(
+          alignment: Alignment.topCenter,
+          heightFactor: t,
+          child: Opacity(
+            opacity: t,
+            child: Transform.translate(
+              offset: Offset(0, (1 - t) * -6),
+              child: child,
+            ),
+          ),
+        ),
+      ),
+      child: tree,
+    );
+  }
+}
+
+/// Ствол и отвод одной ветки дерева тем.
+class _TopicBranchPainter extends CustomPainter {
+  _TopicBranchPainter({
+    required this.color,
+    required this.trunkX,
+    required this.last,
+  });
+
+  final Color color;
+  final double trunkX;
+  final bool last;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.round;
+    final midY = size.height / 2;
+    const r = 9.0;
+    final path = Path()
+      ..moveTo(trunkX, 0)
+      ..lineTo(trunkX, midY - r)
+      ..quadraticBezierTo(trunkX, midY, trunkX + r, midY)
+      ..lineTo(trunkX + 13, midY);
+    canvas.drawPath(path, paint);
+    if (!last) {
+      canvas.drawLine(
+        Offset(trunkX, midY - r),
+        Offset(trunkX, size.height),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_TopicBranchPainter old) =>
+      old.color != color || old.trunkX != trunkX || old.last != last;
+}
+
 class _TopicSubRow extends StatelessWidget {
   const _TopicSubRow({
     required this.colors,
@@ -2124,6 +2645,50 @@ class _TopicSubRow extends StatelessWidget {
                   ),
                 ),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Пропущенные звонки — красная пилюля с трубкой (как у телефона).
+class _MissedCallsBadge extends StatelessWidget {
+  const _MissedCallsBadge({required this.count});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = DColors.of(context);
+    return Semantics(
+      label: AppLocalizations.of(context)!.desktopChatsMissedCalls(count),
+      excludeSemantics: true,
+      child: Container(
+        height: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        decoration: BoxDecoration(
+          color: c.danger,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              CupertinoIcons.phone_down_fill,
+              size: 11,
+              color: Colors.white,
+            ),
+            const SizedBox(width: 3),
+            Text(
+              count > 99 ? '99+' : '$count',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                height: 1.1,
+              ),
+            ),
           ],
         ),
       ),

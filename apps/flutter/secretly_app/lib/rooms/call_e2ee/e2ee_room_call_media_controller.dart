@@ -143,6 +143,7 @@ class E2eeLiveKitRoomCallMediaController
     const RoomCallE2eeStatus(own: RoomCallE2eeOwnState.connecting),
   );
 
+  final RoomCallConnectGuard _connectGuard = RoomCallConnectGuard();
   lk.Room? _room;
   lk.EventsListener<lk.RoomEvent>? _listener;
   RelayRoomCallMediaSession? _session;
@@ -588,16 +589,31 @@ class E2eeLiveKitRoomCallMediaController
     } catch (_) {
       // только ускорение
     }
-    await room.connect(
-      url,
-      token,
-      // Подписываемся сами и только на проверенных участников; под цензурой
-      // (Э5) — вдобавок только через сервер и только по TLS на 443.
-      connectOptions: roomCallConnectOptions(
-        plan: await _stealthPlan?.call(),
-        autoSubscribe: false,
-      ),
-    );
+    // ТЗ звонков п. 3.2: неудачный вход — разобрать комнату, повтор с паузой.
+    try {
+      _connectGuard.checkBackoff();
+      await room.connect(
+        url,
+        token,
+        // Подписываемся сами и только на проверенных участников; под цензурой
+        // (Э5) — вдобавок только через сервер и только по TLS на 443.
+        connectOptions: roomCallConnectOptions(
+          plan: await _stealthPlan?.call(),
+          autoSubscribe: false,
+        ),
+      );
+      _connectGuard.onSuccess();
+    } catch (e) {
+      if (RoomCallConnectGuard.enabled()) {
+        _connectGuard.onFailure();
+        await RoomCallConnectGuard.disposeFailed(
+          room,
+          listener,
+          _handleRoomChanged,
+        );
+      }
+      rethrow;
+    }
     try {
       await room.startAudio();
     } catch (_) {}

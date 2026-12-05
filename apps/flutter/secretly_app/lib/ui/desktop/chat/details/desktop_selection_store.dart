@@ -77,18 +77,38 @@ class DesktopChatSelectionStore extends ChangeNotifier {
   Map<String, int> _topicUnread = const <String, int>{};
   Map<String, int> _topicLastActivityMs = const <String, int>{};
 
+  /// Чьи темы лежат в [_topics] — переписка, которая их опубликовала.
+  ///
+  /// 🔴 ТЕМЫ — СРАЗУ И СВОИ (01.12.2026, владелец: «темы должны высвечиваться
+  /// сразу под комнатой при выборе»). Раньше при переходе из комнаты А в
+  /// комнату Б склад продолжал отдавать темы А, пока Б не дочитает свои из
+  /// базы: под новой комнатой мелькали чужие ветки, потом пропадали и
+  /// появлялись заново. Теперь темы привязаны к своей переписке, а пока она
+  /// не опубликовала свежие, показываются последние известные именно ЕЁ темы.
+  String _topicsOwner = '';
+
+  /// Последние известные темы каждой открытой за сеанс комнаты.
+  final Map<String, _TopicsMemo> _topicsMemo = <String, _TopicsMemo>{};
+
+  bool get _ownTopics => _topicsOwner == selectedConvoId;
+
+  _TopicsMemo? get _memo => _ownTopics ? null : _topicsMemo[selectedConvoId];
+
   /// Темы открытой комнаты. Пусто у личной переписки и у комнаты без тем.
-  List<RoomTopicRef> get topics => _topics;
+  List<RoomTopicRef> get topics =>
+      _ownTopics ? _topics : (_memo?.topics ?? const <RoomTopicRef>[]);
 
   /// Знак «Основы». Записи в списке тем у неё нет: у её сообщений нет
   /// `topic_id`, и выдуманный идентификатор развёл бы фильтр ленты со списком.
-  String get baseTopicMark => _baseTopicMark;
+  String get baseTopicMark =>
+      _ownTopics ? _baseTopicMark : (_memo?.baseMark ?? '');
 
   /// Выбранная тема; `null` — «Общий».
-  String? get currentTopicId => _currentTopicId;
+  String? get currentTopicId => _ownTopics ? _currentTopicId : null;
 
   /// Непрочитанное по теме; пустая строка ключа — «Общий».
-  Map<String, int> get topicUnread => _topicUnread;
+  Map<String, int> get topicUnread =>
+      _ownTopics ? _topicUnread : (_memo?.unread ?? const <String, int>{});
 
   /// Время последнего сообщения по теме; пустая строка ключа — «Общий».
   ///
@@ -123,7 +143,23 @@ class DesktopChatSelectionStore extends ChangeNotifier {
     Map<String, int> lastActivityMs = const <String, int>{},
     bool canManage = false,
     String baseMark = '',
+    bool settled = true,
   }) {
+    final owner = selectedConvoId;
+    // Пустой список от комнаты, которая ещё не дочитала свои темы из базы, —
+    // не «тем нет», а «пока не знаю»: оставляем показ последних известных.
+    if (!settled && topics.isEmpty && _topicsMemo.containsKey(owner)) {
+      return;
+    }
+    if (owner.isNotEmpty) {
+      if (topics.isEmpty) {
+        _topicsMemo.remove(owner);
+      } else {
+        _topicsMemo[owner] = _TopicsMemo(topics, baseMark, unread);
+      }
+    }
+    final ownerChanged = _topicsOwner != owner;
+    _topicsOwner = owner;
     final sameTopics =
         _topics.length == topics.length &&
         List.generate(topics.length, (i) => i).every(
@@ -139,7 +175,8 @@ class DesktopChatSelectionStore extends ChangeNotifier {
         lastActivityMs.entries.every(
           (e) => _topicLastActivityMs[e.key] == e.value,
         );
-    if (sameTopics &&
+    if (!ownerChanged &&
+        sameTopics &&
         sameUnread &&
         sameActivity &&
         _currentTopicId == currentTopicId &&
@@ -155,4 +192,13 @@ class DesktopChatSelectionStore extends ChangeNotifier {
     _topicLastActivityMs = lastActivityMs;
     notifyListeners();
   }
+}
+
+/// Последние известные темы одной комнаты — см. [DesktopChatSelectionStore].
+class _TopicsMemo {
+  const _TopicsMemo(this.topics, this.baseMark, this.unread);
+
+  final List<RoomTopicRef> topics;
+  final String baseMark;
+  final Map<String, int> unread;
 }

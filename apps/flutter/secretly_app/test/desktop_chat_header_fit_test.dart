@@ -69,14 +69,16 @@ void main() {
     expect(t.takeException(), isNull);
   });
 
-  testWidgets('обычный текст: шапка по-прежнему 48', (t) async {
+  // 01.12.2026: шапка — два острова по макету «Desktop Islands», высота
+  // острова — не меньше 52 (было 48).
+  testWidgets('обычный текст: остров шапки ровно 52', (t) async {
     await _pump(t, width: 1200);
     final name = find.textContaining('Очень длинное');
     expect(name, findsOneWidget);
-    // Остров шапки — ближайший предок-контейнер с минимальной высотой 48.
+    // Остров шапки — ближайший предок-контейнер с минимальной высотой 52.
     final box = t.renderObject<RenderBox>(
       find.ancestor(of: name, matching: find.byType(Container)).first,
     );
-    expect(box.size.height, lessThanOrEqualTo(48.5));
+    expect(box.size.height, lessThanOrEqualTo(52.5));
   });
 }

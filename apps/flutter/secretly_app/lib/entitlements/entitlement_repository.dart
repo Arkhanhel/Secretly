@@ -15,6 +15,11 @@
 // Billing FAILS OPEN: any error resolving entitlements yields full access
 // (TZ §0.4 / §6). Security features are never gated through this module.
 
+import '../app/client2_flags.dart';
+import '../app/client3_flags.dart';
+import '../app/calls2_flags.dart';
+import '../app/heal1_flags.dart';
+import '../app/perf1_flags.dart';
 import '../attachments/media_flags.dart';
 import 'dart:convert';
 
@@ -199,6 +204,35 @@ class EntitlementRepository {
   MediaFlags get mediaFlags => _mediaFlags;
   bool _mediaFlagsResolved = false;
   bool get mediaFlagsResolved => _mediaFlagsResolved;
+  /// Блок `client2`: доли исправлений по аудиту. Непроверенный — все 0.
+  Client2Flags _client2Flags = Client2Flags.defaults;
+  Client2Flags get client2Flags => _client2Flags;
+  bool _client2FlagsResolved = false;
+  bool get client2FlagsResolved => _client2FlagsResolved;
+
+  /// Блок `client3` (28.11.2026): доставка и сессии. Непроверенный — все 0.
+  Client3Flags _client3Flags = Client3Flags.defaults;
+  Client3Flags get client3Flags => _client3Flags;
+  bool _client3FlagsResolved = false;
+  bool get client3FlagsResolved => _client3FlagsResolved;
+
+  /// Блок `heal1` (29.11.2026): лишние сбросы сессии. Непроверенный — все 0.
+  Heal1Flags _heal1Flags = Heal1Flags.defaults;
+  Heal1Flags get heal1Flags => _heal1Flags;
+  bool _heal1FlagsResolved = false;
+  bool get heal1FlagsResolved => _heal1FlagsResolved;
+
+  /// Блок `perf1` (04.12.2026): скорость без визуальных потерь. Непроверенный — все 0.
+  Perf1Flags _perf1Flags = Perf1Flags.defaults;
+  Perf1Flags get perf1Flags => _perf1Flags;
+  bool _perf1FlagsResolved = false;
+  bool get perf1FlagsResolved => _perf1FlagsResolved;
+
+  /// Блок `calls2` (30.11.2026): исправления звонков. Непроверенный — все 0.
+  Calls2Flags _calls2Flags = Calls2Flags.defaults;
+  Calls2Flags get calls2Flags => _calls2Flags;
+  bool _calls2FlagsResolved = false;
+  bool get calls2FlagsResolved => _calls2FlagsResolved;
   PrivacyFlags _privacyFlags = PrivacyFlags.defaults;
   PrivacyFlags get privacyFlags => _privacyFlags;
   bool _privacyFlagsResolved = false;
@@ -410,6 +444,36 @@ class EntitlementRepository {
         verified: await verifyMediaSignature(config),
       );
       _mediaFlagsResolved = true;
+      // Доли исправлений по аудиту (27.11.2026): тот же ответ, отказ к 0.
+      _client2Flags = Client2Flags.fromConfigResponse(
+        config,
+        verified: await verifyClient2Signature(config),
+      );
+      _client2FlagsResolved = true;
+      // Доставка и сессии (28.11.2026): тот же ответ, отказ к 0.
+      _client3Flags = Client3Flags.fromConfigResponse(
+        config,
+        verified: await verifyClient3Signature(config),
+      );
+      _client3FlagsResolved = true;
+      // Лишние сбросы сессии (29.11.2026): тот же ответ, отказ к 0.
+      _heal1Flags = Heal1Flags.fromConfigResponse(
+        config,
+        verified: await verifyHeal1Signature(config),
+      );
+      _heal1FlagsResolved = true;
+      // Исправления звонков (30.11.2026): тот же ответ, отказ к 0.
+      _calls2Flags = Calls2Flags.fromConfigResponse(
+        config,
+        verified: await verifyCalls2Signature(config),
+      );
+      _calls2FlagsResolved = true;
+      // Скорость без визуальных потерь (04.12.2026): тот же ответ, отказ к 0.
+      _perf1Flags = Perf1Flags.fromConfigResponse(
+        config,
+        verified: await verifyPerf1Signature(config),
+      );
+      _perf1FlagsResolved = true;
       // Наборы стикеров: тот же ответ, отказ ко «всё выключено».
       _stickerFlags = StickerFlags.fromConfigResponse(
         config,

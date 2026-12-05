@@ -85,26 +85,24 @@ void _clStarsDraw(_ClAtlas q, Float32List st, double t, double amp,
   }
 }
 
-ui.Image? _clSqImg;
 bool _clImgGuarded = false;
 void _clGuard() {
   if (_clImgGuarded) return;
   _clImgGuarded = true;
   GpuImageGuard.register(() {
-    _clSqImg = null;
+    _clSqSprite.reset();
     _clRayImg = null;
   });
 }
 
-ui.Image _clSquare() {
-  final cached = _clSqImg;
-  if (cached != null) return cached;
+/// Белый квадрат 4 × 4 — из пикселей, а не рисованием видеокартой
+/// (29.11.2026, см. [_glowSprite]).
+final _PixelSprite _clSqSprite =
+    _PixelSprite(4, 4, () => Uint8List(4 * 4 * 4)..fillRange(0, 4 * 4 * 4, 0xFF));
+
+ui.Image? _clSquare() {
   _clGuard();
-  final rec = ui.PictureRecorder();
-  Canvas(rec).drawRect(const Rect.fromLTWH(0, 0, 4, 4), Paint()..color = const Color(0xFFFFFFFF));
-  final img = rec.endRecording().toImageSync(4, 4);
-  _clSqImg = img;
-  return img;
+  return _clSqSprite.image;
 }
 
 final Paint _clAtlasPaint = Paint()..filterQuality = FilterQuality.low;
@@ -158,6 +156,28 @@ class _ClAtlas {
   void flush(Canvas c, [bool add = false]) {
     if (n == 0) return;
     final img = isGlow ? _glowSprite(const Color(0xFFFFFFFF)) : _clSquare();
+    if (img == null) {
+      // Спрайт ещё загружается (29.11.2026) — то же без атласа.
+      final plus = add && !_fxDay;
+      for (var k = 0; k < n; k++) {
+        final i = k * 4, size = _r[i + 2] * _t[i];
+        final argb = _c[k];
+        final col = Color(argb | 0xFF000000);
+        final a = ((argb >> 24) & 0xFF) / 255;
+        if (isGlow) {
+          final r = size / 2;
+          _glowNoSprite(c, Offset(_t[i + 2] + r, _t[i + 3] + r), r, col, a, plus);
+        } else {
+          c.drawRect(
+              Rect.fromLTWH(_t[i + 2], _t[i + 3], size, size),
+              Paint()
+                ..blendMode = plus ? BlendMode.plus : BlendMode.srcOver
+                ..color = col.withValues(alpha: a));
+        }
+      }
+      n = 0;
+      return;
+    }
     _clAtlasPaint.blendMode = add && !_fxDay ? BlendMode.plus : BlendMode.srcOver;
     c.drawRawAtlas(img, Float32List.sublistView(_t, 0, n * 4), Float32List.sublistView(_r, 0, n * 4),
         Int32List.sublistView(_c, 0, n), BlendMode.modulate, null, _clAtlasPaint);

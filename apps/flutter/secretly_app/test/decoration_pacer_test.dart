@@ -154,4 +154,29 @@ void main() {
     expect(frames.length, inInclusiveRange(58, 62));
     await t.pumpWidget(const SizedBox());
   });
+
+  test('Э3а: частота анимации — только делители 60, остальное как раньше', () {
+    int every(int fps) => (PacedTicker((_) {})..contentFps = fps).every;
+    expect(every(30), 2);
+    expect(every(12), 5);
+    expect(every(15), 4);
+    expect(every(25), 1); // не делитель 60 — кадры не пропадут
+    expect(every(24), 1);
+    expect(every(60), 1);
+    expect(every(0), 1);
+  });
+
+  test('Э3а: шаг 30 к/с ложится на ту же сетку, что и украшения в покое', () {
+    final slow = DecorationPacer.delayFor(
+      frameUs: 4 * 8333,
+      periodUs: 8333,
+      every: 2,
+    );
+    final calm = DecorationPacer.delayFor(
+      frameUs: 4 * 8333,
+      periodUs: 8333,
+      calm: true,
+    );
+    expect(slow, calm);
+  });
 }

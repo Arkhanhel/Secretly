@@ -156,7 +156,13 @@ void main() {
     expect(c.contains('if (ev is AttachmentEventV1 && ev.viewOnce) continue;'), isTrue);
     expect(c.contains('if (pending.muteVideo && sendPath == pending.filePath) {'), isTrue);
     final m = File('lib/models/e2e_payload_v1.dart').readAsStringSync();
-    expect(m.contains('defaultTargetPlatform == TargetPlatform.android))\n      capMediaSpoilerOnce'), isTrue);
+    // 01.12.2026: ПК объявляет `msx1` — но только вместе с тем, что он
+    // рисует спойлер обложкой и одноразовое плашкой (иначе показал бы
+    // открыто).
+    expect(m.contains('defaultTargetPlatform == TargetPlatform.macOS ||'), isTrue);
+    final desk = File('lib/ui/desktop/chat/message_bubble.dart').readAsStringSync();
+    expect(desk.contains('MediaSpoilerCover('), isTrue);
+    expect(desk.contains('ViewOnceTile('), isTrue);
     final chat = File('lib/ui/chat_screen.dart').readAsStringSync();
     expect(chat.contains('if (imageItem.attachment.viewOnce) continue;'), isTrue);
     expect(chat.contains('!payload.spoiler &&\n                !payload.viewOnce'), isTrue);

@@ -48,7 +48,11 @@ import '../shell/now_playing_island.dart';
 import '../primitives/desktop_snackbar.dart';
 import '../primitives/desktop_dialog.dart'
     show DDialogAction, DDialogSize, DesktopDialog;
+import '../shell/nav_islands.dart' show kDesktopIslandsNav;
+import '../../../transport/transport_paths.dart'
+    show tryParseTransportProxyUri, tryParseTransportEndpointsUri;
 import '../shell/rail_live.dart';
+import 'desktop_selector.dart' show DesktopSelector;
 import '../shell/window_chrome.dart';
 import '../shell/sidebar.dart'
     show DesktopSection, ConnectionStatus, kRailWidth;
@@ -564,6 +568,24 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
   /// controller wholesale, so the view model goes with it.
   DesktopAppViewModel? _vm;
 
+  /// Снимок для нижних островов — один на окно и на модель (см.
+  /// [DesktopLiveNavIslands]). Модель пересоздаётся при смене профиля —
+  /// вместе с ней и снимок.
+  DesktopSelector<RailSnapshot>? _navSnapshot;
+  DesktopAppViewModel? _navSnapshotVm;
+
+  DesktopSelector<RailSnapshot> _navSnapshotFor(DesktopAppViewModel vm) {
+    final cached = _navSnapshot;
+    if (cached != null && identical(_navSnapshotVm, vm)) return cached;
+    _navSnapshotVm = vm;
+    return _navSnapshot = vm.select<RailSnapshot>(
+      debugName: 'navIslands',
+      initial: const RailSnapshot(),
+      load: _loadRailSnapshot,
+      signature: (snap) => snap.signature,
+    );
+  }
+
   /// Число непрочитанных на значке приложения в Dock (macOS).
   final DesktopDockBadgeService _dockBadge = DesktopDockBadgeService();
 
@@ -1033,6 +1055,20 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
       unawaited(_openRoomInviteFromLink(invite));
       return;
     }
+    // · ПРОКСИ И АДРЕСА СЕРВЕРОВ ИЗ ССЫЛКИ (01.12.2026, как телефон,
+    // `main.dart`): прокси — только после явного согласия, иначе любая
+    // ссылка в чате могла бы увести трафик на чужой узел. Подписанный
+    // список адресов принимается сам, как у телефона.
+    final proxy = tryParseTransportProxyUri(uri);
+    if (proxy != null) {
+      unawaited(_confirmTransportProxy(proxy.$1, proxy.$2));
+      return;
+    }
+    final endpoints = tryParseTransportEndpointsUri(uri);
+    if (endpoints != null) {
+      unawaited(_controller.applyTransportEndpointsLink(endpoints));
+      return;
+    }
     // Profile-share URI ("secretly.app/profile/...") → resolve to a convo.
     final profileId = tryParseProfileShareUri(uri);
     if (profileId != null) {
@@ -1047,6 +1083,34 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
       if (convoId.isEmpty) return;
       unawaited(_openConvoOrReport(convoId));
       return;
+    }
+  }
+
+  /// Ссылка `secretly://proxy#host`: спросить, и только потом включить.
+  Future<void> _confirmTransportProxy(String host, int port) async {
+    final ctx = _navigatorKey.currentContext;
+    if (ctx == null || !ctx.mounted) return;
+    final l10n = AppLocalizations.of(ctx)!;
+    final shown = port == 443 ? host : '$host:$port';
+    final ok = await DesktopDialog.show<bool>(
+      ctx,
+      title: l10n.desktopProxyLinkTitle,
+      size: DDialogSize.small,
+      body: Text(
+        l10n.desktopProxyLinkBody(shown),
+        style: DType.body.copyWith(color: DColors.of(ctx).textSecondary),
+      ),
+      primary: DDialogAction(
+        label: l10n.desktopProxyLinkUse,
+        onPressed: () => Navigator.of(ctx).maybePop(true),
+      ),
+      secondary: DDialogAction(
+        label: l10n.cancel,
+        onPressed: () => Navigator.of(ctx).maybePop(false),
+      ),
+    );
+    if (ok == true) {
+      await _controller.setTransportProxy(host: host, port: port);
     }
   }
 
@@ -2395,10 +2459,11 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
     });
   }
 
-  void _openProfile() {
-    setState(() => _selfProfileOpen = true);
-    _shellOpenDetails?.call();
-  }
+  /// 🔴 СВОЙ ПРОФИЛЬ — В ОКНЕ НАСТРОЕК (02.12.2026, владелец: «настройки и
+  /// страницу моего профиля в окне как на превью»). Остров «Профиль», ⌘P и
+  /// поиск открывают одно окно по макету на разделе «Профиль»; правая панель
+  /// остаётся для собеседников и комнат.
+  void _openProfile() => _openSettings(sectionId: 'profile');
 
   void _closeSelfProfile() {
     if (!_selfProfileOpen) return;
@@ -2411,10 +2476,14 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
   void _openSettings({String? sectionId}) {
     setState(() {
       _modalOverlay = SettingsWorkspace(
+        // Ключ по разделу: окно, уже открытое на другом разделе, открывается
+        // заново на нужном (иначе состояние раскладки помнило бы прежний).
+        key: ValueKey<String>('settings-window-${sectionId ?? ''}'),
         onClose: _closeOverlay,
         vm: _vm,
         lockService: _lockService,
         initialSectionId: sectionId,
+        windowed: true,
         // Профиль и настройки — соседние окна одного приложения, и строка
         // «Имя, фото, статус» теперь ОТКРЫВАЕТ профиль, а не рассказывает, где
         // он. Настройки при этом закрываются: два окна поверх друг друга ради
@@ -2446,7 +2515,6 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
   // first contentBuilder call captures the current ValueChanged<DesktopSection>
   // into [_shellSelectSection] for later use by the spotlight palette.
   ValueChanged<DesktopSection>? _shellSelectSection;
-  VoidCallback? _shellOpenDetails;
   VoidCallback? _shellCloseDetails;
 
   /// Показана ли в правой панели МОЯ страница профиля.
@@ -2787,6 +2855,30 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
         onDirectToggleMic: () async => _callManager?.toggleMute(),
         onDirectEnd: () => unawaited(_callManager?.hangup()),
       ),
+      // Тот же звонок островом в левой панели (макет «Desktop Islands»):
+      // полоса над окном тогда не показывается.
+      activeCallIslandBuilder: !kDesktopIslandsNav
+          ? null
+          : (compact) => DesktopActiveCallBar(
+              island: true,
+              compact: compact,
+        titleFor: _roomTitleFor,
+        onReturn: _returnToRoomCall,
+        onToggleMic: _toggleRoomCallMic,
+        onLeave: _leaveRoomCall,
+        direct: _callManager?.state,
+        // «Вернуться»: звонок в своём окне — это окно вперёд.
+        onDirectReturn: () {
+          final w = _callWindow;
+          if (w != null && w.isOpen) {
+            unawaited(w.focus());
+          } else {
+            DesktopCallPresence.instance.expandDirect();
+          }
+        },
+        onDirectToggleMic: () async => _callManager?.toggleMute(),
+        onDirectEnd: () => unawaited(_callManager?.hangup()),
+            ),
       // Крошки собираются ЗДЕСЬ: знание о выбранном чате и открытой теме
       // живёт в складах выбора, а оболочка про них не знает.
       breadcrumbsBuilder: _buildBreadcrumbs,
@@ -2794,6 +2886,21 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
       onNavigateHistory: _applyHistoryEntry,
       // Рейка собирается ЗДЕСЬ и подписывается сама — корень на тике
       // контроллера не перерисовывается намеренно, см. `_wireListeners`.
+      navIslandsBuilder: !kDesktopIslandsNav
+          ? null
+          : (ctx, active, onSelect, compact) {
+              final vm = _vm;
+              if (vm == null) return const SizedBox.shrink();
+              return DesktopLiveNavIslands(
+                snapshot: _navSnapshotFor(vm),
+                active: active,
+                onSelect: onSelect,
+                compact: compact,
+                connectionStatus: _connection,
+                onOpenSettings: _openSettings,
+                onOpenProfile: _openProfile,
+              );
+            },
       sidebarBuilder: (ctx, active, onSelect) {
         final vm = _vm;
         // Заглушка ТОЙ ЖЕ ширины, что рейка: иначе окно дёргается на старте.
@@ -2833,7 +2940,6 @@ class _DesktopProductionAppState extends State<DesktopProductionApp>
         _shellSelectSection = api.selectSection;
         // Свой профиль живёт в правой панели, и открыть её надо оттуда, где
         // рейка, — то есть снаружи оболочки. Захватываем те же ручки.
-        _shellOpenDetails = api.openDetails;
         _shellCloseDetails = api.closeDetails;
         final vm = _vm;
         switch (section) {

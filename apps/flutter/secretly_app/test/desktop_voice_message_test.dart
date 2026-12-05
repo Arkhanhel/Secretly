@@ -326,13 +326,25 @@ void main() {
       expect(sent, hasLength(1));
     });
 
-    testWidgets('отправка не удалась — файл всё равно удалён', (t) async {
+    // 🔴 01.12.2026: при сбое запись больше НЕ стирается — раньше голосовое
+    // пропадало безвозвратно. Над полем полоса «Голосовое не отправлено»;
+    // «Удалить» убирает и полосу, и файл.
+    testWidgets('отправка не удалась — запись цела, удаляется только по кнопке', (
+      t,
+    ) async {
       await pump(t, onSendError: () async => throw StateError('relay'));
       await record(t);
       final path = rec.path!;
       await t.tap(find.byIcon(FluentIcons.send_24_filled));
       await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
+      expect(File(path).existsSync(), isTrue);
+      expect(find.text('Голосовое не отправлено'), findsOneWidget);
+      await t.tap(find.text('Удалить'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 400));
       expect(File(path).existsSync(), isFalse);
+      expect(find.text('Голосовое не отправлено'), findsNothing);
     });
 
     testWidgets('отмена и слишком короткая — файл удалён, ничего не ушло', (

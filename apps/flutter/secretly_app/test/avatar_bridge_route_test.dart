@@ -314,7 +314,8 @@ void main() {
       final transforms = t.widgetList<Transform>(
         find.ancestor(
           of: find.text('profile'),
-          matching: find.byType(Transform),
+          // Сдвиги перехода — TransitionTransform (наследник Transform).
+          matching: find.byWidgetPredicate((w) => w is Transform),
         ),
       );
       var scale = 1.0;

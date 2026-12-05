@@ -262,10 +262,14 @@ class _WindowSearchFieldState extends State<WindowSearchField> {
       }
       scanned++;
       try {
+        // Аудит 27.11.2026, п. 20: 1 000 последних строк чата (было 200 —
+        // старое не находилось); новый запрос обрывает просмотр сразу.
         final matches = await widget.controller.searchChatMatches(
           convoId: convo.convoId,
           query: query,
           limit: _kMaxMessageHits,
+          scanLimit: 1000,
+          isCancelled: () => !mounted || seq != _searchSeq,
         );
         for (final m in matches) {
           if (hits.length >= _kMaxMessageHits) break;

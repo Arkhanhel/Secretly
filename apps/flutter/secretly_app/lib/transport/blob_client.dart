@@ -682,6 +682,11 @@ class BlobClient {
     // с его конца (`Range`). Сервер без докачки ответит 200 — файл тогда
     // пишется заново, как раньше. При обрыве кусок НЕ удаляется.
     bool resume = false,
+    // ТЗ остатка аудита, Т1.3 (п. 29; доля client2 `download_raf_share`):
+    // ждать записи каждого куска на диск. Без этого `IOSink.add` копил очередь
+    // в памяти, ход и потоковая расшифровка обгоняли файл, а переполнение
+    // диска всплывало только в конце скачивания.
+    bool awaitWrites = false,
   }) async {
     final uri = baseUrl.resolve('/v1/blob/$blobId');
     final request = http.Request('GET', uri);
@@ -724,19 +729,31 @@ class BlobClient {
         accessTokenB64: accessTokenB64,
         onProgress: onProgress,
         resume: false,
+        awaitWrites: awaitWrites,
       );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw StateError('blob download failed: ${response.statusCode}');
     }
     await outputFile.parent.create(recursive: true);
-    final sink = outputFile.openWrite(
-      mode: partialOk ? FileMode.append : FileMode.write,
-    );
     final base = partialOk ? offset : 0;
     final total = response.contentLength == null
         ? null
         : base + response.contentLength!;
+    if (awaitWrites) {
+      return _downloadAwaitingWrites(
+        response,
+        outputFile: outputFile,
+        append: partialOk,
+        base: base,
+        total: total,
+        onProgress: onProgress,
+        keepPartial: resume,
+      );
+    }
+    final sink = outputFile.openWrite(
+      mode: partialOk ? FileMode.append : FileMode.write,
+    );
     var received = base;
     try {
       // 🔴 СТОРОЖ ТИШИНЫ, А НЕ ОБЩИЙ ПРЕДЕЛ. Сервер не поддерживает докачку с
@@ -772,6 +789,53 @@ class BlobClient {
       rethrow;
     } finally {
       await sink.close();
+    }
+  }
+
+  /// Т1.3: каждый кусок — `await writeFrom`, поэтому подписка на поток стоит,
+  /// пока диск пишет (сторож тишины `Stream.timeout` на паузе не тикает), а
+  /// ход и `notifyAvailable` никогда не обгоняют длину файла.
+  Future<File> _downloadAwaitingWrites(
+    http.StreamedResponse response, {
+    required File outputFile,
+    required bool append,
+    required int base,
+    required int? total,
+    required void Function(int received, int? total)? onProgress,
+    required bool keepPartial,
+  }) async {
+    final raf = await outputFile.open(
+      mode: append ? FileMode.append : FileMode.write,
+    );
+    var received = base;
+    try {
+      await for (final chunk
+          in response.stream.timeout(
+            downloadStallTimeout,
+            onTimeout: (sink) => sink.addError(
+              TimeoutException(
+                'blob download stalled',
+                downloadStallTimeout,
+              ),
+            ),
+          )) {
+        await raf.writeFrom(chunk);
+        received += chunk.length;
+        onProgress?.call(received, total);
+      }
+      return outputFile;
+    } catch (_) {
+      await raf.close();
+      if (!keepPartial) {
+        try {
+          if (await outputFile.exists()) await outputFile.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    } finally {
+      try {
+        await raf.close();
+      } catch (_) {}
     }
   }
 

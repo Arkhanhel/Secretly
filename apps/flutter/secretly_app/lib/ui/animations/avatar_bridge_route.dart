@@ -42,6 +42,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../storage/file_exists_cache.dart';
+import '../motion/transition_transform.dart';
 import '../premium/cosmetics_catalog.dart' show frameById;
 import '../widgets/app_background.dart';
 import '../widgets/avatar_initials.dart';
@@ -1025,7 +1026,7 @@ class _AvatarBridgeCovered extends StatelessWidget {
     child: child,
     builder: (context, child) {
       final s = animation.value.clamp(0.0, 1.0) * (1 - 0.5 * backPreview.value);
-      return Transform.scale(
+      return TransitionTransform.scale(
         scale: 1 - 0.06 * s,
         child: DecoratedBox(
           position: DecorationPosition.foreground,
@@ -1118,9 +1119,9 @@ class _AvatarBridgeTransition extends StatelessWidget {
             center: reveal.center,
             radius: reveal.radius,
           ),
-          child: Transform.translate(
+          child: TransitionTransform.translate(
             offset: Offset(10 * q * edgeSign, 0),
-            child: Transform.scale(
+            child: TransitionTransform.scale(
               scale: 1 - 0.1 * q,
               child: ClipRRect(
                 clipBehavior: q > 0 ? Clip.antiAlias : Clip.none,

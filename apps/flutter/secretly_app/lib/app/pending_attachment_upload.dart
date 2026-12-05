@@ -157,6 +157,10 @@ class PendingPhotoUpload {
   final BlobUploadCancelToken cancelToken = BlobUploadCancelToken();
   String? payloadEventId;
 
+  /// Т2.5: номер сообщения, выданный при постановке в очередь (заготовка
+  /// хранится с ним в базе: после перезапуска видно, записано ли сообщение).
+  String? presetEventId;
+
   /// М3 (22.11.2026): размеры снимка по заголовку файла — заготовка сразу
   /// занимает итоговую коробку, без 0,62 и полного декода. `null` — не
   /// снимок или ещё не прочитаны.
@@ -250,6 +254,11 @@ class PendingPhotoAlbumUpload {
   final String? topicId;
 
   List<String> payloadEventIds = const <String>[];
+
+  /// ТЗ остатка аудита, Т2.5: альбом не ушёл по сети — остаётся «не
+  /// отправлено» с повтором (как одиночный снимок, О2).
+  Object? failedError;
+  bool get failed => failedError != null;
 
   String? get mediaGroupId {
     final groupId = items.isEmpty ? null : items.first.mediaGroupId;
@@ -409,6 +418,22 @@ class PendingAudioUpload {
   /// с именем файла вместо названия и без исполнителя (17.09.2026). Теперь
   /// очередь ждёт это чтение — не дольше `kMusicTagsWait`.
   Future<void>? tagsReady;
+
+  /// Сколько раз отправка уже повторялась сама после сбоя сети (аудит
+  /// 27.11.2026, п. 4).
+  int autoRetries = 0;
+
+  /// Т2.5: номер сообщения, выданный при постановке в очередь.
+  String? presetEventId;
+
+  /// Т2.5: копия файла вне временной папки (iOS её чистит) — по ней
+  /// голосовое возвращается после перезапуска. `null` — копии ещё нет.
+  String? durablePath;
+
+  /// ТЗ остатка аудита, Т2.5: самоповторы кончились, а сбой — сетевой:
+  /// голосовое остаётся «не отправлено» с повтором (как у снимка).
+  Object? failedError;
+  bool get failed => failedError != null;
 
   int sentBytes = 0;
   int totalBytes;

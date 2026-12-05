@@ -131,6 +131,14 @@ const SettingsGlyphPalette _pink = SettingsGlyphPalette(
   Color(0xFFF0479B),
   Color(0xFF8B5CF6),
 );
+// «Поддержка» (27.11.2026, выбор владельца — вариант E): сирень сверху,
+// небесно-голубой снизу.
+const SettingsGlyphPalette _lilacSky = SettingsGlyphPalette(
+  Color(0xFF9F8BFF),
+  Color(0xFF3AA8F0),
+  Color(0xFF8574F2),
+  Color(0xFF22B4EE),
+);
 // Цвета ниже в макете не было — подобраны в той же насыщенности, чтобы
 // соседние строки списка не повторяли друг друга.
 const SettingsGlyphPalette _sky = SettingsGlyphPalette(
@@ -187,7 +195,7 @@ extension SettingsGlyphColors on SettingsGlyph {
     SettingsGlyph.language => _teal,
     SettingsGlyph.network => _indigo,
     SettingsGlyph.storage => _orange,
-    SettingsGlyph.support => _pink,
+    SettingsGlyph.support => _lilacSky,
     SettingsGlyph.offline => _sky,
     SettingsGlyph.reliability => _lime,
     SettingsGlyph.power => _yellow,

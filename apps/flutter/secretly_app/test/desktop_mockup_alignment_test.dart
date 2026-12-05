@@ -229,17 +229,19 @@ void main() {
       );
     });
 
-    test('затенение лежит НАД сообщениями и ПОД полем', () {
+    test('🔴 серого затенения у краёв нет — пузыри гаснут маской (02.12)', () {
+      // Владелец 02.12.2026: «убери серое затенение вверху и снизу,
+      // достаточно мягкого исчезновения пузырей». Полосы цвета холста поверх
+      // ленты сняты; гаснут сами пузыри (ShaderMask по ленте), обои — нет.
       final panel = read('lib/ui/desktop/chat/chat_thread_panel.dart');
-      final fadeIdx = panel.indexOf('ЗАТЕНЕНИЕ К НИЖНЕЙ ГРАНИЦЕ');
-      final composerIdx = panel.indexOf('_MeasuredComposer(');
-      expect(fadeIdx, greaterThan(0));
-      expect(composerIdx, greaterThan(fadeIdx), reason: 'поле должно рисоваться позже');
+      expect(panel.contains('ЗАТЕНЕНИЕ К НИЖНЕЙ ГРАНИЦЕ'), isFalse);
       expect(
-        panel.substring(fadeIdx, composerIdx).contains('IgnorePointer'),
-        isTrue,
-        reason: 'иначе затенение съедало бы нажатия по последнему пузырю',
+        panel.contains('DesktopEdgeShade(color: c.thread'),
+        isFalse,
+        reason: 'верхняя полоса цвета холста вернулась',
       );
+      expect(panel.contains('_bubbleEdgeFade(DAppear('), isTrue);
+      expect(panel.contains('BlendMode.dstIn'), isTrue);
     });
   });
 
@@ -512,10 +514,6 @@ void main() {
         isFalse,
         reason: 'плоская заливка вернулась — макет требует отблеска сверху',
       );
-      // Затенение внизу обязано гаснуть В ЦВЕТ ДАЛЬНЕГО УГЛА: холст там уже
-      // темнее среднего тона, и заливка средним оставляла светлую полосу у
-      // самого края окна.
-      expect(panel.contains('c.threadEdge.withValues(alpha: 0)'), isTrue);
       expect(
         kDColorsDark.threadGlow.computeLuminance() >
             kDColorsDark.thread.computeLuminance(),

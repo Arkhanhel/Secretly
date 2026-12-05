@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:io';
+import 'dart:math' show Random;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
@@ -468,22 +469,138 @@ Future<void> pruneAttachmentOpenCopies({
 ///
 /// Это расшифрованные файлы: держать их дольше сеанса незачем.
 Future<void> clearAttachmentOpenCopies({Directory? root}) async {
-  final dir = attachmentOpenCopyDir(root: root);
-  try {
-    if (await dir.exists()) await dir.delete(recursive: true);
-  } catch (_) {
-    // Занятый файл (программа ещё открыта) — не повод падать при запуске.
+  for (final dir in [
+    attachmentOpenCopyDir(root: root),
+    attachmentExportDir(root: root),
+  ]) {
+    try {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (_) {
+      // Занятый файл (программа ещё открыта) — не повод падать при запуске.
+    }
   }
 }
 
 /// То же на выходе из приложения — синхронно: процесс уходит сразу следом за
 /// окном, и отложенное удаление могло бы не успеть.
 void clearAttachmentOpenCopiesSync({Directory? root}) {
-  final dir = attachmentOpenCopyDir(root: root);
+  for (final dir in [
+    attachmentOpenCopyDir(root: root),
+    attachmentExportDir(root: root),
+  ]) {
+    try {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    } catch (_) {
+      // Занятый файл остаётся до следующего запуска.
+    }
+  }
+}
+
+/// Папка копий, которые уходят из приложения в буфер обмена и
+/// перетаскиванием (Finder, Проводник, другие программы).
+Directory attachmentExportDir({Directory? root}) => Directory(
+  p.join((root ?? Directory.systemTemp).path, 'secretly_export'),
+);
+
+/// Сколько живёт копия, отданная буферу обмена или перетаскиванию.
+///
+/// Дольше, чем копия для открытия ([kAttachmentOpenCopyMaxAge]): файл из
+/// буфера вставляют не сразу, а через минуты — за это время он не должен
+/// исчезнуть. Перетаскивание копирует файл в момент броска, ему хватит и
+/// секунды.
+const Duration kAttachmentExportMaxAge = Duration(hours: 1);
+
+/// Вложение, которое отдаём наружу: расшифрованный файл и настоящее имя.
+typedef AttachmentExportSource = ({File file, String name});
+
+/// 🔴 КОПИЯ ДЛЯ «КОПИРОВАТЬ ФАЙЛ» И ПЕРЕТАСКИВАНИЯ НАРУЖУ (02.12.2026).
+///
+/// Как в Telegram Desktop: файл из переписки можно скопировать и вставить в
+/// Finder или Проводник, а можно утащить мышью на рабочий стол — и там
+/// окажется настоящий файл под своим именем.
+///
+/// Наружу уходит НЕ файл из кэша: у того имя `<идентификатор>.bin`, и
+/// чужая программа получила бы путь внутрь нашего расшифрованного кэша
+/// (см. [attachmentOpenCopy]). Каждая выдача — своя подпапка со случайным
+/// именем: одинаковые имена из разных выдач не затирают друг друга, а в
+/// одной выдаче (альбом из «image.jpg») получают «(1)», «(2)».
+///
+/// Копии старше [kAttachmentExportMaxAge] стираются при каждой выдаче,
+/// оставшиеся — при выходе и при следующем запуске
+/// ([clearAttachmentOpenCopies]).
+Future<List<File>> exportAttachmentsForHandOff(
+  List<AttachmentExportSource> sources, {
+  Directory? root,
+  Random? random,
+  DateTime? now,
+}) async {
+  await pruneAttachmentExports(root: root, now: now);
+  if (sources.isEmpty) return const <File>[];
+  final rng = random ?? Random.secure();
+  final bucketName = List<String>.generate(
+    8,
+    (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+  final dir = Directory(p.join(attachmentExportDir(root: root).path, bucketName));
+  await dir.create(recursive: true);
+  final taken = <String>{};
+  final out = <File>[];
+  for (final source in sources) {
+    final name = uniqueExportFileName(safeDownloadFileName(source.name), taken);
+    taken.add(name.toLowerCase());
+    final copy = await source.file.copy(p.join(dir.path, name));
+    // Возраст копии — от выдачи: копирование сохраняет время исходника.
+    try {
+      await copy.setLastModified(now ?? DateTime.now());
+    } catch (_) {}
+    await markFileFromInternet(copy);
+    out.add(copy);
+  }
+  return out;
+}
+
+/// Имя, не занятое в одной выдаче: «image.jpg», «image (1).jpg», … Сравнение
+/// без учёта регистра — так сравнивают имена Finder и Проводник.
+@visibleForTesting
+String uniqueExportFileName(String name, Set<String> takenLower) {
+  if (!takenLower.contains(name.toLowerCase())) return name;
+  final stem = p.basenameWithoutExtension(name);
+  final ext = p.extension(name);
+  for (var i = 1; ; i++) {
+    final candidate = '$stem ($i)$ext';
+    if (!takenLower.contains(candidate.toLowerCase())) return candidate;
+  }
+}
+
+/// Стирает выдачи старше [maxAge]. Возраст выдачи — по самой свежей копии
+/// в ней.
+Future<void> pruneAttachmentExports({
+  Directory? root,
+  DateTime? now,
+  Duration maxAge = kAttachmentExportMaxAge,
+}) async {
+  final dir = attachmentExportDir(root: root);
+  final cutoff = (now ?? DateTime.now()).subtract(maxAge);
   try {
-    if (dir.existsSync()) dir.deleteSync(recursive: true);
+    if (!await dir.exists()) return;
+    await for (final bucket in dir.list(followLinks: false)) {
+      try {
+        if (bucket is! Directory) {
+          await bucket.delete();
+          continue;
+        }
+        var newest = (await bucket.stat()).modified;
+        await for (final entry in bucket.list(followLinks: false)) {
+          final modified = (await entry.stat()).modified;
+          if (modified.isAfter(newest)) newest = modified;
+        }
+        if (newest.isBefore(cutoff)) await bucket.delete(recursive: true);
+      } catch (_) {
+        // Занятый файл (его ещё читает чужая программа) — до следующей уборки.
+      }
+    }
   } catch (_) {
-    // Занятый файл остаётся до следующего запуска.
+    // Уборка — не повод отказать в копировании.
   }
 }
 

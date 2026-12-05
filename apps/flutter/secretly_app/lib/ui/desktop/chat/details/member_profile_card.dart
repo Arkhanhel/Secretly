@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import '../../../../l10n/app_localizations.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../design/tokens.dart';
 import '../../primitives/avatar.dart';
@@ -192,7 +192,7 @@ class MemberProfileCard extends StatelessWidget {
                     Expanded(child: _WriteButton(onTap: onWrite)),
                     const SizedBox(width: DSpace.s),
                     _CardIconButton(
-                      icon: FluentIcons.copy_24_regular,
+                      icon: CupertinoIcons.doc_on_doc,
                       tooltip: l10n.desktopContactCopyIdShort,
                       onTap: onCopyId,
                     ),
@@ -273,7 +273,7 @@ class _WriteButton extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             const Icon(
-              FluentIcons.chat_24_regular,
+              CupertinoIcons.chat_bubble_2,
               size: 16,
               color: Colors.white,
             ),

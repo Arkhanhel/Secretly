@@ -58,6 +58,10 @@ class ContextMenu {
     // звонка обязано быть тёмным, как сам звонок, при любой теме приложения.
     // Второе меню пункта-подменю получает палитру первого явно: к моменту
     // его показа первого в дереве уже нет.
+    // Пустое меню — не меню: пустая карточка выглядела бы поломкой.
+    if (headerBuilder == null && sections.every((s) => s.isEmpty)) {
+      return Future<void>.value();
+    }
     palette ??= DColors.maybeOf(context);
     return showDesktopOverlay<void>(
       context: context,

@@ -31,6 +31,7 @@ import 'favorites_title.dart';
 import 'fullscreen_image_viewer.dart';
 import 'l10n.dart';
 import 'motion/app_dialogs.dart';
+import 'motion/island_hero.dart';
 import 'motion/press_feedback.dart';
 import 'premium/cosmetic_animation_scope.dart';
 import 'premium/cosmetics_catalog.dart';
@@ -44,6 +45,7 @@ import 'apple_settings_row.dart';
 import 'wave1_l10n.dart';
 import 'widgets/apple_menu.dart';
 import 'widgets/conversation_media_gallery.dart';
+import 'widgets/puffy_island.dart';
 import 'widgets/secretly_glass_sheet.dart';
 import 'widgets/avatar_initials.dart';
 import 'widgets/frosted_header_island.dart';
@@ -75,6 +77,7 @@ class ContactDetailsScreen extends StatefulWidget {
     this.initialPremiumBadge = false,
     this.heroTag,
     this.openChatByPush = false,
+    this.chatRouteBuilder,
   });
 
   final AppController controller;
@@ -96,6 +99,11 @@ class ContactDetailsScreen extends StatefulWidget {
   /// 1:1 conversation with [peerProfileId] instead of popping back — otherwise
   /// popping would return to the room this screen was opened from.
   final bool openChatByPush;
+
+  /// 29.11.2026: профиль открыт НЕ поверх чата (аватар в списке чатов) — кнопка
+  /// «Чат» открывает этот чат, а не возвращает в список. Строит тот же экран,
+  /// что и нажатие на строку.
+  final Widget Function()? chatRouteBuilder;
 
   @override
   State<ContactDetailsScreen> createState() => _ContactDetailsScreenState();
@@ -222,18 +230,22 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
       profileId: pid,
       title: name,
       avatarPath: path.isNotEmpty && FileExistsCache.exists(path) ? path : null,
-      aboutText: null,
+      // Описание — из памяти (чат подгружает заранее); «проверен» — только
+      // после свежей проверки, без догадок (безопасность).
+      aboutText: widget.controller.cachedProfileBioSync(pid),
       isVerified: false,
       isBlocked: false,
       // «Добавить в контакты» пусть появится, а не мелькнёт и исчезнет.
       isContact: true,
-      isOnline: false,
-      lastSeenAtMs: null,
+      // Присутствие — из списка чатов, а не «был(а) недавно» на первом кадре
+      // с последующим «в сети» (владелец 04.12.2026: «моргает онлайн»).
+      isOnline: known?.isOnline ?? false,
+      lastSeenAtMs: known?.peerLastSeenAtMs,
       usernameText: username.isEmpty
           ? '@${pid.length > 8 ? pid.substring(0, 8) : pid}'
           : '@$username',
       resolvedConvoId: widget.convoId ?? pid,
-      autoDeleteSeconds: null,
+      autoDeleteSeconds: known?.autoDeleteSeconds,
       emoji: null,
       isFavoritesConvo: widget.controller.isSavedMessagesConvo(
         widget.convoId ?? '',
@@ -404,12 +416,24 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
 
   /// Остров шапки. Пока страница въезжает «мостом» (Android) — сплошная
   /// плашка без размытия: размытие под кругом раскрытия — пропущенные кадры.
-  Widget _bridgeIsland({required Widget child}) => AvatarBridgeEntrance(
+  Widget _bridgeIsland({required Widget child, String? heroTag}) =>
+      heroTag != null
+      // 04.12.2026: остров перетекает из такого же острова чата.
+      ? IslandHero(
+          tag: heroTag,
+          radius: kTopIslandRadius,
+          plate: (content) => _bridgeIsland(child: content),
+          child: child,
+        )
+      : AvatarBridgeEntrance(
     child: child,
     builder: (context, settled, child) => FrostedHeaderIsland(
-      radius: 24,
-      height: 48,
-      frosted: settled ? null : false,
+      // v2: 44, как все верхние острова (kTopIslandHeight); центр прежний.
+      radius: kTopIslandRadius,
+      height: kTopIslandHeight,
+      // 04.12.2026: Android с перетеканием островов — мат с первого кадра
+      // (сплошная плашка до конца раскрытия «моргала» в мат).
+      frosted: settled || islandHeroActive ? null : false,
       child: child!,
     ),
   );
@@ -434,15 +458,20 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                 statusBarBrightness: Brightness.dark,
               )
             : null,
-        leadingWidth: 64,
+        leadingWidth: 16 + kTopIslandHeight,
         leading: Opacity(
           opacity: (1.0 - _pullExpand * 2.0).clamp(0.0, 1.0),
           child: Padding(
-            padding: const EdgeInsets.only(left: 8, top: 4, bottom: 4),
+            padding: EdgeInsets.only(
+                      left: 8,
+                      top: 4 + kTopIslandInset,
+                      bottom: 4 + kTopIslandInset,
+                    ),
             child: _bridgeIsland(
+              heroTag: 'top.leading',
               child: SizedBox(
-                width: 48,
-                height: 48,
+                width: kTopIslandHeight,
+                height: kTopIslandHeight,
                 child: PressFeedback(child: IconButton(
                   padding: EdgeInsets.zero,
                   tooltip: MaterialLocalizations.of(context).backButtonTooltip,
@@ -466,7 +495,11 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
           Opacity(
             opacity: (1.0 - _pullExpand * 2.0).clamp(0.0, 1.0),
             child: Padding(
-              padding: const EdgeInsets.only(right: 8, top: 4, bottom: 4),
+              padding: EdgeInsets.only(
+                right: 8,
+                top: 4 + kTopIslandInset,
+                bottom: 4 + kTopIslandInset,
+              ),
               child: FutureBuilder<_ContactDetailsVm>(
                 future: _vmFuture,
                 builder: (context, snap) {
@@ -475,9 +508,10 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                     return const SizedBox.shrink();
                   }
                   return _bridgeIsland(
+                    heroTag: 'top.trailing',
                     child: SizedBox(
-                      width: 48,
-                      height: 48,
+                      width: kTopIslandHeight,
+                      height: kTopIslandHeight,
                       child: PressFeedback(child: IconButton(
                         padding: EdgeInsets.zero,
                         tooltip: context.l10n.more,
@@ -563,7 +597,7 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                 _pullExpand,
               )!;
 
-              final collapsedHeroBottom = collapsedButtonsTop + 66 + 20;
+              final collapsedHeroBottom = collapsedButtonsTop + kProfileActionRowReserve + 20;
               final expandedHeroBottom = expandedAvatarTop + avatarHeight + 18;
               final heroHeight = lerpDouble(
                 collapsedHeroBottom,
@@ -610,7 +644,7 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
               // 🔴 Сцены вокруг фотографии (затмение, дорожка, круги,
               // прожектор) должны знать, где портрет стоит на самом деле —
               // так же, как в своём профиле. Доли — от полосы обложки.
-              final coverH = collapsedButtonsTop + 66;
+              final coverH = collapsedButtonsTop + kProfileActionRowReserve;
               _hero.fadeY = buttonsTop + 6;
               _snap
                 ..dockAt = kProfileScrollCollapse // магнит: аватар целиком в острове
@@ -780,7 +814,7 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                                   top: 0,
                                   left: 0,
                                   right: 0,
-                                  height: collapsedButtonsTop + 66,
+                                  height: collapsedButtonsTop + kProfileActionRowReserve,
                                   // Живая сцена слышит палец, как и в своём
                                   // профиле; фото-обложка собеседника — нет.
                                   child: LiveCoverTouch(
@@ -909,7 +943,7 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                                   top: 0,
                                   left: 0,
                                   right: 0,
-                                  height: collapsedButtonsTop + 66,
+                                  height: collapsedButtonsTop + kProfileActionRowReserve,
                                   child: ProfileAvatarScroll(driver: _hero, child: IgnorePointer(
                                     child: Opacity(
                                       opacity: (1.0 - _pullExpand * 2.0).clamp(
@@ -1041,12 +1075,13 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                                 ),
                               Positioned(
                                 top: buttonsTop,
-                                left: 12,
-                                right: 12,
+                                // 04.12.2026: кнопки чуть уже (поле шире).
+                                left: kPeerProfileActionInset,
+                                right: kPeerProfileActionInset,
                                 // Four equal-width action chips (chat / sound /
                                 // call / video) — same chips/onTaps as before,
                                 // now animating with the hero.
-                                child: ProfileFadeUnderHeader(driver: _hero, restTop: collapsedButtonsTop, line: safeTop - kToolbarHeight + 52, child: Row(
+                                child: ProfileFadeUnderHeader(driver: _hero, restTop: collapsedButtonsTop, line: safeTop - kToolbarHeight + 4 + kTopIslandInset + kTopIslandHeight, child: Row(
                                   children: [
                                     Expanded(
                                       child: _ActionChip(
@@ -1237,6 +1272,8 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                             future: widget.controller.isContactCallsAllowed(
                               widget.peerProfileId,
                             ),
+                            initialData: widget.controller
+                                .isContactCallsAllowedSync(widget.peerProfileId),
                             builder: (context, permissionSnap) {
                               final allowed = permissionSnap.data ?? true;
                               return _InfoBlock(
@@ -1361,7 +1398,7 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
                       child: ProfileTopFade(driver: _hero),
                     ),
                     if (!vm.isFavoritesConvo) Positioned(
-                      top: MediaQuery.paddingOf(context).top - kToolbarHeight + (kToolbarHeight - 48) / 2,
+                      top: MediaQuery.paddingOf(context).top - kToolbarHeight + (kToolbarHeight - kTopIslandHeight) / 2,
                       left: kProfileMiniIslandLeft,
                       right: 112,
                       child: Align(
@@ -1652,6 +1689,13 @@ class _ContactDetailsScreenState extends State<ContactDetailsScreen>
   /// no such chat behind us — open a real 1:1 with this person instead of
   /// popping back into the room.
   void _openChatAction(_ContactDetailsVm vm) {
+    final chatRoute = widget.chatRouteBuilder;
+    if (chatRoute != null) {
+      Navigator.of(context).pushReplacement(
+        SecretlyPageRoute(builder: (_) => chatRoute()),
+      );
+      return;
+    }
     if (!widget.openChatByPush) {
       Navigator.of(context).pop();
       return;
@@ -2549,18 +2593,19 @@ class _ActionChip extends StatelessWidget {
     // not hard white). Horizontal padding kept at 8 so four chips fit a row
     // without overflow; other metrics (radius 18, icon 22, w600) match own.
     // Кнопка-островок сжимается при нажатии, как в профиле Telegram.
-    return PressFeedback(child: FrostedHeaderIsland(
-      radius: 18,
+    // 04.12.2026: «вздутый» остров, на 4 pt ниже (puffy_island.dart).
+    return PressFeedback(child: ProfileActionIsland(
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(18),
         child: InkWell(
-          borderRadius: BorderRadius.circular(18),
+          customBorder: profileActionShape,
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+            padding: EdgeInsets.symmetric(vertical: kProfileActionVPad, horizontal: puffySquareActionsActive ? 4 : 8),
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              // Квадратная кнопка — значок с подписью посередине.
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Icon(icon, size: 22, color: cs.onSurface),
                 const SizedBox(height: 3),

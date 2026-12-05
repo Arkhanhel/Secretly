@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:io' show Platform;
+import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
+import 'package:secretly_app/perf/perf_switches.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../liquid_glass_flags.dart';
@@ -12,6 +14,8 @@ import '../thermal_guard.dart';
 import 'app_background.dart';
 import 'island_backdrop.dart';
 import '../apple_glass.dart';
+import '../motion/glass_touch.dart';
+import '../motion/motion.dart' show motionV2Active;
 
 /// True when island surfaces should render as liquid glass (iOS + flag; the
 /// live thermal check happens per-build via [ThermalGuard.effectsAllowed]).
@@ -25,17 +29,37 @@ const bool kMatteIslandsLikeChat = true;
 /// внутри чата»). Тёмная тема: вуаль 6 → 3 % белого, кант 8 %; светлая:
 /// 65 → 55 %, кант 42 %. Прежде у главной, полос, нижней панели и плеера
 /// были свои числа: кант 22–24 % («блики») и вуаль 13 → 7 % («бледные»).
+/// Тёмные матовые острова — нейтральный серый, как у Telegram (04.12.2026,
+/// владелец по снимку Telegram: «острова не поменяли цвет»). Их стекло в
+/// тёмной теме выглядит как #1F1F1F–#242424 почти без просвета (замер
+/// снимка; запасная заливка их кода — #1C1C1C 85 %,
+/// GlassBackgroundComponent.swift). Наша прежняя вуаль — белый 6 → 3 %
+/// поверх размытия: остров был цвета обоев. Светлая тема не меняется.
+/// Откат: `false`.
+const bool kTelegramIslandTone = false;
+
 abstract final class MatteIslandLook {
-  static Color fillTop(bool dark) => kMatteIslandsLikeChat
+  /// Серый Telegram: 84 % поверх размытия — поверх тёмной ленты ≈ #212121.
+  static const Color _tgTop = Color(0xD6262626);
+  static const Color _tgBottom = Color(0xD6222222);
+  static const Color _tgFlat = Color(0xD6242424);
+
+  static Color fillTop(bool dark) => dark && kTelegramIslandTone
+      ? _tgTop
+      : kMatteIslandsLikeChat
       ? (dark ? Colors.white.withValues(alpha: 0.06) : Colors.white.withValues(alpha: 0.65))
       : (dark ? Colors.white.withValues(alpha: 0.13) : Colors.white.withValues(alpha: 0.50));
 
-  static Color fillBottom(bool dark) => kMatteIslandsLikeChat
+  static Color fillBottom(bool dark) => dark && kTelegramIslandTone
+      ? _tgBottom
+      : kMatteIslandsLikeChat
       ? (dark ? Colors.white.withValues(alpha: 0.03) : Colors.white.withValues(alpha: 0.55))
       : (dark ? Colors.white.withValues(alpha: 0.07) : Colors.white.withValues(alpha: 0.40));
 
   /// Сплошная вуаль (где пластина одним цветом) — середина градиента.
-  static Color flatFill(bool dark) => kMatteIslandsLikeChat
+  static Color flatFill(bool dark) => dark && kTelegramIslandTone
+      ? _tgFlat
+      : kMatteIslandsLikeChat
       ? (dark ? Colors.white.withValues(alpha: 0.045) : Colors.white.withValues(alpha: 0.60))
       : (dark ? const Color(0x14FFFFFF) : const Color(0xBFFFFFFF));
 
@@ -44,6 +68,17 @@ abstract final class MatteIslandLook {
       ? (dark ? Colors.white.withValues(alpha: 0.08) : Colors.white.withValues(alpha: 0.42))
       : (dark ? Colors.white.withValues(alpha: 0.24) : Colors.white.withValues(alpha: 0.42));
 }
+
+/// Высота островков шапки главной (Чаты, Комнаты, Контакты, Профиль).
+/// v2 (03.12.2026, разбор против Telegram iOS 26): 44 — как кнопки на стекле
+/// у Telegram и Apple; было 48. Капсула — скругление в половину высоты.
+double get kTopIslandHeight => motionV2Active ? 44 : 48;
+
+double get kTopIslandRadius => kTopIslandHeight / 2;
+
+/// На сколько опустить островок, чтобы его ЦЕНТР остался на прежнем месте
+/// (28 pt от верха шапки) — 0 вне v2.
+double get kTopIslandInset => (48 - kTopIslandHeight) / 2;
 
 /// Выключатель нейтрального ползунка: `false` — без стекла ползунок снова
 /// окрашивается цветом темы.
@@ -116,7 +151,30 @@ class SecretlyGlassGroup extends InheritedWidget {
       oldWidget.grouped != grouped;
 }
 
-class LiquidGlassIslandSurface extends StatelessWidget {
+/// Э1 (ТЗ PERF, 05.12.2026): острова одного ряда — фигуры одного слоя
+/// стекла: одно чтение фона на размытие и одно на преломление вместо двух
+/// на каждый остров. `blendAmount: 0` — острова не сливаются, картинка та же.
+/// [grouped] = false (ряд гаснет через `Opacity` — стекло общего слоя рисует
+/// сам слой и не погасло бы) — острова снова каждый своим слоем, форма дерева
+/// та же. Без жидкого стекла или с `kPerfIslandGroups = false` — как было.
+Widget secretlyGlassRow(
+  BuildContext context, {
+  required bool grouped,
+  required Widget child,
+}) {
+  if (!kPerfIslandGroups || !liquidGlassIslandsEnabled) return child;
+  return SecretlyGlassGroup(
+    grouped: perfIslandGroups && grouped,
+    child: AdaptiveLiquidGlassLayer(
+      settings: secretlyIslandGlass(Theme.of(context).brightness),
+      quality: GlassQuality.premium,
+      blendAmount: 0,
+      child: child,
+    ),
+  );
+}
+
+class LiquidGlassIslandSurface extends StatelessWidget implements GlassSurface {
   const LiquidGlassIslandSurface({
     super.key,
     required this.child,
@@ -140,8 +198,21 @@ class LiquidGlassIslandSurface extends StatelessWidget {
   /// callers opt in here.
   final bool clipContent;
 
+  /// Движение v2: кнопки (PressFeedback) внутри отдают нажатие острову —
+  /// он растёт и пружинит целиком, как стекло Telegram.
   @override
-  Widget build(BuildContext context) {
+  ShapeBorder get glassShape => RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(radius),
+  );
+
+  @override
+  Widget build(BuildContext context) => GlassTouch(
+    listen: false,
+    shape: glassShape,
+    child: _surface(context),
+  );
+
+  Widget _surface(BuildContext context) {
     // The glass is a BACKDROP PLATE with an EMPTY child; the real content is a
     // sibling painted ABOVE it. A GlassContainer treats its own child as part
     // of the refracted/tinted glass shape (glassColor + saturation + the 0.39
@@ -237,10 +308,15 @@ class GlassHighlightBorderPainter extends CustomPainter {
     double width,
     Alignment begin,
     Alignment end,
+    Color color,
   ) {
     final rrect = RRect.fromRectAndRadius(
       rect.deflate(width / 2),
-      Radius.circular(radius),
+      // v2: кант по середине линии — радиус меньше на полтолщины, чтобы
+      // линия шла ровно по краю пластины.
+      Radius.circular(
+        motionV2Active ? math.max(0, radius - width / 2) : radius,
+      ),
     );
     final shader = LinearGradient(
       begin: begin,
@@ -259,22 +335,32 @@ class GlassHighlightBorderPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
+    // v2 (03.12.2026): волосяной кант, как у Telegram, — тоньше, но чётче:
+    // сверху 0,6 pt (≈ 2 пикселя экрана), цвет на 40 % плотнее, чтобы
+    // тонкая линия не пропадала; снизу 0,35 pt, мягче. Вне v2 — как было.
+    final v2 = motionV2Active;
+    final top = v2 ? math.min(strokeWidth, 0.6) : strokeWidth;
+    final topColor = v2
+        ? color.withValues(alpha: math.min(1.0, color.a * 1.4))
+        : color;
     // Top specular edge (bright at top, fades to transparent by ~55%).
     _paintEdge(
       canvas,
       rect,
-      strokeWidth,
+      top,
       Alignment.topCenter,
       Alignment.bottomCenter,
+      topColor,
     );
     // Bottom rim light: same colour, 3× thinner, fading upward.
     if (bottomHighlight) {
       _paintEdge(
         canvas,
         rect,
-        strokeWidth / 3,
+        v2 ? math.min(strokeWidth / 3, 0.35) : strokeWidth / 3,
         Alignment.bottomCenter,
         Alignment.topCenter,
+        v2 ? color.withValues(alpha: color.a * 0.8) : color,
       );
     }
   }
@@ -394,7 +480,7 @@ class SystemTopFadeLayer extends StatelessWidget {
       child: SizedBox(
         height: height,
         width: double.infinity,
-        child: blurSigma <= 0
+        child: blurSigma <= 0 || PerfOverrides.noTopBlur
             ? scrim
             : Stack(
                 fit: StackFit.expand,
@@ -435,7 +521,7 @@ class SystemTopFadeLayer extends StatelessWidget {
 ///     for density,
 ///  3) a specular [GlassHighlightBorderPainter] highlight (bright top edge +
 ///     thin bottom rim light) for a convex, lit-from-above look.
-class FrostedHeaderIsland extends StatelessWidget {
+class FrostedHeaderIsland extends StatelessWidget implements GlassSurface {
   const FrostedHeaderIsland({
     super.key,
     required this.child,
@@ -445,7 +531,12 @@ class FrostedHeaderIsland extends StatelessWidget {
     this.showHighlight = true,
     this.blurSigma = 24,
     this.frosted,
+    this.forceMatte = false,
   });
+
+  /// Матовая плашка даже при включённом жидком стекле: пластина перехода,
+  /// летящая в матовый остров шапки чата (04.12.2026).
+  final bool forceMatte;
 
   final Widget child;
   final double radius;
@@ -460,8 +551,21 @@ class FrostedHeaderIsland extends StatelessWidget {
   final bool? frosted;
 
   @override
-  Widget build(BuildContext context) {
-    if (liquidGlassIslandsEnabled) {
+  ShapeBorder get glassShape =>
+      RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius));
+
+  /// Движение v2: остров «отвечает» на нажатия кнопок внутри — растёт,
+  /// тянется за пальцем, светится (GlassTouch). Вне v2 — ровно прежний
+  /// остров.
+  @override
+  Widget build(BuildContext context) => GlassTouch(
+    listen: false,
+    shape: glassShape,
+    child: _surface(context),
+  );
+
+  Widget _surface(BuildContext context) {
+    if (liquidGlassIslandsEnabled && !forceMatte) {
       return ValueListenableBuilder<bool>(
         valueListenable: ThermalGuard.effectsAllowed,
         builder: (context, allowed, _) => allowed
@@ -640,10 +744,14 @@ class FrostedIslandRowGroup extends StatelessWidget {
   Widget _buildClassic(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final fillTop = isDark
+    final fillTop = isDark && kTelegramIslandTone
+        ? MatteIslandLook.fillTop(true)
+        : isDark
         ? Colors.white.withValues(alpha: 0.06)
         : Colors.white.withValues(alpha: 0.65);
-    final fillBottom = isDark
+    final fillBottom = isDark && kTelegramIslandTone
+        ? MatteIslandLook.fillBottom(true)
+        : isDark
         ? Colors.white.withValues(alpha: 0.03)
         : Colors.white.withValues(alpha: 0.55);
     final seamColor = isDark
@@ -746,11 +854,17 @@ class LiquidIslandRows extends StatefulWidget {
     required this.rows,
     required this.seamColor,
     this.seam = 0.5,
+    this.animateFirst = false,
   });
 
   final List<LiquidIslandRow> rows;
   final Color seamColor;
   final double seam;
+
+  /// Строки, с которыми группа появилась, тоже вытекают из шва (группа
+  /// возникла посреди открытого экрана: закрепили первое, включили музыку).
+  /// `false` — при открытии экрана стоят сразу.
+  final bool animateFirst;
 
   @override
   State<LiquidIslandRows> createState() => _LiquidIslandRowsState();
@@ -805,8 +919,11 @@ class _LiquidIslandRowsState extends State<LiquidIslandRows>
   @override
   void initState() {
     super.initState();
+    final animate = widget.animateFirst && kLiquidIslandMerge;
     for (final r in widget.rows) {
-      _entries.add(_LiquidEntry(r, _controller(shown: true)));
+      final e = _LiquidEntry(r, _controller(shown: !animate));
+      _entries.add(e);
+      if (animate) e.controller.forward();
     }
   }
 
@@ -877,6 +994,11 @@ class _LiquidIslandRowsState extends State<LiquidIslandRows>
 
   @override
   Widget build(BuildContext context) {
+    // Движение v2: шов между строками — ровно один физический пиксель, как
+    // разделители Telegram (`UIScreenPixel`); на @3x 0,5 pt было 1,5 пикселя.
+    final seam = motionV2Active
+        ? math.min(widget.seam, 1 / MediaQuery.devicePixelRatioOf(context))
+        : widget.seam;
     final children = <Widget>[];
     for (var i = 0; i < _entries.length; i++) {
       final e = _entries[i];
@@ -890,7 +1012,7 @@ class _LiquidIslandRowsState extends State<LiquidIslandRows>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (i > 0) Container(height: widget.seam, color: widget.seamColor),
+                if (i > 0) Container(height: seam, color: widget.seamColor),
                 SizedBox(height: e.row.height, child: e.row.child),
               ],
             ),

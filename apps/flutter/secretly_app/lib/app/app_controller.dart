@@ -66,6 +66,7 @@ import 'desktop_link_flow.dart'
     show
         desktopLinkDecisionAttachmentMime,
         desktopLinkQrType,
+        desktopLinkQrUrlPrefix,
         desktopLinkRequestTtlMs,
         desktopSyncAttachmentMime;
 
@@ -85,6 +86,7 @@ import '../entitlements/entitlement_adapters.dart';
 import '../entitlements/entitlement_models.dart';
 import '../entitlements/entitlement_repository.dart';
 import '../entitlements/entitlement_signature.dart';
+import '../perf/perf_switches.dart';
 import '../version/app_update_info.dart';
 import '../entitlements/feature_gate.dart';
 import '../calls/call_signal_codec.dart';
@@ -102,6 +104,9 @@ import '../attachments/attachment_failure.dart'
         AttachmentFailureCode,
         classifyAttachmentFailure,
         describeAttachmentFailure;
+import 'official_chat.dart';
+import 'official_chat_store.dart';
+import 'official_feed.dart';
 import 'pending_attachment_upload.dart';
 import 'upload_background_task.dart';
 import '../media/media_metadata_scrub.dart';
@@ -136,8 +141,10 @@ import '../messages/message_delivery_state.dart';
 import '../links/link_preview_policy.dart' show linkPreviewForOutgoing;
 import '../models/e2e_payload_v1.dart';
 import '../push/background_inbox_fetcher.dart';
+import '../push/background_queued_receipt.dart';
 import '../push/nse_config_bridge.dart';
 import '../push/push_wake_service.dart';
+import '../reliability/delivery_reliability_service.dart';
 import '../ratchet/session_manager_v1.dart';
 import '../ratchet/room_key_manager.dart';
 import '../ratchet/room_message_signature.dart';
@@ -182,6 +189,12 @@ import '../storage/app_db.dart';
 import '../storage/attachment_cache_location.dart';
 import '../attachments/auto_download_policy.dart';
 import '../attachments/media_flags.dart';
+import 'client2_flags.dart';
+import 'client3_flags.dart';
+import 'calls2_flags.dart';
+import 'heal1_flags.dart';
+import 'perf1_flags.dart';
+import 'heal_ledger.dart';
 import '../build_variant.dart' show kVideoToolsAvailable;
 import '../media/video_thumbnail_cache.dart';
 import '../storage/safe_backup_snapshot_contract.dart';
@@ -203,12 +216,15 @@ import '../transport/sticker_catalog_client.dart';
 import '../transport/service_health_status.dart';
 import '../version/version_contract.dart';
 import '../transport/transport_policy.dart';
+import '../transport/official_feed_client.dart';
 import '../ui/app_asset_paths.dart';
+import '../ui/motion/android_jelly.dart';
 import '../ui/widgets/island_backdrop.dart';
 import '../ui/widgets/attachment_actions.dart' show isVoiceAttachmentMime;
 import '../ui/chat_wallpapers.dart';
 import '../ui/app_backdrop.dart' show kAppBackdropTheme, isValidAppBackdropId;
 import '../ui/voice/voice_transcription.dart' show VoiceTranscriptionService;
+import '../ui/chat/plain_preview_text.dart';
 import '../ui/premium/app_icon_picker.dart' show AppIconService;
 import '../ui/theme_presets.dart';
 import '../ui/theme_presets.dart' as theme_presets show kDefaultAppThemePresetId, kDefaultBubbleStylePresetId, kDefaultIndicatorColorPresetId;
@@ -248,14 +264,107 @@ Uint8List _prepareMyAvatarPngOnWorker(Uint8List bytes) {
   return Uint8List.fromList(img.encodePng(resized));
 }
 
-Uint8List? _encodeProfileMetaAvatarPngOnWorker(Uint8List bytes) {
-  return AppController.encodeProfileMetaAvatarPngForTesting(bytes);
+/// Кэш готового PNG фото профиля для публикации (03.12.2026, замер нагрева
+/// iPhone: каждая публикация профиля — запуск, возврат связи, раз в 10 мин —
+/// заново жала исходное фото в PNG level 9 циклом размеров, 2+ ядра ~40 с).
+///
+/// Кодер детерминирован: те же исходные байты → те же выходные, поэтому кэш
+/// отдаёт ровно то, что отдал бы кодер. Ключ — SHA-256 исходных байт и предел
+/// размера. Лежит в папке кэша приложения (iOS Library/Caches — переживает
+/// перезапуск и не идёт в iCloud; не в документах: безопасная копия
+/// пакует документы и считает любой `my_avatar_*.png` фото профиля). Пропал,
+/// испорчен, недоступен — кодируем как раньше. Откат — `false`.
+/// Сменился кодер → поднять `_kAvatarPublishCacheVersion`.
+const bool kAvatarPublishCache = true;
+const String _kAvatarPublishCacheVersion = 'v1';
+const int _kAvatarPublishMaxBytes = 512000;
+const int _kAvatarPublishLegacyMaxBytes = 120000;
+
+@visibleForTesting
+String avatarPublishCacheFileName(Uint8List source, int maxAvatarPngBytes) =>
+    'profile_meta_avatar_${_kAvatarPublishCacheVersion}_${maxAvatarPngBytes}_'
+    '${crypto.sha256.convert(source)}.png';
+
+@visibleForTesting
+Uint8List? encodeProfileMetaAvatarPngCached(
+  Uint8List bytes,
+  int maxAvatarPngBytes,
+  String? cacheDirPath,
+) {
+  File? cacheFile;
+  if (kAvatarPublishCache && cacheDirPath != null && bytes.isNotEmpty) {
+    try {
+      cacheFile = File(
+        p.join(cacheDirPath, avatarPublishCacheFileName(bytes, maxAvatarPngBytes)),
+      );
+      if (cacheFile.existsSync()) {
+        final cached = cacheFile.readAsBytesSync();
+        if (_isCompletePng(cached) && cached.length <= maxAvatarPngBytes) {
+          return cached;
+        }
+      }
+    } catch (_) {
+      // Кэш недоступен — кодируем как раньше.
+    }
+  }
+  final out = AppController._encodeProfileMetaAvatarPngInternal(
+    bytes,
+    maxAvatarPngBytes: maxAvatarPngBytes,
+  );
+  final target = cacheFile;
+  if (target != null && out != null && out.isNotEmpty) {
+    try {
+      // Держим один файл на предел: прежнее фото больше не нужно.
+      final prefix =
+          'profile_meta_avatar_${_kAvatarPublishCacheVersion}_${maxAvatarPngBytes}_';
+      final cacheDir = Directory(cacheDirPath!);
+      if (!cacheDir.existsSync()) cacheDir.createSync(recursive: true);
+      for (final e in cacheDir.listSync()) {
+        final name = p.basename(e.path);
+        if (e is File && name.startsWith(prefix) && e.path != target.path) {
+          e.deleteSync();
+        }
+      }
+      // Через временный файл: оборванная запись не оставит полфайла под
+      // настоящим именем.
+      final tmp = File(
+        '${target.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
+      );
+      tmp.writeAsBytesSync(out, flush: true);
+      tmp.renameSync(target.path);
+    } catch (_) {
+      // Не записали — в следующий раз закодируем снова.
+    }
+  }
+  return out;
 }
 
-Uint8List? _encodeProfileMetaAvatarPngLegacyOnWorker(Uint8List bytes) {
-  return AppController._encodeProfileMetaAvatarPngInternal(
-    bytes,
-    maxAvatarPngBytes: 120000,
+/// Подпись PNG в начале и блок IEND в конце: обрезанный файл не годится.
+bool _isCompletePng(Uint8List b) {
+  if (b.length < 20) return false;
+  const head = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+  const tail = [0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
+  for (var i = 0; i < 8; i++) {
+    if (b[i] != head[i] || b[b.length - 8 + i] != tail[i]) return false;
+  }
+  return true;
+}
+
+Uint8List? _encodeProfileMetaAvatarPngOnWorker((Uint8List, String?) args) {
+  return encodeProfileMetaAvatarPngCached(
+    args.$1,
+    _kAvatarPublishMaxBytes,
+    args.$2,
+  );
+}
+
+Uint8List? _encodeProfileMetaAvatarPngLegacyOnWorker(
+  (Uint8List, String?) args,
+) {
+  return encodeProfileMetaAvatarPngCached(
+    args.$1,
+    _kAvatarPublishLegacyMaxBytes,
+    args.$2,
   );
 }
 
@@ -742,6 +851,13 @@ class SilenceRecoveryPlanner {
   /// timer/resume/pre-send triggers fire.
   static const int defaultRecoveryThrottleMs = 3 * 60 * 1000;
 
+  /// Н-11 (28.11.2026): сколько ждать ответа на НАШУ отправку, прежде чем
+  /// считать собеседника молчащим. Живой собеседник отвечает отчётом за
+  /// секунды (с Э1 — и Android с выгруженным приложением); без этого окна
+  /// случай 2 сбрасывал сессию через секунды после первого сообщения тому,
+  /// кто не писал 6+ минут.
+  static const int defaultAnswerGraceMs = 2 * 60 * 1000;
+
   /// True iff [convoId] is a real 1:1 peer conversation. Groups (`group:`) and
   /// transient device stubs (`dev:`) are NEVER eligible for the silence sweep —
   /// they have their own multi-target delivery semantics.
@@ -787,6 +903,10 @@ class SilenceRecoveryPlanner {
     bool selfRelayReachable = true,
     int silenceThresholdMs = defaultSilenceThresholdMs,
     int throttleMs = defaultRecoveryThrottleMs,
+    /// Н-11: первая НАША отправка после [lastInboundAtMs] (без ответа на неё).
+    /// Не известна — берётся [lastOutboundAtMs].
+    int? firstOutboundAfterInboundAtMs,
+    int answerGraceMs = defaultAnswerGraceMs,
   }) {
     // RESET-PING-WAR GATE (2026-06-25): if OUR OWN relay link is down (airplane
     // / background / dead network), the silence is explained by our local
@@ -826,7 +946,15 @@ class SilenceRecoveryPlanner {
     // rotated their device_id mid-conversation: old inbound exists, fresh sends
     // vanish into the dead mailbox.
     if (outboundAt > inboundAt && (nowMs - inboundAt) >= silenceThresholdMs) {
-      return true;
+      // 🔴 Н-11 (28.11.2026, проверка 779): молчание — ПОСЛЕ нашей отправки,
+      // а не до неё. Иначе первое же сообщение тому, кто не писал 6+ минут,
+      // сбрасывало сессию раньше, чем доходил его отчёт: отчёт шёл по
+      // удалённой сессии, отправитель переотправлял, получатель молчал на
+      // повтор (Н-10) — одна галочка и баннер «New message» на переотправку.
+      final firstAfter = (firstOutboundAfterInboundAtMs ?? 0) > inboundAt
+          ? firstOutboundAfterInboundAtMs!
+          : outboundAt;
+      return (nowMs - firstAfter) >= answerGraceMs;
     }
 
     return false;
@@ -1018,6 +1146,18 @@ class AppController {
     _sharedAudioPositionSub = _sharedAudioPlayer.positionStream.listen((
       position,
     ) {
+      // 29.11.2026 (владелец: «бегунок голосового долю секунды идёт, потом
+      // прыгает в начало»): после play() плеер досчитывает позицию по часам,
+      // пока iOS ещё запускает звук, а потом сообщает настоящую (~0) — бегунок
+      // отскакивал назад. В первые 1,5 с после запуска шаг НАЗАД без перемотки
+      // не показываем: бегунок ждёт, пока настоящая позиция его догонит.
+      final shown = _sharedAudioPlayback.value.position;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (position < shown &&
+          nowMs - _sharedAudioPlayStartedAtMs < 1500 &&
+          nowMs - _sharedAudioSeekAtMs > 1000) {
+        return;
+      }
       _sharedAudioPlayback.value = _sharedAudioPlayback.value.copyWith(
         position: position,
       );
@@ -1058,6 +1198,8 @@ class AppController {
   static const String _sessionRevokedCmdPrefix =
       '__secretly_session_revoked_v1__:';
   static const String desktopLinkQrType = desktop_link.desktopLinkQrType;
+  static const String desktopLinkQrUrlPrefix =
+      desktop_link.desktopLinkQrUrlPrefix;
   static const String desktopSyncAttachmentMime =
       desktop_link.desktopSyncAttachmentMime;
   static const String desktopLinkDecisionAttachmentMime =
@@ -2043,7 +2185,9 @@ class AppController {
   // карточки, как были на странице своего профиля. Цвет всех плашек берётся
   // из `cardTheme` (main.dart), поэтому переключатель меняет всё разом.
   static const _prefsTranslucentCardsKey = 'translucent_cards_enabled_v1';
-  bool _translucentCardsEnabled = true;
+  // 05.12.2026 (владелец): по умолчанию плашки плотные. Кто переключал сам —
+  // сохраняет свой выбор (ключ уже записан).
+  bool _translucentCardsEnabled = false;
   bool get translucentCardsEnabled => _translucentCardsEnabled;
 
   Future<void> setTranslucentCardsEnabled(bool enabled) async {
@@ -2060,7 +2204,7 @@ class AppController {
     _frostedPanelsEnabled = prefs.getBool(_prefsFrostedPanelsKey) ?? true;
     PanelPrefs.frostedEnabled.value = _frostedPanelsEnabled;
     _translucentCardsEnabled =
-        prefs.getBool(_prefsTranslucentCardsKey) ?? true;
+        prefs.getBool(_prefsTranslucentCardsKey) ?? false;
     PanelPrefs.translucentCards.value = _translucentCardsEnabled;
   }
 
@@ -2666,6 +2810,10 @@ class AppController {
   }
 
   SharedPreferences? _prefs;
+
+  /// Уже прочитанные настройки (тот же экземпляр, что `getInstance()`), или
+  /// `null` до запуска. Для синхронного первого кадра экранов — см. обои чата.
+  SharedPreferences? get prefsIfLoaded => _prefs;
   bool _blockUnverified = false;
   bool get blockUnverified => _blockUnverified;
 
@@ -3105,8 +3253,17 @@ class AppController {
   // stamping the GLOBAL audio-session attributes onto this player, so the
   // notification usage set in [_ensureNotificationCueAudioAttributes] is the
   // one that sticks — and music / voice-message playback keep their own.
+  //
+  // 🔴 27.11.2026 (владелец: «внутренние уведомления полностью прерывают
+  // музыку»). Плеер сигнала по умолчанию ВКЛЮЧАЛ аудиосессию (iOS) и брал
+  // аудиофокус (Android) — система ставила музыку на паузу. Короткому
+  // сигналу ни то ни другое не нужно: не активирует сессию, не ловит
+  // прерывания, а при играющей музыке звук пропускается (см.
+  // [_playInAppNotificationCue]).
   final AudioPlayer _notificationPlayer = AudioPlayer(
     androidApplyAudioAttributes: false,
+    handleInterruptions: false,
+    handleAudioSessionActivation: false,
   );
   bool _notificationCueAttributesApplied = false;
 
@@ -3126,6 +3283,20 @@ class AppController {
   ///
   /// Applied lazily and once: it forces a new Android audio session id, so
   /// doing it per play would churn for nothing.
+  /// Играет ли сейчас музыка: своя (общий плеер) или другого приложения
+  /// (iOS сообщает это сам). Не узнали — считаем, что не играет.
+  Future<bool> _musicPlayingNow() async {
+    if (_sharedAudioPlayback.value.playing) return true;
+    if (!Platform.isIOS) return false;
+    try {
+      return await AVAudioSession().isOtherAudioPlaying.timeout(
+        const Duration(milliseconds: 800),
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> _ensureNotificationCueAudioAttributes() async {
     if (_notificationCueAttributesApplied) return;
     _notificationCueAttributesApplied = true;
@@ -3251,6 +3422,20 @@ class AppController {
       return;
     }
     if (Platform.isAndroid) {
+      // 04.12.2026, «желейный» Android: чёткий «тик» мотора, как отклик
+      // iPhone. «Виброотклик при касании» (keyboardTap) MIUI часто глушит,
+      // и оставался слабый гул запасного пути.
+      if (androidJellyActive && kAndroidHapticTick) {
+        try {
+          final didVibrate = await _nativeHapticsChannel.invokeMethod<bool>(
+            'effect',
+            const <String, dynamic>{'name': 'tick'},
+          );
+          if (didVibrate == true) {
+            return;
+          }
+        } catch (_) {}
+      }
       try {
         final didVibrate = await _nativeHapticsChannel.invokeMethod<bool>(
           'keyboardTap',
@@ -3302,7 +3487,7 @@ class AppController {
         unawaited(stopSharedAudio());
       } else {
         unawaited(_sharedAudioPlayer.pause());
-        unawaited(_sharedAudioPlayer.seek(Duration.zero));
+        unawaited(_sharedAudioSeek(Duration.zero));
         _sharedAudioPlayback.value = _sharedAudioPlayback.value.copyWith(
           playing: false,
           position: Duration.zero,
@@ -3445,6 +3630,21 @@ class AppController {
     }
   }
 
+  /// Когда в последний раз запускали / перематывали общий плеер — см.
+  /// подписку на позицию (бегунок не отскакивает назад при старте).
+  int _sharedAudioPlayStartedAtMs = 0;
+  int _sharedAudioSeekAtMs = 0;
+
+  Future<void> _sharedAudioSeek(Duration to) {
+    _sharedAudioSeekAtMs = DateTime.now().millisecondsSinceEpoch;
+    return _sharedAudioPlayer.seek(to);
+  }
+
+  Future<void> _sharedAudioPlay() {
+    _sharedAudioPlayStartedAtMs = DateTime.now().millisecondsSinceEpoch;
+    return _sharedAudioPlayer.play();
+  }
+
   Future<void> playSharedAudioQueue({
     required List<SharedAudioTrack> queue,
     required int index,
@@ -3491,7 +3691,7 @@ class AppController {
       // трек ДОИГРАЕТ. Автопереход ждал его под флагом «переходим», и флаг
       // снимался лишь в конце следующего трека — его окончание приходило под
       // поднятым флагом, и третье голосовое уже не включалось.
-      unawaited(_sharedAudioPlayer.play().catchError((Object _) {}));
+      unawaited(_sharedAudioPlay().catchError((Object _) {}));
     } catch (_) {
       _sharedAudioQueue = previousQueue;
       _sharedAudioQueueIndex = previousQueueIndex;
@@ -3524,9 +3724,9 @@ class AppController {
         final duration = _sharedAudioPlayback.value.duration;
         final position = _sharedAudioPlayback.value.position;
         if (duration > Duration.zero && position >= duration) {
-          await _sharedAudioPlayer.seek(Duration.zero);
+          await _sharedAudioSeek(Duration.zero);
         }
-        await _sharedAudioPlayer.play();
+        await _sharedAudioPlay();
       }
       return;
     }
@@ -3543,9 +3743,9 @@ class AppController {
     final duration = _sharedAudioPlayback.value.duration;
     final position = _sharedAudioPlayback.value.position;
     if (duration > Duration.zero && position >= duration) {
-      await _sharedAudioPlayer.seek(Duration.zero);
+      await _sharedAudioSeek(Duration.zero);
     }
-    await _sharedAudioPlayer.play();
+    await _sharedAudioPlay();
   }
 
   /// Скорость воспроизведения голосовых и аудио. Добавочное: мобильные экраны
@@ -3584,7 +3784,7 @@ class AppController {
               ? duration
               : (position < Duration.zero ? Duration.zero : position))
         : (position < Duration.zero ? Duration.zero : position);
-    await _sharedAudioPlayer.seek(clamped);
+    await _sharedAudioSeek(clamped);
     unawaited(_syncNativeMediaPlayback(force: true));
   }
 
@@ -4068,6 +4268,401 @@ class AppController {
   /// собеседнику. Непроверенный блок — доля 0, провод прежний.
   /// Блок `media` (15.11.2026): доля устройств с отправкой частями.
   MediaFlags _mediaFlags = MediaFlags.defaults;
+
+  /// Доли исправлений по аудиту (блок `client2`, 27.11.2026). Без
+  /// подтверждённого блока все 0 — поведение прежнее.
+  Client2Flags _client2Flags = Client2Flags.defaults;
+  @visibleForTesting
+  set client2FlagsForTesting(Client2Flags value) => _client2Flags = value;
+
+  /// Доли блока `client3` (доставка и сессии, 28.11.2026). Без подтверждённого
+  /// блока все 0 — поведение прежнее; в проверочной сборке — всё включено.
+  Client3Flags _client3Flags = Client3Flags.defaults;
+  @visibleForTesting
+  set client3FlagsForTesting(Client3Flags value) => _applyClient3Flags(value);
+
+  /// Э1 (28.11.2026): фон конфига не читает — решение по этому устройству
+  /// кладётся в настройки (см. [Client3BackgroundGate]). Проверочная сборка
+  /// фону не пишется: там он сам видит [client2AllOnForCheckBuild].
+  Future<void> _persistClient3BackgroundGate() async {
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      await prefs.setString(
+        Client3BackgroundGate.prefsKey,
+        Client3BackgroundGate.encode(
+          ratchetCas: _client3Flags.enabledFor(
+            Client3Feature.ratchetCas,
+            _deviceId ?? '',
+          ),
+          bgReceipts: _client3Flags.enabledFor(
+            Client3Feature.bgReceipts,
+            _deviceId ?? '',
+          ),
+          nowMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    } catch (_) {
+      // Не записалось — фон остаётся на прежнем решении (или выключен).
+    }
+  }
+
+  bool _client3On(Client3Feature f) =>
+      client2AllOnForCheckBuild ||
+      _client3Flags.enabledFor(f, _deviceId ?? '');
+
+  // ── Блок `heal1`: лишние сбросы сессии (29.11.2026) ───────────────────────
+  // docs/TZ_SESSION_RESET_STORM_2026-11-29.md, Э2. Без подтверждённого блока
+  // все доли 0 — поведение прежнее; в проверочной сборке — всё включено.
+  Heal1Flags _heal1Flags = Heal1Flags.defaults;
+  @visibleForTesting
+  set heal1FlagsForTesting(Heal1Flags value) => _applyHeal1Flags(value);
+
+  bool _heal1On(Heal1Feature f) =>
+      client2AllOnForCheckBuild || _heal1Flags.enabledFor(f, _deviceId ?? '');
+
+  // ── Блок `perf1`: скорость без визуальных потерь (04.12.2026) ─────────────
+  // docs/TZ_PERF_NO_VISUAL_LOSS_2026-12.md. Без подтверждённого блока все
+  // доли 0 — поведение прежнее; в проверочной сборке (метка `check…`) —
+  // включено, чтобы владелец сравнил на своих телефонах.
+  Perf1Flags _perf1Flags = Perf1Flags.defaults;
+  @visibleForTesting
+  set perf1FlagsForTesting(Perf1Flags value) => _perf1Flags = value;
+
+  static bool get _perfCheckBuild =>
+      _buildMarkerEnv.startsWith('check') ||
+      (client2AllOnForCheckBuild && !_buildMarkerEnv.startsWith('store'));
+
+  bool _perf1On(Perf1Feature f) =>
+      _perfCheckBuild || _perf1Flags.enabledFor(f, _deviceId ?? '');
+
+  /// Э2: «застывшее стекло» островов шапки чата (выключатель
+  /// [kPerfFrozenGlass] и доля `perf1.frozen_glass_share`).
+  bool get perfFrozenGlassOn =>
+      kPerfFrozenGlass && _perf1On(Perf1Feature.frozenGlass);
+
+  // ── Блок `calls2`: исправления звонков (30.11.2026) ───────────────────────
+  // docs/TZ_CALLS_STAGE2_CLIENT_2026-11-30.md. Без подтверждённого блока все
+  // доли 0 — поведение 1.9.2 (817); в проверочной сборке — всё включено.
+  Calls2Flags _calls2Flags = Calls2Flags.defaults;
+  @visibleForTesting
+  set calls2FlagsForTesting(Calls2Flags value) => _applyCalls2Flags(value);
+
+  /// Включено ли исправление звонков для этого устройства.
+  /// 🔴 ДОГРУЗКА ЯЩИКА НА ПК (01.12.2026). Прод 30.11, Mac владельца: после
+  /// перерыва ~370 писем шли ~80 с. На каждой дыре в номерах ящика (истёкшие
+  /// «печатает», сигналы звонка, служебные) клиент ждал ~1,5 с и дважды
+  /// перекачивал ВЕСЬ ящик (WS, затем HTTP) — в журнале relay `mailbox
+  /// drained` 2–3 раза в секунду по 300+ писем. Быстрый перешаг таких дыр
+  /// (ТЗ звонков п. 2.5) на телефонах — под долей `signal_priority`; на
+  /// компьютере он включён всегда, плюс снятие лишних повторных
+  /// подтверждений ([RelayClient.desktopCatchUp]). Телефон — как раньше.
+  static bool get _desktopInboxCatchUp =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.linux);
+
+  void _configureRelayInboxCatchUp(RelayClient relay) {
+    // ТЗ звонков п. 2.5: дыры в номерах ящика, которых нет в ответе HTTP, —
+    // перешагивать сразу (флаг читается на каждом разборе).
+    relay.fastGapSkipEnabled = () =>
+        _desktopInboxCatchUp || calls2On(Calls2Feature.signalPriority);
+    relay.desktopCatchUp = _desktopInboxCatchUp;
+    if (_desktopInboxCatchUp) {
+      relay.onCatchUpProgress = (n) => _inboxCatchUpRemaining.value = n;
+    }
+  }
+
+  /// Сколько писем ящика ещё разбирается (только ПК, см.
+  /// [_configureRelayInboxCatchUp]). На телефоне всегда 0.
+  final ValueNotifier<int> _inboxCatchUpRemaining = ValueNotifier<int>(0);
+  ValueListenable<int> get inboxCatchUpRemaining => _inboxCatchUpRemaining;
+
+  bool calls2On(Calls2Feature f) =>
+      (client2AllOnForCheckBuild && !calls2CheckExcluded(f)) ||
+      _calls2Flags.enabledFor(f, _deviceId ?? '');
+
+  /// Только проверочные сборки: исправления, которые НЕ включаются общим
+  /// переключателем (`SECRETLY_CALLS2_CHECK_EXCLUDE=ios_audio_keep,…`) — для
+  /// поиска виновника по сборкам. На доли с сервера не влияет.
+  static const String _calls2CheckExcludeEnv = String.fromEnvironment(
+    'SECRETLY_CALLS2_CHECK_EXCLUDE',
+  );
+  static bool calls2CheckExcluded(Calls2Feature f) => _calls2CheckExcludeEnv
+      .split(',')
+      .map((s) => s.trim())
+      .contains(f.key.replaceAll('_share', ''));
+
+  /// Возможности звонка, которые это устройство объявляет собеседнику в
+  /// приглашении и ответе (ТЗ звонков п. 2.4/2.6). Старые сборки поле `caps`
+  /// не шлют и не читают — новые действия им никогда не отправляются.
+  List<String> localCallCaps() => <String>[
+    if (calls2On(Calls2Feature.ringing)) 'ringing',
+    if (calls2On(Calls2Feature.iceBatch)) 'ice_batch',
+  ];
+
+  void _applyCalls2Flags(Calls2Flags next) {
+    if (next == _calls2Flags) return;
+    _calls2Flags = next;
+    try {
+      DiagLog.event('calls2', 'flags_applied', {
+        ...next.toLogFields(),
+        if (client2AllOnForCheckBuild) 'check_build_all_on': true,
+      });
+    } catch (_) {}
+  }
+
+  void _applyHeal1Flags(Heal1Flags next) {
+    _heal1Flags = next;
+    if (_heal1On(Heal1Feature.persistedThrottle)) {
+      unawaited(_loadHealThrottle());
+    }
+    try {
+      DiagLog.event('heal1', 'flags_applied', {
+        ...next.toLogFields(),
+        if (client2AllOnForCheckBuild) 'check_build_all_on': true,
+      });
+    } catch (_) {}
+  }
+
+  // Р-1: «ящик после возврата разобран». Открывается при запуске процесса и
+  // в начале каждой синхронизации по возврату/пушу; закрывается, когда
+  // принудительный разбор ящика закончился.
+  int _healGateOpenedAtMs = DateTime.now().millisecondsSinceEpoch;
+  int _healGateDrainedAtMs = 0;
+  static const int _healGateMaxWaitMs = 20 * 1000;
+
+  /// Р-1: держать ли сейчас детекторы «собеседник молчит» и «не доходят».
+  /// Пока забранный после возврата ящик не разобран, ответ собеседника может
+  /// лежать в нём — молчания ещё нет. Не дольше [_healGateMaxWaitMs].
+  bool _healDetectorsHeld(String where) {
+    if (!_heal1On(Heal1Feature.resumeDrainGate)) return false;
+    if (_healGateDrainedAtMs >= _healGateOpenedAtMs) return false;
+    final waited = DateTime.now().millisecondsSinceEpoch - _healGateOpenedAtMs;
+    if (waited >= _healGateMaxWaitMs) return false;
+    _healLedgerRecord('declined.resume_drain_gate');
+    DiagLog.event('heal1', 'detector_held', {'where': where, 'waited_ms': waited});
+    return true;
+  }
+
+  void _healGateMarkDrained() {
+    _healGateDrainedAtMs = DateTime.now().millisecondsSinceEpoch;
+  }
+
+  @visibleForTesting
+  bool healDetectorsHeldForTesting(String where) => _healDetectorsHeld(where);
+  @visibleForTesting
+  set healGateOpenedAtMsForTesting(int atMs) => _healGateOpenedAtMs = atMs;
+  @visibleForTesting
+  void healGateMarkDrainedForTesting() => _healGateMarkDrained();
+  @visibleForTesting
+  void forceSessionResetPingForTesting(String peerDeviceId, String cause) =>
+      _forceSessionResetPing(peerDeviceId, cause);
+  @visibleForTesting
+  Map<String, int> get sessionResetPingAtMsForTesting => _sessionResetPingAtMs;
+  @visibleForTesting
+  Map<String, int> get peerSilenceRecoveryAtMsForTesting =>
+      _peerSilenceRecoveryAtMs;
+  @visibleForTesting
+  Future<void> saveHealThrottleForTesting() => _saveHealThrottle();
+  @visibleForTesting
+  Future<void> loadHealThrottleForTesting() {
+    _healThrottleLoaded = false;
+    return _loadHealThrottle();
+  }
+
+  @visibleForTesting
+  void healLedgerRecordForTesting(String key) => _healLedgerRecord(key);
+
+  // Р-4: тормоза сбросов в базе — переживают перезапуск (iOS выгружает
+  // приложение, и раньше лечение после каждого холодного запуска начиналось
+  // с нуля).
+  static const String _healThrottleKvKey = 'heal_throttle_v1';
+  static const int _healThrottleKeepMs = 24 * 60 * 60 * 1000;
+  bool _healThrottleLoaded = false;
+  Timer? _healThrottleSaveTimer;
+
+  Future<void> _loadHealThrottle() async {
+    if (_healThrottleLoaded) return;
+    final db = _db;
+    if (db == null) return;
+    _healThrottleLoaded = true;
+    try {
+      final raw = await db.localKvGet(_healThrottleKvKey);
+      if (raw == null || raw.isEmpty) return;
+      final m = jsonDecode(raw);
+      if (m is! Map) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      void mergeMax(Object? src, Map<String, int> dst) {
+        if (src is! Map) return;
+        src.forEach((k, v) {
+          if (k is! String || v is! num) return;
+          final at = v.toInt();
+          if (at <= 0 || at > now || now - at > _healThrottleKeepMs) return;
+          if ((dst[k] ?? 0) < at) dst[k] = at;
+        });
+      }
+
+      mergeMax(m['reset'], _sessionResetPingAtMs);
+      mergeMax(m['silence'], _peerSilenceRecoveryAtMs);
+      mergeMax(m['stuck'], _outboxStuckLastRecoveryAtMsByPeer);
+      final streak = m['streak'];
+      if (streak is Map) {
+        streak.forEach((k, v) {
+          if (k is! String || v is! num) return;
+          if (!_sessionResetPingAtMs.containsKey(k)) return;
+          final n = v.toInt().clamp(0, 16);
+          if ((_convergenceRekeyStreakByDevice[k] ?? 0) < n) {
+            _convergenceRekeyStreakByDevice[k] = n;
+          }
+        });
+      }
+      DiagLog.event('heal1', 'throttle_loaded', {
+        'reset': _sessionResetPingAtMs.length,
+        'silence': _peerSilenceRecoveryAtMs.length,
+      });
+    } catch (_) {
+      // Испорчено — начинаем с нуля, как раньше.
+    }
+  }
+
+  void _healThrottleDirty() {
+    if (!_heal1On(Heal1Feature.persistedThrottle)) return;
+    if (_healThrottleSaveTimer?.isActive ?? false) return;
+    _healThrottleSaveTimer = Timer(const Duration(seconds: 2), () {
+      unawaited(_saveHealThrottle());
+    });
+  }
+
+  Future<void> _saveHealThrottle() async {
+    final db = _db;
+    if (db == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    Map<String, int> fresh(Map<String, int> src) => <String, int>{
+      for (final e in src.entries)
+        if (now - e.value <= _healThrottleKeepMs) e.key: e.value,
+    };
+    final reset = fresh(_sessionResetPingAtMs);
+    try {
+      await db.localKvSet(
+        _healThrottleKvKey,
+        jsonEncode(<String, Object?>{
+          'reset': reset,
+          'silence': fresh(_peerSilenceRecoveryAtMs),
+          'stuck': fresh(_outboxStuckLastRecoveryAtMsByPeer),
+          'streak': <String, int>{
+            for (final e in _convergenceRekeyStreakByDevice.entries)
+              if (reset.containsKey(e.key) && e.value > 0) e.key: e.value,
+          },
+        }),
+      );
+    } catch (_) {}
+  }
+
+  // Учёт сбросов по дням (Э0 п. 2–3): «Диагностика» за сутки и неделю.
+  HealLedger? _healLedger;
+  Future<void> _healLedgerChain = Future<void>.value();
+
+  void _healLedgerRecord(String key) {
+    if (_backgroundInboundMode) return;
+    final db = _db;
+    if (db == null) return;
+    _healLedgerChain = _healLedgerChain.then((_) async {
+      try {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final ledger =
+            _healLedger ?? HealLedger.decode(await db.localKvGet(HealLedger.kvKey));
+        final next = ledger.record(key, now);
+        _healLedger = next;
+        await db.localKvSet(HealLedger.kvKey, next.encode());
+      } catch (_) {}
+    });
+  }
+
+  /// Строки «Диагностики»: сбросы за сутки и неделю, отказы `heal1`,
+  /// нерасшифрованное и состояние долей.
+  Future<List<String>> healDiagnosticsLines() async {
+    final db = _db;
+    if (db == null) return const <String>[];
+    await _healLedgerChain;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final ledger =
+        _healLedger ?? HealLedger.decode(await db.localKvGet(HealLedger.kvKey));
+    String fmt(Map<String, int> m) {
+      if (m.isEmpty) return 'нет';
+      final e = m.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+      return e.map((x) => '${x.key}=${x.value}').join(' · ');
+    }
+
+    var quarantine = 0;
+    var nackWouldSend = 0;
+    var spent = 0;
+    try {
+      quarantine = await db.inboxQuarantineCountAll();
+      nackWouldSend = await db.localKvCounterGet('nack_would_send');
+      spent = await db.localKvCounterGet('spent_handshake_replay');
+    } catch (_) {}
+    final flags = <String>[
+      for (final f in Heal1Feature.values)
+        '${f.key.replaceAll('_share', '')}=${_heal1On(f) ? 'вкл' : 'выкл'}',
+    ];
+    return <String>[
+      'session_resets_24h: ${fmt(ledger.totals(nowMs: now, days: 1, prefix: 'reset.'))}',
+      'session_resets_7d: ${fmt(ledger.totals(nowMs: now, days: 7, prefix: 'reset.'))}',
+      'heal_declined_7d: ${fmt(ledger.totals(nowMs: now, days: 7, prefix: 'declined.'))}',
+      'undecryptable: карантин=$quarantine · nack_would_send=$nackWouldSend · '
+          'spent_handshake_replay=$spent',
+      'heal1: ${flags.join(' · ')}',
+    ];
+  }
+
+  /// [resolved] — доли пришли из подписанного конфига (а не умолчания при
+  /// запуске): только тогда решение по устройству записывается для фона (Э1).
+  void _applyClient3Flags(Client3Flags next, {bool resolved = false}) {
+    _client3Flags = next;
+    if (resolved && !_backgroundInboundMode) {
+      unawaited(_persistClient3BackgroundGate());
+    }
+    // Фоновый разбор после Э0 сам не шифрует — выключатель ставит только
+    // основной изолят.
+    if (!_backgroundInboundMode) {
+      RatchetSessionManagerV3.casPersistEnabled = _client3On(
+        Client3Feature.ratchetCas,
+      );
+    }
+    try {
+      DiagLog.event('client3', 'flags_applied', {
+        ...next.toLogFields(),
+        if (client2AllOnForCheckBuild) 'check_build_all_on': true,
+        'ratchet_cas': RatchetSessionManagerV3.casPersistEnabled,
+      });
+    } catch (_) {}
+  }
+
+  void _applyClient2Flags(Client2Flags next) {
+    _client2Flags = next;
+    _relay?.forceInboxSingleFlight = _client2On(
+      Client2Feature.wakeSingleFlight,
+    );
+    try {
+      DiagLog.event('client2', 'flags_applied', {
+        ...next.toLogFields(),
+        if (client2AllOnForCheckBuild) 'check_build_all_on': true,
+      });
+    } catch (_) {}
+  }
+
+  /// ТЗ остатка аудита, Т0.2: доля загрузки частями и попадание этого
+  /// устройства — в журнал, как у других блоков конфига.
+  void _applyMediaFlags(MediaFlags next) {
+    _mediaFlags = next;
+    try {
+      DiagLog.event('media', 'flags_applied', {
+        'resumable_share': next.resumableUploadShare,
+        'in_bucket': next.resumableUploadFor(_deviceId ?? ''),
+      });
+    } catch (_) {}
+  }
 
   @visibleForTesting
   set mediaFlagsForTesting(MediaFlags value) => _mediaFlags = value;
@@ -4842,6 +5437,16 @@ class AppController {
       ..addAll(
         ownDeviceIds.map((v) => v.trim()).where((v) => v.isNotEmpty),
       );
+    // 🔴 Н-8 (28.11.2026, ТЗ «доставлено при закрытом»): «Кто может мне
+    // писать» — та же карта, что читает `init()`. Без неё фон жил на
+    // умолчаниях (`messages: everyone`) и принимал от чужого то, что открытое
+    // приложение отбрасывает: чат, автоматически принятый запрос, уведомление
+    // и ✓✓ отправителю. Блокировки и отклонённые запросы и раньше брались из
+    // базы. `prefs` здесь уже перечитан вызывающим (`BackgroundDecrypt.run`).
+    _privacyAudience = _parsePrivacyAudienceMap(
+      prefs.getString(_prefsPrivacyAudienceMapKey),
+      fallback: _defaultPrivacyAudience,
+    );
     // The whole point of background decrypt is to post a real notification with
     // the decrypted preview. `_handleDelivered` already calls
     // `_maybeNotifyIncomingConvo`, which needs the local-notifications plugin
@@ -4874,6 +5479,8 @@ class AppController {
     bool transportBlocked = false,
   }) {
     _relay = relay;
+    relay.forceInboxSingleFlight = _client2On(Client2Feature.wakeSingleFlight);
+    _configureRelayInboxCatchUp(relay);
     relay.onUnknownDevice = _onRelaySaysUnknownDevice;
     relay.onBadSignature = _onRelaySaysBadSignature;
     relay.onDeviceAccepted = _onRelayAcceptedOwnDevice;
@@ -5036,7 +5643,31 @@ class AppController {
     if (!_pendingUploadsChanged.isClosed) {
       _pendingUploadsChanged.add(convoId);
     }
+    // Т2.5: набор заготовок изменился — в базу (ход загрузки набор не меняет,
+    // и запись по нему не идёт: сверяется отпечаток).
+    unawaited(_persistDurableUploads(convoId));
   }
+
+  /// Очередь голосовых чата (ТЗ остатка аудита, Т2.4; п. 1; доля client2
+  /// `voice_lane_share`). Одна очередь на чат держала короткое голосовое за
+  /// сжатием и загрузкой большого видео целиком. Голосовые идут своей
+  /// очередью — внутри неё по-прежнему по одному, так что два голосовых не
+  /// меняются местами. Музыка, кружки (FFmpeg) и файлы — в общей.
+  ///
+  /// Порядок у отправителя и получателя совпадает: оба сортируют по времени
+  /// из сообщения, а голосовое получает его, как текст сегодня, — сразу.
+  String _uploadLaneKey(String convoId, {required bool voice}) =>
+      voice && _client2On(Client2Feature.voiceLane)
+      ? '$convoId\u0000v'
+      : convoId;
+
+  @visibleForTesting
+  String uploadLaneKeyForTesting(String convoId, {required bool voice}) =>
+      _uploadLaneKey(convoId, voice: voice);
+
+  @visibleForTesting
+  void enqueueUploadJobForTesting(String key, Future<void> Function() job) =>
+      _enqueueUploadJob(key, job);
 
   void _enqueueUploadJob(String convoId, Future<void> Function() job) {
     (_uploadJobsByConvo[convoId] ??= <Future<void> Function()>[]).add(job);
@@ -5069,6 +5700,7 @@ class AppController {
   /// Enqueue a single photo/video/document upload. The bubble is registered
   /// immediately (so it renders) and the send runs on the serialized worker.
   void enqueuePhotoUpload(PendingPhotoUpload pending) {
+    pending.presetEventId ??= _durablePresetId();
     (_pendingPhotosByConvo[pending.convoId] ??= <PendingPhotoUpload>[]).insert(
       0,
       pending,
@@ -5158,11 +5790,32 @@ class AppController {
     }
   }
 
-  /// О2: растёт при каждой записи исходящего вложения в историю. Сбой ПОСЛЕ
-  /// записи (рассылка, подтверждение) оставляет в ленте само сообщение со
-  /// статусом «не отправлено» и его собственными повторами — пузырь с
-  /// повтором тогда отправил бы файл второй раз.
-  int _attachmentLocalInsertSeq = 0;
+  /// О2: записано ли вложение ЭТОЙ заготовки в историю. Сбой ПОСЛЕ записи
+  /// (рассылка, подтверждение) оставляет в ленте само сообщение со статусом
+  /// «не отправлено» и его собственными повторами — пузырь с повтором тогда
+  /// отправил бы файл второй раз.
+  ///
+  /// 🔴 27.11.2026 (аудит, п. 8): раньше решал общий счётчик записей, и
+  /// успешная отправка в ДРУГОМ чате (или GIF, или сбой самой записи после
+  /// увеличения счётчика) снимала с неудачной заготовки кнопку повтора —
+  /// файл приходилось выбирать заново. Теперь — номер этой заготовки
+  /// (его ставит `_announceLocalAttachmentRow` прямо перед записью) и строка
+  /// с ним в базе. Не удалось проверить — считаем записанным, как раньше:
+  /// лишний повтор хуже (второе сообщение у собеседника).
+  @visibleForTesting
+  static Future<bool> pendingUploadRowRecorded(
+    AppDb? db,
+    String? payloadEventId,
+  ) async {
+    final pid = payloadEventId?.trim() ?? '';
+    if (pid.isEmpty) return false;
+    if (db == null) return true;
+    try {
+      return await db.convoIdForPayloadEventId(pid) != null;
+    } catch (_) {
+      return true;
+    }
+  }
 
   /// О2: повтор отправки, сорвавшейся по сети. Тот же пузырь, тот же файл.
   /// `false` — такой несостоявшейся отправки нет (уже убрана или идёт).
@@ -5179,6 +5832,45 @@ class AppController {
     _pokePendingUploads(convoId);
     unawaited(_persistFailedUploads());
     _enqueueUploadJob(convoId, () => _runPendingPhotoUpload(pending));
+    return true;
+  }
+
+  /// Т2.5: повтор голосового «не отправлено». `false` — такого нет.
+  bool retryAudioUpload(String convoId, String id) {
+    final list = _pendingAudioByConvo[convoId];
+    if (list == null) return false;
+    final i = list.indexWhere((a) => a.id == id);
+    if (i < 0) return false;
+    final pending = list[i];
+    if (!pending.failed || pending.cancelToken.isCanceled) return false;
+    pending
+      ..failedError = null
+      ..autoRetries = 0
+      ..updateProgress(0, pending.totalBytes);
+    _pokePendingUploads(convoId);
+    _enqueueUploadJob(
+      _uploadLaneKey(convoId, voice: pending.isVoice),
+      () => _runPendingAudioUpload(pending),
+    );
+    return true;
+  }
+
+  /// Т2.5: повтор альбома «не отправлено» — целиком, тем же порядком.
+  bool retryPhotoAlbumUpload(String convoId, String id) {
+    final list = _pendingPhotoAlbumsByConvo[convoId];
+    if (list == null) return false;
+    final i = list.indexWhere((a) => a.id == id);
+    if (i < 0) return false;
+    final album = list[i];
+    if (!album.failed || album.allCanceled) return false;
+    album
+      ..failedError = null
+      ..payloadEventIds = const <String>[];
+    for (final item in album.items) {
+      item.updateProgress(0, item.totalBytes);
+    }
+    _pokePendingUploads(convoId);
+    _enqueueUploadJob(convoId, () => _runPendingPhotoAlbumUpload(album));
     return true;
   }
 
@@ -5221,6 +5913,7 @@ class AppController {
     final convoId = pendings.first.convoId;
     final list = _pendingPhotosByConvo[convoId] ??= <PendingPhotoUpload>[];
     for (final p in pendings.reversed) {
+      p.presetEventId ??= _durablePresetId();
       list.insert(0, p);
     }
     _pokePendingUploads(convoId);
@@ -5231,6 +5924,9 @@ class AppController {
   }
 
   void enqueuePhotoAlbumUpload(PendingPhotoAlbumUpload album) {
+    for (final item in album.items) {
+      item.presetEventId ??= _durablePresetId();
+    }
     (_pendingPhotoAlbumsByConvo[album.convoId] ??= <PendingPhotoAlbumUpload>[])
         .insert(0, album);
     _pokePendingUploads(album.convoId);
@@ -5273,22 +5969,50 @@ class AppController {
     }
     list.removeWhere((batch) => batch.id == batchId);
     _pokePendingUploads(convoId);
+    unawaited(_persistDurableUploads(convoId));
+  }
+
+  /// Повтор пачки, оставшейся «не отправлено» (десктоп). `false` — повторять
+  /// нечего: пачки нет, она не в сбое или отменена целиком.
+  bool retryAttachmentBatchUpload(String convoId, String batchId) {
+    final list = _pendingAttachmentBatchesByConvo[convoId];
+    if (list == null) return false;
+    final i = list.indexWhere((b) => b.id == batchId);
+    if (i < 0) return false;
+    final batch = list[i];
+    if (!batch.failed || batch.allCanceled) return false;
+    batch
+      ..failedError = null
+      ..payloadEventIds = const <String>[];
+    for (final item in batch.items) {
+      item.updateProgress(0, item.totalBytes);
+    }
+    _pokePendingUploads(convoId);
+    unawaited(_persistDurableUploads(convoId));
+    _enqueueUploadJob(convoId, () => _runPendingAttachmentBatchUpload(batch));
+    return true;
   }
 
   void _dropPendingAttachmentBatch(PendingAttachmentBatchUpload batch) {
+    final wasDurable = _batchIsDurable(batch);
     _pendingAttachmentBatchesByConvo[batch.convoId]?.removeWhere(
       (x) => x.id == batch.id,
     );
     _pokePendingUploads(batch.convoId);
+    if (wasDurable) unawaited(_persistDurableUploads(batch.convoId));
   }
 
   void enqueueAudioUpload(PendingAudioUpload pending) {
+    pending.presetEventId ??= _durablePresetId();
     (_pendingAudioByConvo[pending.convoId] ??= <PendingAudioUpload>[]).insert(
       0,
       pending,
     );
     _pokePendingUploads(pending.convoId);
-    _enqueueUploadJob(pending.convoId, () => _runPendingAudioUpload(pending));
+    _enqueueUploadJob(
+      _uploadLaneKey(pending.convoId, voice: pending.isVoice),
+      () => _runPendingAudioUpload(pending),
+    );
   }
 
   /// Remove a still-pending upload (cancel button) — cancels the token and drops
@@ -5387,6 +6111,17 @@ class AppController {
     'wave': u.waveform,
     'dur': u.durationMs,
     'vnote': u.videoNote,
+    // 🔴 27.11.2026 (ТЗ остатка аудита, Т0.1): без этих ключей одноразовое и
+    // спойлер после перезапуска и «Повторить» уходили обычными, «без звука» —
+    // со звуком, качество — исходным. Старая сборка незнакомые ключи
+    // пропускает.
+    if (u.flags.spoiler) 'spoiler': true,
+    if (u.flags.viewOnce) 'viewOnce': true,
+    if (u.flags.silent) 'silent': true,
+    if (u.flags.captionAbove) 'capAbove': true,
+    if (u.muteVideo) 'mute': true,
+    if (u.photoMaxSide != null) 'pms': u.photoMaxSide,
+    if (u.videoMaxSide != null) 'vms': u.videoMaxSide,
   };
 
   @visibleForTesting
@@ -5418,6 +6153,15 @@ class AppController {
           : null,
       durationMs: j['dur'] is num ? (j['dur'] as num).toInt() : null,
       videoNote: j['vnote'] == true,
+      flags: AttachmentEventFlags(
+        spoiler: j['spoiler'] == true,
+        viewOnce: j['viewOnce'] == true,
+        silent: j['silent'] == true,
+        captionAbove: j['capAbove'] == true,
+      ),
+      muteVideo: j['mute'] == true,
+      photoMaxSide: j['pms'] is num ? (j['pms'] as num).toInt() : null,
+      videoMaxSide: j['vms'] is num ? (j['vms'] as num).toInt() : null,
     );
   }
 
@@ -5450,7 +6194,13 @@ class AppController {
   }
 
   void removePendingAudioUpload(String convoId, String id) {
-    _pendingAudioByConvo[convoId]?.removeWhere((x) => x.id == id);
+    final list = _pendingAudioByConvo[convoId];
+    if (list != null) {
+      for (final a in list.where((x) => x.id == id)) {
+        _deleteDurableAudioCopy(a);
+      }
+      list.removeWhere((x) => x.id == id);
+    }
     _pokePendingUploads(convoId);
   }
 
@@ -5464,28 +6214,540 @@ class AppController {
     _pokePendingUploads(a.convoId);
   }
 
+  /// 🔴 ТЗ остатка аудита, Т2.5 (п. 4; доля client2 `durable_uploads_share`).
+  ///
+  /// Очередь отправок жила только в памяти: закрытие приложения посреди
+  /// загрузки (или сбой у голосового и альбома) терял отправку целиком —
+  /// файл выбирали заново, голосовое записывали заново. Теперь заготовки
+  /// чата (снимки, альбомы, аудио, с подписью и признаками) хранятся в
+  /// зашифрованной базе (`pending_uploads`, описание — ключом содержимого),
+  /// а после перезапуска возвращаются «не отправлено» с повтором.
+  ///
+  /// Дубль исключён номером, выданным при постановке в очередь
+  /// ([PendingPhotoUpload.presetEventId]): сообщение пишется с ним, и при
+  /// восстановлении уже записанное просто снимается.
+  String? _durablePresetId() =>
+      _client2On(Client2Feature.durableUploads) ? _uuid.v4() : null;
+
+  final Map<String, String> _durableSigByConvo = <String, String>{};
+  final Map<String, Future<void>> _durablePersistChain =
+      <String, Future<void>>{};
+
+  bool _photoIsDurable(PendingPhotoUpload u) =>
+      !u.cancelToken.isCanceled &&
+      !u.canceled &&
+      u.reuseBlobFrom == null &&
+      // Кружок без готового файла: после перезапуска сырой кусок ушёл бы без
+      // склейки и зеркала — такие не сохраняем (как и в О2).
+      (u.prepare == null || u.preparedPath != null);
+
+  String _durableSignature(String convoId) {
+    final b = StringBuffer();
+    for (final u in _pendingPhotosByConvo[convoId] ?? const <PendingPhotoUpload>[]) {
+      if (_photoIsDurable(u)) {
+        b.write('p${u.id}${u.failed ? '!' : ''}${u.presetEventId ?? ''},');
+      }
+    }
+    for (final a
+        in _pendingPhotoAlbumsByConvo[convoId] ?? const <PendingPhotoAlbumUpload>[]) {
+      if (a.allCanceled) continue;
+      b.write('a${a.id}${a.failed ? '!' : ''}');
+      for (final i in a.items) {
+        b.write('${i.canceled ? 'x' : ''}${i.presetEventId ?? ''}.');
+      }
+      b.write(',');
+    }
+    for (final a in _pendingAudioByConvo[convoId] ?? const <PendingAudioUpload>[]) {
+      if (a.cancelToken.isCanceled) continue;
+      b.write('v${a.id}${a.failed ? '!' : ''}${a.presetEventId ?? ''},');
+    }
+    // Пачки ПК — только неотправленные (см. [_batchIsDurable]).
+    for (final a
+        in _pendingAttachmentBatchesByConvo[convoId] ??
+            const <PendingAttachmentBatchUpload>[]) {
+      if (!_batchIsDurable(a)) continue;
+      b.write('b${a.id}');
+      for (final i in a.items) {
+        b.write(i.canceled ? 'x.' : '.');
+      }
+      b.write(',');
+    }
+    return b.toString();
+  }
+
+  /// Пачка ПК переживает перезапуск, только когда она «не отправлено»: тогда
+  /// ничего из неё ещё не записано, и повтор не даст копий. Уходящую пачку
+  /// не храним — после перезапуска не узнать, что из неё уже ушло (у файлов
+  /// пачки нет заготовок-номеров, как у альбома телефона). Очередь пачек —
+  /// только у ПК: у телефона этот список всегда пуст.
+  bool _batchIsDurable(PendingAttachmentBatchUpload b) =>
+      b.failed && !b.allCanceled;
+
+  Map<String, Object?> _audioToDurableJson(PendingAudioUpload a) => {
+    'id': a.id,
+    'path': a.durablePath ?? a.filePath,
+    'mime': a.mime,
+    'total': a.totalBytes,
+    'voice': a.isVoice,
+    'convo': a.convoId,
+    'target': a.targetId,
+    'group': a.isGroup,
+    'topic': a.topicId,
+    'reply': a.replyToPayloadEventId,
+    'title': a.title,
+    'artist': a.artist,
+    'tagged': a.tagsFromFile,
+    'wave': a.waveform,
+    'preset': a.presetEventId,
+  };
+
+  Future<void> _persistDurableUploads(String convoId) async {
+    if (convoId.isEmpty || !_client2On(Client2Feature.durableUploads)) return;
+    final db = _db;
+    final crypto = _crypto;
+    if (db == null || crypto == null) return;
+    final sig = _durableSignature(convoId);
+    if (_durableSigByConvo[convoId] == sig) return;
+    _durableSigByConvo[convoId] = sig;
+    final prev = _durablePersistChain[convoId] ?? Future<void>.value();
+    final next = prev.then((_) async {
+      try {
+        Future<String> seal(Map<String, Object?> spec) async =>
+            base64Encode(await crypto.encrypt(utf8.encode(jsonEncode(spec))));
+        final rows = <Map<String, Object?>>[];
+        for (final u
+            in _pendingPhotosByConvo[convoId] ?? const <PendingPhotoUpload>[]) {
+          if (!_photoIsDurable(u)) continue;
+          rows.add({
+            'id': 'p:${u.id}',
+            'kind': 'photo',
+            'created_at_ms': u.createdAtMs,
+            'spec_cipher_b64': await seal({
+              ...failedUploadToJson(u),
+              'preset': u.presetEventId,
+            }),
+          });
+        }
+        for (final a
+            in _pendingPhotoAlbumsByConvo[convoId] ??
+                const <PendingPhotoAlbumUpload>[]) {
+          if (a.allCanceled) continue;
+          rows.add({
+            'id': 'a:${a.id}',
+            'kind': 'album',
+            'created_at_ms': a.createdAtMs,
+            'spec_cipher_b64': await seal({
+              'id': a.id,
+              'convo': a.convoId,
+              'target': a.targetId,
+              'group': a.isGroup,
+              'topic': a.topicId,
+              'items': [
+                for (final i in a.items)
+                  {
+                    ...failedUploadToJson(i),
+                    'preset': i.presetEventId,
+                    if (i.canceled) 'canceled': true,
+                  },
+              ],
+            }),
+          });
+        }
+        for (final b
+            in _pendingAttachmentBatchesByConvo[convoId] ??
+                const <PendingAttachmentBatchUpload>[]) {
+          if (!_batchIsDurable(b)) continue;
+          rows.add({
+            'id': 'b:${b.id}',
+            'kind': 'batch',
+            'created_at_ms': b.createdAtMs,
+            'spec_cipher_b64': await seal({
+              'id': b.id,
+              'convo': b.convoId,
+              'target': b.targetId,
+              'group': b.isGroup,
+              'topic': b.topicId,
+              'items': [
+                for (final i in b.items)
+                  {
+                    ...failedUploadToJson(i),
+                    if (i.canceled) 'canceled': true,
+                  },
+              ],
+              'hints': [
+                for (final h in b.hints)
+                  {
+                    'w': h.width,
+                    'h': h.height,
+                    'd': h.durationMs,
+                    't': h.thumbB64,
+                    'mt': h.musicTitle,
+                    'ma': h.musicArtist,
+                  },
+              ],
+            }),
+          });
+        }
+        for (final a
+            in _pendingAudioByConvo[convoId] ?? const <PendingAudioUpload>[]) {
+          if (a.cancelToken.isCanceled) continue;
+          await _ensureDurableAudioCopy(a);
+          rows.add({
+            'id': 'v:${a.id}',
+            'kind': 'audio',
+            'created_at_ms': a.createdAtMs,
+            'spec_cipher_b64': await seal(_audioToDurableJson(a)),
+          });
+        }
+        await db.pendingUploadsReplaceForConvo(convoId, rows);
+      } catch (_) {
+        // Не сохранилось — заготовка просто не переживёт перезапуск.
+        _durableSigByConvo.remove(convoId);
+      }
+    });
+    _durablePersistChain[convoId] = next;
+    await next;
+  }
+
+  @visibleForTesting
+  Future<void> persistDurableUploadsForTesting(String convoId) {
+    _durableSigByConvo.remove(convoId);
+    return _persistDurableUploads(convoId);
+  }
+
+  @visibleForTesting
+  Future<void> restoreDurableUploadsForTesting() => _restoreDurableUploads();
+
+  /// Положить пачку в очередь, не запуская отправку (проверка хранения).
+  @visibleForTesting
+  void enqueueAttachmentBatchUploadForTesting(
+    PendingAttachmentBatchUpload batch,
+  ) {
+    (_pendingAttachmentBatchesByConvo[batch.convoId] ??=
+            <PendingAttachmentBatchUpload>[])
+        .insert(0, batch);
+  }
+
+  /// Т2.5: после открытия базы — вернуть сохранённые заготовки «не
+  /// отправлено». Уже записанные (номер есть в истории) и без файла —
+  /// снимаются. Сама таблица после чтения очищается: дальше её ведёт
+  /// [_persistDurableUploads] (а без доли — не ведёт никто, и заготовки
+  /// живут до конца сеанса, как раньше).
+  Future<void> _restoreDurableUploads() async {
+    final db = _db;
+    final crypto = _crypto;
+    if (db == null || crypto == null) return;
+    List<Map<String, Object?>> rows;
+    try {
+      rows = await db.pendingUploadsAll();
+    } catch (_) {
+      return;
+    }
+    if (rows.isEmpty) {
+      await _sweepDurableAudioCopies(const <String>{});
+      return;
+    }
+    final touched = <String>{};
+    final keepCopies = <String>{};
+    var restored = 0;
+    var dropped = 0;
+    Future<bool> recorded(Object? preset) async =>
+        preset is String &&
+        preset.isNotEmpty &&
+        await pendingUploadRowRecorded(db, preset);
+    final notSent = AttachmentFailure(AttachmentFailureCode.serviceUnavailable);
+    for (final row in rows) {
+      try {
+        final cipher = (row['spec_cipher_b64'] as String?) ?? '';
+        final spec = jsonDecode(
+          utf8.decode(await crypto.decrypt(base64Decode(cipher))),
+        );
+        if (spec is! Map) continue;
+        final kind = row['kind'];
+        if (kind == 'photo') {
+          final u = failedUploadFromJson(spec);
+          if (u == null ||
+              await recorded(spec['preset']) ||
+              !await File(u.filePath).exists()) {
+            dropped++;
+            continue;
+          }
+          final list = _pendingPhotosByConvo[u.convoId] ??= <PendingPhotoUpload>[];
+          if (list.any((x) => x.id == u.id)) continue;
+          u
+            ..presetEventId = spec['preset'] as String?
+            ..failedError = notSent;
+          list.add(u);
+          touched.add(u.convoId);
+          restored++;
+        } else if (kind == 'album') {
+          final rawItems = spec['items'];
+          if (rawItems is! List) continue;
+          final items = <PendingPhotoUpload>[];
+          var anyRecorded = false;
+          for (final ri in rawItems) {
+            if (ri is! Map) continue;
+            final item = failedUploadFromJson(ri);
+            if (item == null) continue;
+            if (await recorded(ri['preset'])) anyRecorded = true;
+            item.presetEventId = ri['preset'] as String?;
+            if (ri['canceled'] == true || !await File(item.filePath).exists()) {
+              item.canceled = true;
+              item.cancelToken.cancel();
+            }
+            items.add(item);
+          }
+          final convo = spec['convo'];
+          if (anyRecorded ||
+              convo is! String ||
+              items.isEmpty ||
+              items.every((i) => i.canceled)) {
+            dropped++;
+            continue;
+          }
+          final album = PendingPhotoAlbumUpload(
+            id: (spec['id'] as String?) ?? _uuid.v4(),
+            items: items,
+            convoId: convo,
+            targetId: (spec['target'] as String?) ?? '',
+            isGroup: spec['group'] == true,
+            topicId: spec['topic'] as String?,
+          )..failedError = notSent;
+          final list =
+              _pendingPhotoAlbumsByConvo[convo] ??= <PendingPhotoAlbumUpload>[];
+          if (list.any((x) => x.id == album.id)) continue;
+          list.add(album);
+          touched.add(convo);
+          restored++;
+        } else if (kind == 'batch') {
+          final rawItems = spec['items'];
+          final rawHints = spec['hints'];
+          final convo = spec['convo'];
+          if (rawItems is! List || convo is! String) continue;
+          final items = <PendingPhotoUpload>[];
+          final hints = <PendingUploadHints>[];
+          for (var k = 0; k < rawItems.length; k++) {
+            final ri = rawItems[k];
+            if (ri is! Map) continue;
+            final item = failedUploadFromJson(ri);
+            if (item == null) continue;
+            if (ri['canceled'] == true || !await File(item.filePath).exists()) {
+              item.canceled = true;
+              item.cancelToken.cancel();
+            }
+            final h = rawHints is List && k < rawHints.length
+                ? rawHints[k]
+                : null;
+            int? n(Object? v) => v is num ? v.toInt() : null;
+            items.add(item);
+            hints.add(
+              h is Map
+                  ? PendingUploadHints(
+                      width: n(h['w']),
+                      height: n(h['h']),
+                      durationMs: n(h['d']),
+                      thumbB64: h['t'] as String?,
+                      musicTitle: h['mt'] as String?,
+                      musicArtist: h['ma'] as String?,
+                    )
+                  : const PendingUploadHints(),
+            );
+          }
+          if (items.isEmpty || items.every((i) => i.canceled)) {
+            dropped++;
+            continue;
+          }
+          final batch = PendingAttachmentBatchUpload(
+            id: (spec['id'] as String?) ?? _uuid.v4(),
+            items: items,
+            hints: hints,
+            convoId: convo,
+            targetId: (spec['target'] as String?) ?? '',
+            isGroup: spec['group'] == true,
+            topicId: spec['topic'] as String?,
+          )..failedError = notSent;
+          final list = _pendingAttachmentBatchesByConvo[convo] ??=
+              <PendingAttachmentBatchUpload>[];
+          if (list.any((x) => x.id == batch.id)) continue;
+          list.add(batch);
+          touched.add(convo);
+          restored++;
+        } else if (kind == 'audio') {
+          final path = spec['path'];
+          final convo = spec['convo'];
+          if (path is! String ||
+              convo is! String ||
+              await recorded(spec['preset']) ||
+              !await File(path).exists()) {
+            dropped++;
+            continue;
+          }
+          final wave = spec['wave'];
+          final a = PendingAudioUpload(
+            id: (spec['id'] as String?) ?? _uuid.v4(),
+            filePath: path,
+            mime: (spec['mime'] as String?) ?? 'audio/mp4',
+            totalBytes: spec['total'] is num ? (spec['total'] as num).toInt() : 0,
+            isVoice: spec['voice'] == true,
+            convoId: convo,
+            targetId: (spec['target'] as String?) ?? '',
+            isGroup: spec['group'] == true,
+            topicId: spec['topic'] as String?,
+            replyToPayloadEventId: spec['reply'] as String?,
+            title: spec['title'] as String?,
+            waveform: wave is List
+                ? wave.whereType<num>().map((n) => n.toInt()).toList()
+                : null,
+          )
+            ..artist = spec['artist'] as String?
+            ..tagsFromFile = spec['tagged'] == true
+            ..presetEventId = spec['preset'] as String?
+            ..durablePath = path
+            ..failedError = notSent;
+          final list = _pendingAudioByConvo[convo] ??= <PendingAudioUpload>[];
+          if (list.any((x) => x.id == a.id)) continue;
+          list.add(a);
+          keepCopies.add(p.normalize(path));
+          touched.add(convo);
+          restored++;
+        }
+      } catch (_) {
+        dropped++;
+      }
+    }
+    try {
+      for (final row in rows) {
+        final convo = row['convo_id'] as String?;
+        if (convo != null) await db.pendingUploadsReplaceForConvo(convo, const []);
+      }
+    } catch (_) {}
+    await _sweepDurableAudioCopies(keepCopies);
+    DiagLog.event('attachments', 'durable_uploads_restored', {
+      'restored': restored,
+      'dropped': dropped,
+    });
+    for (final convo in touched) {
+      _durableSigByConvo.remove(convo);
+      _pokePendingUploads(convo);
+    }
+  }
+
+  /// Паузы перед самоповтором голосового (аудит п. 4).
+  static const List<Duration> _audioAutoRetryDelays = <Duration>[
+    Duration(seconds: 5),
+    Duration(seconds: 20),
+    Duration(seconds: 60),
+  ];
+
   void _dropPendingAudio(PendingAudioUpload a) {
+    _deleteDurableAudioCopy(a);
     _pendingAudioByConvo[a.convoId]?.removeWhere((x) => x.id == a.id);
     _pokePendingUploads(a.convoId);
   }
 
+  /// 🔴 Т2.5 (голосовые). Голосовое пишется во ВРЕМЕННУЮ папку
+  /// (`chat_screen.dart`, `voice_….m4a`), а iOS её чистит, в том числе между
+  /// запусками: сохранённая заготовка возвращалась бы без файла и не
+  /// возвращалась вовсе. Поэтому для сохранения в базу файл копируется в
+  /// папку кэша приложения (`Library/Caches/outgoing_pending`): её система
+  /// не чистит без нехватки места и не кладёт в резервную копию — открытый
+  /// звук не уходит в iCloud. На Android временная папка и есть кэш и сама
+  /// не чистится — там копия не нужна. Копия удаляется, когда заготовка
+  /// уходит (отправлена, убрана); забытые — при запуске.
+  static const String _durableAudioDirName = 'outgoing_pending';
+
+  Future<Directory?> _durableAudioDir() async {
+    try {
+      final tmp = await getTemporaryDirectory();
+      final cache = await getApplicationCacheDirectory();
+      if (p.equals(p.normalize(tmp.path), p.normalize(cache.path))) {
+        return null;
+      }
+      final dir = Directory(p.join(cache.path, _durableAudioDirName));
+      await dir.create(recursive: true);
+      return dir;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static bool _isDurableAudioCopy(String path) =>
+      p.split(p.normalize(path)).contains(_durableAudioDirName);
+
+  Future<void> _ensureDurableAudioCopy(PendingAudioUpload a) async {
+    if (a.durablePath != null) return;
+    try {
+      final src = File(a.filePath);
+      if (!await src.exists()) return;
+      final tmp = await getTemporaryDirectory();
+      final dir = await _durableAudioDir();
+      if (dir == null ||
+          !p.isWithin(p.normalize(tmp.path), p.normalize(a.filePath)) ||
+          await src.length() > 100 * 1024 * 1024) {
+        // Файл и так переживает перезапуск (или слишком велик для копии).
+        a.durablePath = a.filePath;
+        return;
+      }
+      final safe = a.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      final dst = p.join(dir.path, '$safe${p.extension(a.filePath)}');
+      await src.copy(dst);
+      a.durablePath = dst;
+    } catch (_) {
+      // Не скопировалось — заготовка просто может не пережить чистку tmp.
+    }
+  }
+
+  void _deleteDurableAudioCopy(PendingAudioUpload a) {
+    for (final path in {a.durablePath, a.filePath}) {
+      if (path == null || !_isDurableAudioCopy(path)) continue;
+      unawaited(
+        File(path).delete().then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
+  }
+
+  /// Копии, на которые ничто не ссылается (заготовку убрали в прошлом
+  /// запуске, не дождавшись удаления), — старше 10 минут, чтобы не задеть
+  /// только что записанное.
+  Future<void> _sweepDurableAudioCopies(Set<String> keep) async {
+    try {
+      final dir = await _durableAudioDir();
+      if (dir == null || !await dir.exists()) return;
+      final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
+      await for (final e in dir.list(followLinks: false)) {
+        if (e is! File || keep.contains(p.normalize(e.path))) continue;
+        try {
+          if ((await e.lastModified()).isBefore(cutoff)) await e.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
   /// Keep the pending bubble alive until the freshly-sent event is queryable, so
   /// there is no one-frame gap between the pending bubble and the real one.
+  /// Проверка, что строка сообщения записана, перед тем как убрать заготовку.
+  ///
+  /// 🔴 27.11.2026 (ТЗ остатка аудита, Т0.3; п. 28 аудита). Здесь был опрос:
+  /// `loadEvents` — 200 строк и проход автоудаления — каждые 110 мс до 1,8 с,
+  /// на КАЖДЫЙ снимок альбома, и всё это время очередь чата стояла. Строка к
+  /// этому моменту уже записана (`insertEvent` ждётся до возврата отправки),
+  /// а разрыв на экране закрывает сам экран: заготовка держится, пока её
+  /// строка не придёт в ленту (`_settlingPhotos` в `chat_screen.dart`, на ПК
+  /// `_trackLanding`). Осталась одна точечная проверка по индексу.
   Future<void> _waitForPendingUploadEventVisible(
     String convoId,
     String payloadEventId,
   ) async {
     if (payloadEventId.trim().isEmpty) return;
-    final deadline = DateTime.now().add(const Duration(milliseconds: 1800));
-    while (DateTime.now().isBefore(deadline)) {
-      final events = await loadEvents(convoId);
-      if (events.any((e) => e.payloadEventId == payloadEventId)) return;
-      await Future<void>.delayed(const Duration(milliseconds: 110));
-    }
+    try {
+      final convo = await _db?.convoIdForPayloadEventId(payloadEventId);
+      if (convo == null) {
+        DiagLog.event('attachments', 'settled_row_missing', const {});
+      }
+    } catch (_) {}
   }
 
   Future<void> _runPendingPhotoUpload(PendingPhotoUpload pending) async {
-    final insertSeqAtStart = _attachmentLocalInsertSeq;
     try {
       // Telegram-style: the caption rides INSIDE the same attachment bubble
       // (AttachmentEventV1.caption) instead of a separate trailing message.
@@ -5558,7 +6820,13 @@ class AppController {
           onProgress: (f) => reportVideoFraction(compressWeight * f),
           maxSide: videoSide,
           mute: pending.muteVideo,
+          // Аудит 27.11.2026, п. 14: ✕ останавливает само сжатие.
+          isCanceled: () => pending.cancelToken.isCanceled,
         );
+        if (pending.cancelToken.isCanceled) {
+          _dropPendingPhoto(pending);
+          return;
+        }
         // «Без звука» обещан человеку — при сбое пережатия не отправляем
         // оригинал со звуком.
         if (pending.muteVideo && sendPath == pending.filePath) {
@@ -5611,6 +6879,7 @@ class AppController {
               topicId: pending.topicId,
               caption: captionArg,
               filename: pending.filename,
+              presetEventId: pending.presetEventId,
               onUploadProgress: onProgress,
               musicTitle: pending.musicTitle,
               musicArtist: pending.musicArtist,
@@ -5633,6 +6902,7 @@ class AppController {
               cancelToken: pending.cancelToken,
               caption: captionArg,
               filename: pending.filename,
+              presetEventId: pending.presetEventId,
               onUploadProgress: onProgress,
               reuseBlobFrom: pending.reuseBlobFrom,
               musicTitle: pending.musicTitle,
@@ -5656,7 +6926,10 @@ class AppController {
       // остаётся «не отправлено» с повтором (раньше исчезал, и файл надо было
       // выбирать заново). Отмена и отказы, которые повтор не исправит
       // (велик, заблокирован, метаданные), — как раньше: пузырь уходит.
-      final messageRecorded = _attachmentLocalInsertSeq != insertSeqAtStart;
+      final messageRecorded = await pendingUploadRowRecorded(
+        _db,
+        pending.payloadEventId,
+      );
       if (!pending.cancelToken.isCanceled &&
           !messageRecorded &&
           pendingUploadFailureIsRetryable(e)) {
@@ -5728,6 +7001,13 @@ class AppController {
       for (var i = 0; i < album.items.length; i++) {
         final item = album.items[i];
         var path = item.filePath;
+        // 🔴 Аудит 27.11.2026, п. 14/16: отменённый снимок альбома не
+        // сжимается и не готовится — дальше его и так пропустит отправка
+        // (`cancelTokens`), а сжатие шло до конца впустую.
+        if (item.cancelToken.isCanceled) {
+          files.add(AttachmentFileSendRequest(filePath: path, mime: item.mime));
+          continue;
+        }
         if (willCompress[i]) {
           reportItemFraction(i, 0.01); // immediate activity, not a dead 0%
           path = await VideoCompressor.compressForSend(
@@ -5735,7 +7015,14 @@ class AppController {
             onProgress: (f) => reportItemFraction(i, compressWeight * f),
             maxSide: item.videoMaxSide ?? 1920,
             mute: item.muteVideo,
+            isCanceled: () => item.cancelToken.isCanceled,
           );
+          if (item.cancelToken.isCanceled) {
+            files.add(
+              AttachmentFileSendRequest(filePath: path, mime: item.mime),
+            );
+            continue;
+          }
           if (item.muteVideo && path == item.filePath) {
             throw AttachmentFailure(AttachmentFailureCode.generic);
           }
@@ -5792,6 +7079,9 @@ class AppController {
               replyToPayloadEventId: album.items.first.replyToPayloadEventId,
               mediaGroupId: album.mediaGroupId,
               cancelTokens: album.cancelTokens,
+              presetEventIds: <String>[
+                for (final item in album.items) item.presetEventId ?? '',
+              ],
               caption: albumCaption,
               onUploadProgress: onProgress,
               onItemFailed: onItemFailed,
@@ -5808,6 +7098,9 @@ class AppController {
               replyToPayloadEventId: album.items.first.replyToPayloadEventId,
               mediaGroupId: album.mediaGroupId,
               cancelTokens: album.cancelTokens,
+              presetEventIds: <String>[
+                for (final item in album.items) item.presetEventId ?? '',
+              ],
               caption: albumCaption,
               onUploadProgress: onProgress,
               onItemFailed: onItemFailed,
@@ -5821,8 +7114,38 @@ class AppController {
       _dropPendingPhotoAlbum(album);
       _reportSkippedAlbumItems(album.convoId, skipped);
     } catch (e) {
+      // Отмена — решение человека, а не сбой (как у одиночного и пачки).
+      final canceled =
+          album.allCanceled ||
+          classifyAttachmentFailure(e) == AttachmentFailureCode.uploadCanceled;
+      // Т2.5 (доля `durable_uploads_share`): сетевой сбой до записи снимков —
+      // альбом остаётся «не отправлено» с повтором, а не пропадает целиком.
+      var recorded = false;
+      for (final id in album.payloadEventIds) {
+        if (await pendingUploadRowRecorded(_db, id)) {
+          recorded = true;
+          break;
+        }
+      }
+      if (!canceled &&
+          !recorded &&
+          _client2On(Client2Feature.durableUploads) &&
+          pendingUploadFailureIsRetryable(e)) {
+        album.failedError = e;
+        for (final item in album.items) {
+          item.updateProgress(0, item.totalBytes);
+        }
+        _pokePendingUploads(album.convoId);
+        unawaited(_persistDurableUploads(album.convoId));
+        if (!_attachmentUploadErrors.isClosed) {
+          _attachmentUploadErrors.add(
+            AttachmentUploadErrorEvent(convoId: album.convoId, error: e),
+          );
+        }
+        return;
+      }
       _dropPendingPhotoAlbum(album);
-      if (!_attachmentUploadErrors.isClosed) {
+      if (!canceled && !_attachmentUploadErrors.isClosed) {
         _attachmentUploadErrors.add(
           AttachmentUploadErrorEvent(convoId: album.convoId, error: e),
         );
@@ -5883,6 +7206,8 @@ class AppController {
           path = await VideoCompressor.compressForSend(
             item.filePath,
             onProgress: (f) => reportItemFraction(i, compressWeight * f),
+            isCanceled: () =>
+                item.cancelToken.isCanceled || batch.allCanceled,
           );
           if (batch.allCanceled) {
             _dropPendingAttachmentBatch(batch);
@@ -5920,6 +7245,9 @@ class AppController {
               onUploadProgress: onProgress,
               onItemFailed: onItemFailed,
               topicId: batch.topicId,
+              // Признаки SendFlow с ПК (спойлер, одноразовое, без звука,
+              // подпись над) — как у альбома телефона: по первому файлу.
+              flags: batch.items.first.flags,
             )
           : sendAttachmentFiles(
               peerProfileId: batch.targetId,
@@ -5930,6 +7258,7 @@ class AppController {
               caption: caption,
               onUploadProgress: onProgress,
               onItemFailed: onItemFailed,
+              flags: batch.items.first.flags,
             ));
 
       batch.payloadEventIds = eventIds;
@@ -5939,12 +7268,26 @@ class AppController {
       _dropPendingAttachmentBatch(batch);
       _reportSkippedAlbumItems(batch.convoId, skipped);
     } catch (e) {
-      _dropPendingAttachmentBatch(batch);
       // Отмена — решение человека, а не сбой: сообщать о ней нечего.
       final canceled =
           batch.allCanceled ||
           (e is AttachmentFailure &&
               e.code == AttachmentFailureCode.uploadCanceled);
+      // 🔴 ПАЧКА НЕ ПРОПАДАЕТ ПРИ СБОЕ СЕТИ (01.12.2026, десктоп). Очередь
+      // пачек — только у компьютера (телефон её не зовёт). Раньше при любой
+      // ошибке пачка убиралась, и человек видел лишь всплывающее сообщение:
+      // файл надо было искать и отправлять заново. Теперь сбой, который
+      // повтор исправит, оставляет пузырь «не отправлено» с повтором — как
+      // альбом у телефона ([retryPhotoAlbumUpload]).
+      if (!canceled && pendingUploadFailureIsRetryable(e)) {
+        batch.failedError = e;
+        _pokePendingUploads(batch.convoId);
+        // «Не отправлено» переживает перезапуск окна (та же доля, что у
+        // заготовок телефона).
+        unawaited(_persistDurableUploads(batch.convoId));
+      } else {
+        _dropPendingAttachmentBatch(batch);
+      }
       if (!canceled && !_attachmentUploadErrors.isClosed) {
         _attachmentUploadErrors.add(
           AttachmentUploadErrorEvent(convoId: batch.convoId, error: e),
@@ -6030,6 +7373,7 @@ class AppController {
               musicTitle: musicTitle,
               musicArtist: musicArtist,
               filename: musicFilename,
+              presetEventId: pending.presetEventId,
               onUploadProgress: onProgress,
               onLocalRowInserting: audioRowInserting,
             )
@@ -6043,6 +7387,7 @@ class AppController {
               musicTitle: musicTitle,
               musicArtist: musicArtist,
               filename: musicFilename,
+              presetEventId: pending.presetEventId,
               onUploadProgress: onProgress,
               onLocalRowInserting: audioRowInserting,
             ));
@@ -6051,6 +7396,55 @@ class AppController {
       await _waitForPendingUploadEventVisible(pending.convoId, payloadEventId);
       _dropPendingAudio(pending);
     } catch (e) {
+      // 🔴 Аудит 27.11.2026, п. 4: голосовое при сбое сети пропадало сразу —
+      // записанное заново не повторить. Теперь пузырь остаётся и отправка
+      // повторяется сама (через 5, 20, 60 с), пока сообщение не записано в
+      // историю (иначе повтор дал бы второе). Не помогло — как раньше.
+      if (!pending.cancelToken.isCanceled &&
+          pending.autoRetries < _audioAutoRetryDelays.length &&
+          pendingUploadFailureIsRetryable(e) &&
+          !await pendingUploadRowRecorded(_db, pending.payloadEventId)) {
+        final delay = _audioAutoRetryDelays[pending.autoRetries];
+        pending
+          ..autoRetries += 1
+          ..updateProgress(0, pending.totalBytes);
+        _pokePendingUploads(pending.convoId);
+        DiagLog.event('attachments', 'audio_auto_retry', {
+          'attempt': pending.autoRetries,
+          'code': classifyAttachmentFailure(e).name,
+        });
+        Timer(delay, () {
+          final still =
+              _pendingAudioByConvo[pending.convoId]?.any(
+                (x) => x.id == pending.id,
+              ) ??
+              false;
+          if (!still || pending.cancelToken.isCanceled) return;
+          _enqueueUploadJob(
+            _uploadLaneKey(pending.convoId, voice: pending.isVoice),
+            () => _runPendingAudioUpload(pending),
+          );
+        });
+        return;
+      }
+      // Т2.5 (доля `durable_uploads_share`): самоповторы кончились, а сбой —
+      // сетевой. Голосовое не пропадает: «не отправлено» с повтором.
+      if (_client2On(Client2Feature.durableUploads) &&
+          !pending.cancelToken.isCanceled &&
+          pendingUploadFailureIsRetryable(e) &&
+          !await pendingUploadRowRecorded(_db, pending.payloadEventId)) {
+        pending
+          ..failedError = e
+          ..updateProgress(0, pending.totalBytes);
+        _pokePendingUploads(pending.convoId);
+        unawaited(_persistDurableUploads(pending.convoId));
+        if (!_attachmentUploadErrors.isClosed) {
+          _attachmentUploadErrors.add(
+            AttachmentUploadErrorEvent(convoId: pending.convoId, error: e),
+          );
+        }
+        return;
+      }
       _dropPendingAudio(pending);
       if (!_attachmentUploadErrors.isClosed) {
         _attachmentUploadErrors.add(
@@ -6412,23 +7806,63 @@ class AppController {
     );
   }
 
-  void setActiveConversation(String? convoId) {
+  /// Просьба главному экрану встать на вкладку бесед перед открытием чата
+  /// из уведомления (27.11.2026, владелец: «назад попадаешь туда, где был до
+  /// того, как скрыл приложение — в Telegram такого нет»). `room` — вкладка
+  /// «Комнаты», иначе «Чаты»; `seq` растёт, чтобы повтор тоже сработал.
+  final ValueNotifier<({int seq, bool room})> homeTabRequest =
+      ValueNotifier<({int seq, bool room})>((seq: 0, room: false));
+
+  void requestHomeConversationsTab({required bool room}) {
+    homeTabRequest.value = (seq: homeTabRequest.value.seq + 1, room: room);
+  }
+
+  /// Номер последней отметки «открыт чат». 🔴 27.11.2026 (владелец: «в
+  /// открытом чате приходят внутренние уведомления от того, с кем я сижу»):
+  /// чат, открытый из уведомления поверх того же чата, ставил отметку, а
+  /// уничтожаемый старый экран следом СНИМАЛ её — тот же `convoId`. Снимать
+  /// теперь может только тот, кто поставил (по номеру).
+  int _activeConvoToken = 0;
+
+  int setActiveConversation(String? convoId) {
     final normalized = (convoId ?? '').trim();
     _activeConvoId = normalized.isEmpty ? null : normalized;
+    final token = ++_activeConvoToken;
     // Cancel any pending system notification for this conversation.
     if (normalized.isNotEmpty) {
       _nativeMsgNotifChannel
           .invokeMethod('cancel', <String, dynamic>{'convoId': normalized})
           .catchError((_) {});
     }
+    _syncNativeActiveConvo();
+    return token;
   }
 
-  void clearActiveConversation(String convoId) {
+  @visibleForTesting
+  bool isConversationActiveForTesting(String convoId) =>
+      _activeConvoId == convoId.trim();
+
+  /// Снять отметку «открыт чат». С [token] — только если она всё ещё та,
+  /// что поставил этот экран (иначе её уже поставил новый экран).
+  void clearActiveConversation(String convoId, {int? token}) {
     final normalized = convoId.trim();
     if (normalized.isEmpty) return;
+    if (token != null && token != _activeConvoToken) return;
     if (_activeConvoId == normalized) {
       _activeConvoId = null;
+      _syncNativeActiveConvo();
     }
+  }
+
+  /// iOS: открытый чат — нативной стороне, чтобы системный баннер этой
+  /// беседы не показывался поверх неё (27.11.2026). Только показ.
+  void _syncNativeActiveConvo() {
+    if (!Platform.isIOS) return;
+    _nativeMsgNotifChannel
+        .invokeMethod('setActive', <String, dynamic>{
+          'convoId': _activeConvoId ?? '',
+        })
+        .catchError((_) {});
   }
 
   /// Уведомления о сообщениях показывает приложение компьютера, а не
@@ -6462,6 +7896,9 @@ class AppController {
       // 15-минутный сторож — слишком долгое ожидание для «мне только что
       // ответили». Возврат в приложение — самый естественный момент проверить.
       unawaited(refreshSupportBadge());
+      // Официальный чат: человек мог включить уведомления или сохранить
+      // копию в системе — напоминание закрывается само.
+      unawaited(officialChat.refresh().catchError((_) {}));
       // Always drain inbox on foreground resume.  Catches messages missed
       // while the WS was stale (half-open TCP) or the app was suspended.
       if (!_transportBlocked) {
@@ -6740,7 +8177,12 @@ class AppController {
   /// Called by CallManager when a call becomes active/ends.
   void setActiveCallInProgress(bool active) {
     _activeCallInProgress = active;
+    oneToOneCallActive.value = active;
   }
+
+  /// Идёт личный звонок (ТЗ звонков п. 3.3: созвон комнаты на это время
+  /// выключает в себе микрофон и камеру).
+  final ValueNotifier<bool> oneToOneCallActive = ValueNotifier<bool>(false);
 
   /// Register a callback invoked when the user taps a background notification.
   void setOnNotificationTap(void Function(String convoId) callback) {
@@ -6914,7 +8356,62 @@ class AppController {
     }
   }
 
+  /// Синхронизация по побудке (пуш, возврат из фона, лечение прокси).
+  ///
+  /// 🔴 ТЗ остатка аудита, Т1.5 (п. 36; доля client2 `wake_single_flight_share`).
+  /// При возврате из фона её звали одновременно `setAppInForeground` и
+  /// обработчик подсказки пробуждения (`main.dart`): два импорта NSE, две
+  /// переигровки, два принудительных `/v1/pending` с одного места. Двойного
+  /// применения не было (дедуп по `msg_id`), но запросы и порядок — лишние.
+  /// Теперь одна идёт, остальные к ней присоединяются; комнаты звонка
+  /// присоединившегося обновляются сразу, не дожидаясь; если он пришёл уже
+  /// после сетевого прохода — один хвостовой проход после.
   Future<void> triggerPushWakeSync({
+    Iterable<String> roomCallRoomIds = const <String>[],
+  }) {
+    if (!_client2On(Client2Feature.wakeSingleFlight)) {
+      return _triggerPushWakeSyncOnce(roomCallRoomIds: roomCallRoomIds);
+    }
+    final rooms = roomCallRoomIds
+        .map((roomId) => roomId.trim())
+        .where((roomId) => roomId.isNotEmpty)
+        .toSet();
+    final running = _wakeSyncInFlight;
+    if (running != null) {
+      if (_wakeSyncPumpStarted) _wakeSyncAgain = true;
+      for (final roomId in rooms) {
+        unawaited(_tryRefreshRoomCallFromRelayBestEffort(roomId));
+      }
+      DiagLog.event('relay', 'wake_sync_joined', {
+        'trailing': _wakeSyncAgain,
+        'rooms': rooms.length,
+      });
+      return running;
+    }
+    final pass = () async {
+      try {
+        var nextRooms = rooms;
+        while (true) {
+          _wakeSyncAgain = false;
+          _wakeSyncPumpStarted = false;
+          await _triggerPushWakeSyncOnce(roomCallRoomIds: nextRooms);
+          if (!_wakeSyncAgain) break;
+          nextRooms = const <String>{};
+        }
+      } finally {
+        _wakeSyncInFlight = null;
+        _wakeSyncPumpStarted = false;
+      }
+    }();
+    _wakeSyncInFlight = pass;
+    return pass;
+  }
+
+  Future<void>? _wakeSyncInFlight;
+  bool _wakeSyncAgain = false;
+  bool _wakeSyncPumpStarted = false;
+
+  Future<void> _triggerPushWakeSyncOnce({
     Iterable<String> roomCallRoomIds = const <String>[],
   }) async {
     if (_transportBlocked) return;
@@ -6961,9 +8458,14 @@ class AppController {
       // a freshly-connected WS makes pumpInbox short-circuit and skip the HTTP
       // backfill, so a message that arrived while we were backgrounded can be
       // missed when the user reopens the app.
+      _wakeSyncPumpStarted = true;
+      // Р-1 (heal1): с этого момента и до конца разбора детекторы молчания
+      // ждут — ответ собеседника может лежать в только что забранном ящике.
+      _healGateOpenedAtMs = DateTime.now().millisecondsSinceEpoch;
       await _relay?.pumpInbox(force: true);
+      _healGateMarkDrained();
     } catch (_) {
-      // ignore
+      _healGateMarkDrained();
     }
     // Сессии могли вылечиться, пока мы спали, а карантин — пополниться свежими
     // конвертами после сетевого прохода: повторяем переигровку.
@@ -7710,6 +9212,33 @@ class AppController {
     required bool vibrate,
     required String soundAssetPath,
   }) async {
+    if (playSound && await _musicPlayingNow()) {
+      // Музыка играет (своя или чужая) — сигнал её не перебивает, остаётся
+      // вибрация, как у Telegram и «Сообщений».
+      playSound = false;
+    }
+    if (Platform.isIOS) {
+      // 🔴 27.11.2026: звук — системный (молчит при «Бесшумно», не трогает
+      // музыку и аудиосессию), с учётом Настроек iOS. См. `playCue` в
+      // AppDelegate. Не ответил — без звука, вибрация как задано.
+      try {
+        final r = await _nativeMsgNotifChannel.invokeMapMethod<String, Object?>(
+          'playCue',
+          <String, dynamic>{'asset': soundAssetPath, 'sound': playSound},
+        ).timeout(const Duration(milliseconds: 1500));
+        if (r?['vibrate'] == false) vibrate = false;
+      } catch (_) {}
+      playSound = false;
+    } else if (Platform.isAndroid && (playSound || vibrate)) {
+      // Уведомления приложения выключены в системе — сигнал тоже молчит.
+      try {
+        final r = await _nativeMsgNotifChannel.invokeMapMethod<String, Object?>(
+          'cuePolicy',
+        ).timeout(const Duration(milliseconds: 1500));
+        if (r?['sound'] == false) playSound = false;
+        if (r?['vibrate'] == false) vibrate = false;
+      } catch (_) {}
+    }
     if (playSound) {
       try {
         await _ensureNotificationCueAudioAttributes();
@@ -7851,6 +9380,9 @@ class AppController {
       if (normalized.isEmpty) {
         return;
       }
+      // Нажатие обработано — следующий запуск не должен открыть этот чат
+      // снова (03.12.2026).
+      unawaited(PushWakeService.clearOpenedConversationId());
       _emitNotificationTap(normalized);
     });
 
@@ -7864,6 +9396,69 @@ class AppController {
     _pushWakeMsgSub?.cancel();
     _pushWakeMsgSub = PushWakeService.onMessageWake.listen((_) {
       _scheduleForegroundPushPump();
+    });
+    // Э2 (28.11.2026): iOS будит свёрнутое приложение пушем, обработчик идёт
+    // в этом изоляте — он ждёт, пока мы разберём ящик и отправим «доставлено».
+    if (Platform.isIOS && !_backgroundInboundMode) {
+      PushWakeService.mainIsolateBackgroundDrain = _iosBackgroundWakeDrain;
+    }
+  }
+
+  /// Э2: одно пробуждение свёрнутого iPhone — забрать ящик, разобрать, отправить
+  /// отчёты, уложиться в [budget]. Доля `bg_receipts_share` выключена — ничего
+  /// не делаем (обработчик сразу отпустит приложение, как раньше).
+  Future<void> _iosBackgroundWakeDrain(Duration budget) async {
+    if (!_client3On(Client3Feature.bgReceipts)) {
+      DiagLog.event('push', 'ios_bg_drain_off', const {});
+      return;
+    }
+    final relay = _relay;
+    if (relay == null || _db == null || _transportBlocked) return;
+    final startedAt = DateTime.now();
+    final deadline = startedAt.add(budget);
+    Duration left() => deadline.difference(DateTime.now());
+    DiagLog.event('push', 'ios_bg_drain_start', const {});
+    var receipts = 0;
+    var stage = 'inbox';
+    try {
+      await relay.pumpInbox(force: true).timeout(left());
+      stage = 'receipts';
+      // Замер 784: «доставлено» ставится в очередь ОТЛОЖЕННЫМ шагом после
+      // разбора (`receipt.flush_start` через ~1 мс после нашего выхода) — iOS
+      // замораживала приложение раньше. Ждём, пока очередь отчётов опустеет
+      // (они уходят в исходящие и отправляются), с тишиной [settle] на случай
+      // отложенной постановки и не больше трёх сливов.
+      const settle = Duration(seconds: 3);
+      var settleUntil = DateTime.now().add(settle);
+      var flushes = 0;
+      while (left() > const Duration(seconds: 1)) {
+        if (_pendingReceiptFlushInFlight) {
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+          continue;
+        }
+        final pending = await _db!.pendingReceiptCount();
+        if (pending > 0 && flushes < 3) {
+          flushes++;
+          receipts += await _flushPendingReceiptsBestEffort().timeout(left());
+          await relay.pumpOutbox().timeout(left());
+          settleUntil = DateTime.now().add(settle);
+          continue;
+        }
+        if (DateTime.now().isAfter(settleUntil)) break;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      stage = 'outbox';
+      if (left() > const Duration(milliseconds: 500)) {
+        await relay.pumpOutbox().timeout(left());
+      }
+      stage = 'done';
+    } catch (_) {
+      // Не успели — остальное доделает следующее пробуждение или открытие.
+    }
+    DiagLog.event('push', 'ios_bg_drain_done', {
+      'stage': stage,
+      'receipts': receipts,
+      'ms': DateTime.now().difference(startedAt).inMilliseconds,
     });
   }
 
@@ -8124,6 +9719,7 @@ class AppController {
         body: body,
         playSound: playSound,
         vibrate: vibrate,
+        avatarPath: avatarPath,
       );
       return;
     }
@@ -8156,6 +9752,7 @@ class AppController {
         body: body,
         playSound: playSound,
         vibrate: vibrate,
+        avatarPath: avatarPath,
       );
     }
   }
@@ -8170,10 +9767,24 @@ class AppController {
     required String body,
     required bool playSound,
     required bool vibrate,
+    String? avatarPath,
   }) async {
     if (!_localNotificationsReady) return;
     try {
-      final id = convoId.hashCode & 0x7fffffff;
+      // 🔴 27.11.2026 Android: тот же вид и то же место, что у нативного
+      // MessageNotifier (тег `secretly_msg:<беседа>`, номер 1) — переписка с
+      // фото и именем; следующее уведомление беседы заменит это, а не ляжет
+      // рядом. iPhone/macOS — как было.
+      final android = Platform.isAndroid;
+      final id = android ? 1 : (convoId.hashCode & 0x7fffffff);
+      final avatar = (avatarPath ?? '').trim();
+      final hasAvatar = avatar.isNotEmpty && File(avatar).existsSync();
+      final isGroup = convoId.startsWith('group:');
+      final sender = Person(
+        name: title.isEmpty ? 'Secretly' : title,
+        important: true,
+        icon: hasAvatar ? BitmapFilePathAndroidIcon(avatar) : null,
+      );
       final details = NotificationDetails(
         android: AndroidNotificationDetails(
           _notifChannelId,
@@ -8183,7 +9794,18 @@ class AppController {
           priority: Priority.high,
           playSound: playSound,
           enableVibration: vibrate,
+          silent: !playSound && !vibrate,
           ticker: title,
+          tag: android ? 'secretly_msg:$convoId' : null,
+          category: AndroidNotificationCategory.message,
+          groupKey: 'secretly_messages_group',
+          largeIcon: hasAvatar ? FilePathAndroidBitmap(avatar) : null,
+          styleInformation: MessagingStyleInformation(
+            const Person(name: 'Secretly'),
+            conversationTitle: isGroup ? title : null,
+            groupConversation: isGroup,
+            messages: <Message>[Message(body, DateTime.now(), sender)],
+          ),
         ),
         iOS: DarwinNotificationDetails(
           presentAlert: true,
@@ -8203,6 +9825,17 @@ class AppController {
         ),
       );
       await _localNotifications.show(id, title, body, details, payload: convoId);
+      if (android) await _cancelOsShownPushNotification(convoId);
+    } catch (_) {}
+  }
+
+  /// Android: убрать «тонкое» уведомление, которое система показала сама из
+  /// пуша relay (тег = беседа, номер 0), — его заменило полное.
+  Future<void> _cancelOsShownPushNotification(String convoId) async {
+    final bare = convoId.startsWith('req:') ? convoId.substring(4) : convoId;
+    try {
+      await _localNotifications.cancel(0, tag: convoId);
+      if (bare != convoId) await _localNotifications.cancel(0, tag: bare);
     } catch (_) {}
   }
 
@@ -8564,7 +10197,9 @@ class AppController {
     if (notificationPresentation.showText &&
         previewText != null &&
         previewText.trim().isNotEmpty) {
-      final t = previewText.trim();
+      // Без разметки, спойлер закрыт (29.11.2026): в баннер шли `**`,
+      // `[текст](адрес)` и содержимое `||спойлера||`.
+      final t = chatPlainPreview(previewText);
       notifBody = t.length > 100 ? '${t.substring(0, 100)}...' : t;
     }
 
@@ -8607,14 +10242,38 @@ class AppController {
       prefs: prefs,
       inChat: isActiveConvo,
     );
-    final suppressSystemNotificationForRecentPushWake = !_appInForeground
+    // 🔴 27.11.2026 (владелец: «уведомления тонкие — без фото, имени и
+    // текста»). Фоновый разбор после пуша — это НЕ открытое приложение, хотя
+    // флаг у нового контроллера по умолчанию «на переднем плане»: раньше он
+    // шёл по ветке открытого приложения и молчал, оставляя только «тонкое»
+    // уведомление системы. Флаг меняется только здесь, для показа: доставка,
+    // отметки и NACK его не видят.
+    // Только Android: на iPhone показом в фоне управляет APNs, там всё как
+    // было.
+    final appInForegroundForNotif =
+        _appInForeground && !(_backgroundInboundMode && Platform.isAndroid);
+    var suppressSystemNotificationForRecentPushWake = !appInForegroundForNotif
         ? await _shouldSuppressSystemNotificationForRecentPushWake(
             sourceMessageId: srcMsgId,
             nowMs: nowMs,
           )
         : false;
+    // Android: система уже показала этот пуш сама («тонкое») — заменяем его
+    // полным в том же месте и БЕЗ второго звука. Пуш только с данными (без
+    // показа: «без звука», тишина, уже показано) — как раньше, молчим.
+    var replaceOsAlert = false;
+    if (suppressSystemNotificationForRecentPushWake &&
+        Platform.isAndroid &&
+        srcMsgId != null &&
+        await PushWakeService.recentMessageWakeOsAlerted(
+          srcMsgId,
+          prefs: prefs,
+        )) {
+      suppressSystemNotificationForRecentPushWake = false;
+      replaceOsAlert = true;
+    }
     final delivery = decideIncomingNotificationChannelsForTesting(
-      appInForeground: _appInForeground,
+      appInForeground: appInForegroundForNotif,
       isActiveConvo: isActiveConvo,
       foregroundNotificationUxEnabled: _foregroundNotificationUxEnabled,
       playSound: playSound,
@@ -8717,12 +10376,18 @@ class AppController {
       });
     }
     if (shouldSystemNotification) {
+      if (replaceOsAlert) {
+        DiagLog.event('notif', 'replace_os_alert', {
+          'convo': DiagLog.pfx(cid),
+          'bg': _backgroundInboundMode,
+        });
+      }
       await _showSystemNotification(
         convoId: cid,
         title: notifTitle,
         body: notifBody,
-        playSound: playSound,
-        vibrate: vibrate,
+        playSound: replaceOsAlert ? false : playSound,
+        vibrate: replaceOsAlert ? false : vibrate,
         avatarPath: avatarPath,
       );
     }
@@ -9457,6 +11122,17 @@ class AppController {
   /// Resolved display name of the current typing member for [convoId], or null.
   /// Reuses the existing contact/room name resolution. Best-effort; returns the
   /// raw profile id only when no friendlier name is known.
+  /// Имена тех, кто «пишет» в комнате, уже прочитанные из базы: строка
+  /// «Имя Пишет» не начинается с голого «Пишет» (04.12.2026).
+  final Map<String, String> _typingNameByProfile = <String, String>{};
+
+  /// Мгновенно: имя того, кто сейчас пишет в [convoId], если уже известно.
+  String? conversationTypingDisplayNameCached(String convoId) {
+    final pid = conversationTypingProfileId(convoId);
+    if (pid == null || pid.isEmpty) return null;
+    return _typingNameByProfile[pid];
+  }
+
   Future<String?> conversationTypingDisplayName(String convoId) async {
     final pid = conversationTypingProfileId(convoId);
     if (pid == null || pid.isEmpty) return null;
@@ -9470,6 +11146,7 @@ class AppController {
         metaRow: meta,
       );
       if (resolved != null && resolved.trim().isNotEmpty) {
+        _typingNameByProfile[pid] = resolved.trim();
         return resolved.trim();
       }
     } catch (_) {
@@ -9611,6 +11288,9 @@ class AppController {
   String? get startupWarning => _startupWarning;
 
   ServiceHealthStatus? _keysHealthStatus;
+
+  /// ТЗ PERF Э4: когда keys и relay последний раз оба ответили «здоров».
+  int _lastHealthyCheckAtMs = 0;
   ServiceHealthStatus? get keysHealthStatus => _keysHealthStatus;
 
   ServiceHealthStatus? _relayHealthStatus;
@@ -10945,7 +12625,14 @@ class AppController {
       await _applyCallFlags(repo);
       _applyDisappearingFlags(repo);
       if (repo.privacyFlagsResolved) _privacyFlags = repo.privacyFlags;
-      if (repo.mediaFlagsResolved) _mediaFlags = repo.mediaFlags;
+      if (repo.mediaFlagsResolved) _applyMediaFlags(repo.mediaFlags);
+      if (repo.client2FlagsResolved) _applyClient2Flags(repo.client2Flags);
+      if (repo.client3FlagsResolved) {
+        _applyClient3Flags(repo.client3Flags, resolved: true);
+      }
+      if (repo.heal1FlagsResolved) _applyHeal1Flags(repo.heal1Flags);
+      if (repo.perf1FlagsResolved) _perf1Flags = repo.perf1Flags;
+      if (repo.calls2FlagsResolved) _applyCalls2Flags(repo.calls2Flags);
       if (repo.stickerFlagsResolved) _stickerFlags = repo.stickerFlags;
       if (repo.prekeyFlagsResolved) _prekeyFlags = repo.prekeyFlags;
       if (repo.serverAuthFlagsResolved) {
@@ -10988,20 +12675,13 @@ class AppController {
     final selfDid = (_deviceId ?? '').trim();
     if (db == null || selfDid.isEmpty) return;
     try {
-      final rows = await db.inboxQuarantineListAll();
-      var removed = 0;
-      for (final row in rows) {
-        final sender = ((row['sender_device_id'] as String?) ?? '').trim();
-        if (sender.isEmpty || sender != selfDid) continue;
-        final msgId = ((row['msg_id'] as String?) ?? '').trim();
-        if (msgId.isEmpty) continue;
-        if (await db.inboxQuarantineDelete(msgId)) removed++;
-      }
+      // Т1.1 (27.11.2026): одним запросом по отправителю — прежний проход
+      // смотрел только 500 старейших строк, свои за ними оставались.
+      final removed = await db.inboxQuarantineDeleteBySender(selfDid);
       // Лог БЕЗУСЛОВНЫЙ: «ничего не удалено» и «уборка не отработала вовсе»
       // обязаны выглядеть по-разному.
       DiagLog.event('inbox', 'self_quarantine_purge', {
         'removed': removed,
-        'scanned': rows.length,
         'self_dev': DiagLog.pfx(selfDid),
       });
     } catch (_) {
@@ -11344,7 +13024,14 @@ class AppController {
       await _applyCallFlags(repo);
       _applyDisappearingFlags(repo);
       if (repo.privacyFlagsResolved) _privacyFlags = repo.privacyFlags;
-      if (repo.mediaFlagsResolved) _mediaFlags = repo.mediaFlags;
+      if (repo.mediaFlagsResolved) _applyMediaFlags(repo.mediaFlags);
+      if (repo.client2FlagsResolved) _applyClient2Flags(repo.client2Flags);
+      if (repo.client3FlagsResolved) {
+        _applyClient3Flags(repo.client3Flags, resolved: true);
+      }
+      if (repo.heal1FlagsResolved) _applyHeal1Flags(repo.heal1Flags);
+      if (repo.perf1FlagsResolved) _perf1Flags = repo.perf1Flags;
+      if (repo.calls2FlagsResolved) _applyCalls2Flags(repo.calls2Flags);
       if (repo.stickerFlagsResolved) _stickerFlags = repo.stickerFlags;
       if (repo.prekeyFlagsResolved) _prekeyFlags = repo.prekeyFlags;
       if (repo.serverAuthFlagsResolved) {
@@ -11967,6 +13654,7 @@ class AppController {
       // Только перерисовка: экран чата решает по этому признаку, показывать
       // «Загружаем сообщения…» или «переписки нет».
       onFirstDrainCompleted: () {
+        _healGateMarkDrained();
         if (!_changed.isClosed) _changed.add(null);
       },
       onServerError: (code, message) {
@@ -11978,6 +13666,8 @@ class AppController {
     );
     relay.readyAtMsProvider = () => _startupReadyAtMs;
     _relay = relay;
+    relay.forceInboxSingleFlight = _client2On(Client2Feature.wakeSingleFlight);
+    _configureRelayInboxCatchUp(relay);
     relay.onUnknownDevice = _onRelaySaysUnknownDevice;
     relay.onBadSignature = _onRelaySaysBadSignature;
     relay.onDeviceAccepted = _onRelayAcceptedOwnDevice;
@@ -12143,14 +13833,32 @@ class AppController {
     return true;
   }
 
+  /// 🔴 QR ПК — ССЫЛКА (02.12.2026, владелец: «нет возможности
+  /// просканировать QR»). Раньше в коде был голый текст `type=…\n…`: его
+  /// понимал ТОЛЬКО сканер «Настройки → Устройства», а камера телефона и
+  /// сканер в «Контактах» отвечали «нет Secretly ID» или не делали ничего.
+  /// Теперь `https://links.secretlyapp.com/link-device#v=1&type=…`:
+  /// - камера телефона открывает приложение на подтверждении;
+  /// - всё после `#` до сервера не доходит (как у QR профиля);
+  /// - старые телефоны читают его прежним разбором (`&` — разделитель, первая
+  ///   пара `…#v=1` им незнакома и пропускается), то есть совместимо.
+  /// Значения без `&`, переводов строки и пробелов: подпись устройства
+  /// кодируется (`Uri.encodeComponent`), новый разбор её раскодирует.
   String buildDesktopLinkQrPayload(DesktopLinkRequest request) {
+    return '$desktopLinkQrUrlPrefix#${desktopLinkQrFields(request).join('&')}';
+  }
+
+  /// Поля QR привязки (без адреса) — общий источник для ссылки и тестов.
+  @visibleForTesting
+  List<String> desktopLinkQrFields(DesktopLinkRequest request) {
     return [
+      'v=1',
       'type=$desktopLinkQrType',
       'request_id=${request.requestId}',
       'target_profile_id=${request.targetProfileId}',
       'target_device_id=${request.targetDeviceId}',
       'request_nonce=${request.requestNonce}',
-      'device_label=${request.deviceLabel}',
+      'device_label=${Uri.encodeComponent(request.deviceLabel)}',
       'issued_at_ms=${request.createdAtMs}',
       'expires_at_ms=${request.expiresAtMs}',
       'keys_base_url=$keysBaseUrl',
@@ -12158,7 +13866,7 @@ class AppController {
       // A (26.09.2026): старые телефоны неизвестное поле пропускают.
       if (request.identityKeyB64.isNotEmpty)
         'identity_key=${request.identityKeyB64}',
-    ].join('\n');
+    ];
   }
 
   Future<bool> _setDesktopLinkRequestStatus(
@@ -13730,6 +15438,16 @@ class AppController {
   }
 
   Future<int> _flushPendingReceiptsBestEffort() async {
+    // 🔴 28.11.2026 (Э0 п. 2): в фоне — никогда, кто бы ни позвал. Слив
+    // шифрует отчёты записью храповика, а фон их не отправит и может быть
+    // оборван на любом шаге (Н-3: путь комнат обходил защиту личных). Строки
+    // остаются в таблице — их отправит основной изолят.
+    if (_backgroundInboundMode) {
+      DiagLog.event('receipt', 'flush_deferred_background', const {
+        'site': 'flush',
+      });
+      return 0;
+    }
     if (_pendingReceiptFlushInFlight) {
       _pendingReceiptFlushQueued = true;
       return 0;
@@ -13847,11 +15565,22 @@ class AppController {
         // непрочитанный провод. Рассылка ещё на восемь устройств заставляла
         // каждое из них сбросить здоровую сессию, прежде чем выяснить, что
         // посылка не его. Неизвестен отправитель — прежняя рассылка.
-        final nackOnlyToSender =
-            _nackV2Active &&
-            targetDeviceIds.isNotEmpty &&
+        // 🔴 Н-9 (28.11.2026, журнал 779): адресно — ВСЕГДА, а не только при
+        // NACK v2. Веер уносил заявку другим устройствам собеседника, и
+        // получатель без v2 (письма у него нет → `unknownWire`) сбрасывал
+        // здоровую сессию. Отправитель неизвестен — заявку убрать: просить
+        // повтор не у кого.
+        final isNackRecord =
             MessageReceiptState.normalize(record.status) ==
-                MessageReceiptState.nackUndecryptable;
+            MessageReceiptState.nackUndecryptable;
+        if (isNackRecord && targetDeviceIds.isEmpty) {
+          dropOwnOnly.add(record);
+          DiagLog.event('receipt', 'nack_drop_no_sender', {
+            'msg': DiagLog.pfx(record.payloadEventId),
+          });
+          continue;
+        }
+        final nackOnlyToSender = isNackRecord;
         for (final d
             in currentDevicesByProfileId[peerProfileId] ?? const <String>[]) {
           if (nackOnlyToSender) break;
@@ -13993,11 +15722,30 @@ class AppController {
             retryAtMs: DateTime.now().millisecondsSinceEpoch + waitMs,
             failures: failures,
           );
+          final failReason = _classifyShortReason(error);
           DiagLog.event('receipt', 'queue_fail', {
             'peer': DiagLog.pfx(peerProfileId),
             'to_dev': DiagLog.pfx(peerDeviceId),
-            'reason': _classifyShortReason(error),
+            'reason': failReason,
           });
+          // Н-9: у устройства-отправителя нет набора ключей — его больше нет,
+          // заявку «перешли заново» слать некому (раньше висела неделю).
+          if (failReason == 'not_found') {
+            final deadNacks = records
+                .where(
+                  (r) =>
+                      MessageReceiptState.normalize(r.status) ==
+                      MessageReceiptState.nackUndecryptable,
+                )
+                .toList(growable: false);
+            if (deadNacks.isNotEmpty) {
+              await db.pendingReceiptDeleteRecords(deadNacks);
+              DiagLog.event('receipt', 'nack_drop_dead_sender', {
+                'to_dev': DiagLog.pfx(peerDeviceId),
+                'count': deadNacks.length,
+              });
+            }
+          }
           // Не шифруется неделю — адресата уже нет; строки не держать вечно.
           final stale = records.where(isStale).toList(growable: false);
           if (stale.isNotEmpty) {
@@ -14018,6 +15766,185 @@ class AppController {
         unawaited(_flushPendingReceiptsBestEffort());
       }
     }
+  }
+
+  /// Э1 (28.11.2026, docs/TZ_DELIVERED_WHEN_CLOSED_2026-11-28.md): «доставлено»
+  /// из фонового разбора — шифрует и ставит в исходящие, отправляет вызывающий.
+  ///
+  /// Узкое подмножество [_flushPendingReceiptsBestEffort], а не он сам:
+  ///  * только `delivered` личных чатов — NACK, «прочитано» и комнаты ждут
+  ///    приложения, как раньше;
+  ///  * адресат — только по локальным данным: без запроса к серверу ключей
+  ///    (профиль по устройству не ищется, нет его — строка ждёт приложения);
+  ///  * только устройства, с которыми УЖЕ есть сессия (Н-6): без рукопожатия и
+  ///    без чужого набора ключей из фона;
+  ///  * не больше [maxBatches] конвертов за проход; [shouldStop] проверяется
+  ///    перед каждым шифрованием (аренда, бюджет прохода, ожившее приложение).
+  /// Зовётся только под арендой храповика и только при атомарной записи сессии
+  /// (`RatchetSessionManagerV3.casPersistEnabled`). Любой сбой — строка остаётся
+  /// в `pending_receipts`, её отправит приложение.
+  Future<List<BackgroundQueuedReceipt>> queueDeliveredReceiptsFromBackground({
+    required Future<bool> Function() shouldStop,
+    int maxBatches = 8,
+  }) async {
+    final queued = <BackgroundQueuedReceipt>[];
+    final db = _db;
+    final did = (_deviceId ?? '').trim();
+    final ratchet = _ratchetV3;
+    if (!_backgroundInboundMode ||
+        db == null ||
+        did.isEmpty ||
+        ratchet == null ||
+        !RatchetSessionManagerV3.casPersistEnabled) {
+      return queued;
+    }
+    final pending = await db.pendingReceiptList(limit: 256);
+    if (pending.isEmpty) return queued;
+
+    final grouped = <String, List<PendingReceiptRecord>>{};
+    final groupedProfileIds = <String, String>{};
+    final groupedDeviceIds = <String, String>{};
+    final groupedConvoIds = <String, String>{};
+    final devicesByProfileId = <String, List<String>>{};
+    final hasSession = <String, bool>{};
+    Future<bool> sessionExists(String deviceId) async =>
+        hasSession[deviceId] ??= await db.sessionV3Get(deviceId) != null;
+    var waiting = 0;
+
+    for (final record in pending) {
+      if (MessageReceiptState.normalize(record.status) !=
+          MessageReceiptState.delivered) {
+        continue;
+      }
+      final convoId = (record.convoId ?? '').trim();
+      if (convoId.isEmpty ||
+          convoId.startsWith('group:') ||
+          convoId.startsWith('dev:')) {
+        waiting += 1;
+        continue;
+      }
+      var peerProfileId = (record.peerProfileId ?? '').trim();
+      if (peerProfileId.isEmpty || peerProfileId.startsWith('dev:')) {
+        // Как FIX-C3 у приложения: личный чат называется профилем собеседника.
+        peerProfileId = convoId;
+      }
+      final peerDeviceId = record.peerDeviceId.trim();
+      if (_isDemoConvoId(peerProfileId) || peerDeviceId.startsWith('demo')) {
+        continue; // уберёт приложение, как сейчас
+      }
+      final devices = devicesByProfileId[peerProfileId] ??= await () async {
+        try {
+          final rows = await db.contactDevicesList(peerProfileId);
+          return rows
+              .map((r) => ((r['device_id'] as String?) ?? '').trim())
+              .where((d) => d.isNotEmpty)
+              .toList(growable: false);
+        } catch (_) {
+          return const <String>[];
+        }
+      }();
+      // Те же адресаты, что у приложения (устройство-отправитель и живые
+      // устройства собеседника, до восьми), но только с готовой сессией.
+      final targets = <String>[];
+      final candidates = <String>[
+        if (peerDeviceId.isNotEmpty) peerDeviceId,
+        ...devices,
+      ];
+      for (final d in candidates) {
+        if (targets.length >= 8) break;
+        if (isOwnDeviceId(d) || targets.contains(d)) continue;
+        if (await sessionExists(d)) targets.add(d);
+      }
+      if (targets.isEmpty) {
+        waiting += 1;
+        continue;
+      }
+      for (final targetDeviceId in targets) {
+        final batchKey = '$peerProfileId\n$targetDeviceId';
+        grouped.putIfAbsent(batchKey, () => <PendingReceiptRecord>[]).add(record);
+        groupedProfileIds[batchKey] = peerProfileId;
+        groupedDeviceIds[batchKey] = targetDeviceId;
+        groupedConvoIds.putIfAbsent(batchKey, () => convoId);
+      }
+    }
+
+    var batches = 0;
+    var failed = 0;
+    for (final entry in grouped.entries) {
+      if (batches >= maxBatches) break;
+      if (await shouldStop()) break;
+      final peerProfileId = groupedProfileIds[entry.key]!;
+      final peerDeviceId = groupedDeviceIds[entry.key]!;
+      // Как у приложения: строка уходит КАЖДОМУ устройству-адресату, а из
+      // таблицы её убирает первый же конверт (Н-7).
+      final records = entry.value;
+      if (records.isEmpty) continue;
+      // Сессию мог убрать разбор этого же прохода — тогда ждём приложения.
+      if (await db.sessionV3Get(peerDeviceId) == null) {
+        waiting += records.length;
+        continue;
+      }
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final payload = E2ePayloadV1(
+        senderDeviceId: did,
+        caps: E2ePayloadV1.ownCaps,
+        createdAtMs: now,
+        events: [
+          for (final r in records)
+            ReceiptEventV1(
+              eventId: _uuid.v4(),
+              refEventId: r.payloadEventId,
+              status: r.status,
+            ),
+        ],
+      );
+      try {
+        final wire = await _encryptToPeerSerialized(
+          ratchet: ratchet,
+          selfDeviceId: did,
+          peerProfileId: peerProfileId,
+          peerDeviceId: peerDeviceId,
+          plaintext: Uint8List.fromList(payload.encode()),
+        );
+        final msgId = _uuid.v4();
+        final ciphertextB64 = base64Encode(wire);
+        const ttlSeconds = 24 * 60 * 60;
+        await db.pendingReceiptQueueOutbox(
+          msgId: msgId,
+          toDeviceId: peerDeviceId,
+          ciphertextB64: ciphertextB64,
+          ttlSeconds: ttlSeconds,
+          nextRetryAtMs: now,
+          createdAtMs: now,
+          pendingReceipts: records,
+          convoId: groupedConvoIds[entry.key],
+        );
+        batches += 1;
+        queued.add(
+          BackgroundQueuedReceipt(
+            msgId: msgId,
+            toDeviceId: peerDeviceId,
+            ciphertextB64: ciphertextB64,
+            ttlSeconds: ttlSeconds,
+            records: records,
+          ),
+        );
+      } catch (error) {
+        // В т. ч. SessionCasConflictException после повторов — строка в таблице.
+        failed += 1;
+        DiagLog.event('receipt', 'bg_queue_fail', {
+          'to_dev': DiagLog.pfx(peerDeviceId),
+          'reason': _classifyShortReason(error),
+        });
+      }
+    }
+    DiagLog.event('receipt', 'bg_queued', {
+      'envelopes': queued.length,
+      'receipts': queued.fold<int>(0, (n, q) => n + q.records.length),
+      'waiting': waiting,
+      'failed': failed,
+    });
+    return queued;
   }
 
   Future<String> identityFingerprint() async {
@@ -16193,6 +18120,10 @@ class AppController {
     _startupLastMarkUs = 0;
     _startupTrace.clear();
     DiagLog.event('startup', 'begin', const <String, Object?>{});
+    // Э0 (28.11.2026): выключатели `client3` до первого ответа конфигурации —
+    // доли 0 (в проверочной сборке — всё включено).
+    _applyClient3Flags(_client3Flags);
+    _applyHeal1Flags(_heal1Flags);
     final prefs = await SharedPreferences.getInstance();
     _prefs = prefs;
     _startupMark('prefs');
@@ -16929,6 +18860,16 @@ class AppController {
     // the user's, the sessions belong to the dead device.
     await _reconcileDbIdentityStamp();
     _startupMark('db_open');
+    // Э2 (28.11.2026): класс доступа пароля базы — объясняет, почему фон на
+    // заблокированном iPhone не открывает базу. Только имя класса.
+    if (Platform.isIOS && !_backgroundInboundMode) {
+      unawaited(
+        SecureSecrets.dbPassphraseAccessClassIos().then(
+          (c) => DiagLog.event('keychain', 'db_pass_class', {'class': c}),
+          onError: (Object _) {},
+        ),
+      );
+    }
 
     await _initContentCrypto();
     _startupMark('content_crypto');
@@ -16936,6 +18877,8 @@ class AppController {
     await _loadKnownOwnDeviceIdsFromDb();
     _startupMark('own_devices');
     unawaited(_purgeSelfQuarantine());
+    // Т2.5: заготовки, не ушедшие в прошлом запуске, — снова «не отправлено».
+    unawaited(_restoreDurableUploads());
     // 🔴 РАЗОВАЯ АМНИСТИЯ БЮДЖЕТУ ПЕРЕОТПРАВКИ (15.08.2026). Сообщения, чьи
     // попытки сгорели в яме 429, иначе не уйдут никогда: бюджет исчерпан за
     // кадры, которых реле не видело. Вдогонку — старт не ждёт.
@@ -17265,6 +19208,7 @@ class AppController {
           onConnectionChanged: (connected) =>
               _handleRelayConnectionChanged(relay, connected),
           onFirstDrainCompleted: () {
+            _healGateMarkDrained();
             if (!_changed.isClosed) _changed.add(null);
           },
           onServerError: (code, message) {
@@ -17276,6 +19220,10 @@ class AppController {
         );
         relay.readyAtMsProvider = () => _startupReadyAtMs;
         _relay = relay;
+        relay.forceInboxSingleFlight = _client2On(
+          Client2Feature.wakeSingleFlight,
+        );
+        _configureRelayInboxCatchUp(relay);
     relay.onUnknownDevice = _onRelaySaysUnknownDevice;
     relay.onBadSignature = _onRelaySaysBadSignature;
     relay.onDeviceAccepted = _onRelayAcceptedOwnDevice;
@@ -17393,6 +19341,20 @@ class AppController {
             unawaited(_recoverUnexpectedlyClosedDb('watchdog'));
             if (_watchdogRunning) return;
             _watchdogRunning = true;
+            // ТЗ PERF Э4 (04.12.2026): при здоровой связи keys и relay не
+            // опрашиваются каждые 3 с — раз в [kPerfHealthyCheckInterval].
+            // Сбой, предупреждение или неполная связь — как раньше, каждый
+            // тик. Серверы не меняются.
+            final healthNowMs = DateTime.now().millisecondsSinceEpoch;
+            final skipHealth =
+                kPerfHealthBackoff &&
+                _keysOnline &&
+                _relayOnline &&
+                _keysHealthFailStreak == 0 &&
+                _startupWarning == null &&
+                _keysHealthStatus?.isHealthy == true &&
+                healthNowMs - _lastHealthyCheckAtMs <
+                    kPerfHealthyCheckInterval.inMilliseconds;
             final keysOnlineBefore = _keysOnline;
             final relayOnlineBefore = _relayOnline;
             final startupWarningBefore = _startupWarning;
@@ -17412,9 +19374,11 @@ class AppController {
             try {
               bool keysOk;
               try {
-                final keysHealthStatus = await keys.healthStatus(
-                  clientProtocolVersion: clientProtocolVersion,
-                );
+                final keysHealthStatus = skipHealth
+                    ? _keysHealthStatus!
+                    : await keys.healthStatus(
+                        clientProtocolVersion: clientProtocolVersion,
+                      );
                 _keysHealthStatus = keysHealthStatus;
                 if (keysHealthStatus.isUnsupported) {
                   _keysOnline = false;
@@ -17505,11 +19469,21 @@ class AppController {
 
               var relayCompatibilityUnsupported = false;
               try {
-                final relayHealthStatus = await relay.healthStatus(
-                  clientProtocolVersion: clientProtocolVersion,
-                );
+                final lastRelayHealth = _relayHealthStatus;
+                final relayHealthStatus =
+                    skipHealth && lastRelayHealth != null
+                    ? lastRelayHealth
+                    : await relay.healthStatus(
+                        clientProtocolVersion: clientProtocolVersion,
+                      );
                 _relayHealthStatus = relayHealthStatus;
                 relayCompatibilityUnsupported = relayHealthStatus.isUnsupported;
+                if (!skipHealth &&
+                    keysOk &&
+                    relayHealthStatus.isHealthy &&
+                    !relayCompatibilityUnsupported) {
+                  _lastHealthyCheckAtMs = healthNowMs;
+                }
                 if (relayCompatibilityUnsupported) {
                   _relayOnline = false;
                   _startupWarning = _serviceCompatibilityWarning(
@@ -17822,6 +19796,7 @@ class AppController {
           title: _appL10n.favoritesTitle,
         ).catchError((_) => ''),
       );
+      unawaited(officialChat.refresh().catchError((_) {}));
     }
 
     _startupMark('transport');
@@ -18209,10 +20184,17 @@ class AppController {
       final pid = (it['profile_id'] as String?) ?? '';
       if (pid.isEmpty) continue;
       final dn = (it['display_name'] as String?)?.trim();
+      final hasName = dn != null && dn.isNotEmpty;
       await db.contactUpsert(
         profileId: pid,
-        displayName: (dn != null && dn.isNotEmpty) ? dn : null,
-        displayNameIsCustom: dn != null && dn.isNotEmpty,
+        displayName: hasName ? dn : null,
+        // 🔴 27.11.2026 (поле: собеседник видел «John», хотя ник давно
+        // ARKHANGEL). Раньше ЛЮБОЕ имя из копии становилось «заданным
+        // вручную», а такое имя ник с сервера больше не перекрывает. Теперь —
+        // как было у человека: ручное остаётся ручным, ник снова
+        // обновляется. Старая копия без признака — по-прежнему ручное, чтобы
+        // не стереть переименования, которые человек делал сам.
+        displayNameIsCustom: hasName && safeBackupContactNameIsCustom(it),
       );
       await db.convoEnsure1to1(peerProfileId: pid);
     }
@@ -18791,6 +20773,7 @@ class AppController {
             (c) => SafeBackupContactV1(
               profileId: c.profileId,
               displayName: c.displayName,
+              displayNameIsCustom: c.displayNameIsCustom,
             ),
           )
           .toList(growable: false),
@@ -20351,6 +22334,16 @@ class AppController {
     _changed.add(null);
   }
 
+  /// Мгновенно, если настройки уже прочитаны: переключатель «Звонки» не
+  /// показывает «включено» на кадр у тех, кому звонки запрещены (04.12.2026).
+  bool? isContactCallsAllowedSync(String profileId) {
+    final pid = profileId.trim();
+    if (pid.isEmpty) return false;
+    final prefs = _prefs;
+    if (prefs == null) return null;
+    return prefs.getBool(_contactCallAllowedPrefKey(pid)) ?? true;
+  }
+
   Future<bool> isContactCallsAllowed(String profileId) async {
     final pid = profileId.trim();
     if (pid.isEmpty) return false;
@@ -20381,6 +22374,9 @@ class AppController {
     required bool video,
     bool screenShare = false,
     String? callId,
+    // ТЗ звонков п. 2.7: время приглашения, общее со своим startedAtMs
+    // (по часам сервера). `null` — свежее время, как в 817.
+    int? createdAtMs,
   }) async {
     final pid = peerProfileId.trim();
     if (pid.isEmpty) return '';
@@ -20416,6 +22412,12 @@ class AppController {
       'fromProfileId': _profileId,
       'fromDisplayName': _myNickname.trim().isEmpty ? null : _myNickname.trim(),
     };
+    // ТЗ звонков п. 2.7: время, общее со своим startedAtMs (тоже ServerClock).
+    if (createdAtMs != null && createdAtMs > 0) {
+      payload['createdAtMs'] = createdAtMs;
+    }
+    final inviteCaps = localCallCaps();
+    if (inviteCaps.isNotEmpty) payload['caps'] = inviteCaps;
     callOpLog(
       'AppCtrl',
       'call_signal_prepare',
@@ -20443,16 +22445,21 @@ class AppController {
     // ПК: сигнал — только устройству собеседника в этом звонке (см.
     // `CallManager._peerTargets`). `null` — как было: всем устройствам.
     Set<String>? toDeviceIds,
+    // `busy` — отказ потому, что уже идёт другой звонок (30.11.2026).
+    // Выпущенные сборки поле не знают и читают как обычный отказ.
+    String? reason,
   }) async {
     final pid = peerProfileId.trim();
     final cid = callId.trim();
     if (pid.isEmpty || cid.isEmpty) return;
+    final declineReason = (reason ?? '').trim();
     final payload = <String, Object?>{
       'v': 1,
       'action': 'decline',
       'callId': cid,
       'callAttemptId': (callAttemptId ?? cid).trim(),
       'createdAtMs': ServerClock.instance.nowMs(),
+      if (declineReason.isNotEmpty) 'reason': declineReason,
     };
     await _sendCallSignalCommand(
       peerProfileId: pid,
@@ -20590,6 +22597,8 @@ class AppController {
       'sdp': cleanSdp,
       'createdAtMs': ServerClock.instance.nowMs(),
     };
+    final answerCaps = localCallCaps();
+    if (answerCaps.isNotEmpty) payload['caps'] = answerCaps;
     await _sendCallSignalCommand(
       peerProfileId: pid,
       payload: payload,
@@ -20646,6 +22655,78 @@ class AppController {
     );
   }
 
+  /// «Звонит» — устройство получателя показало входящий (ТЗ звонков п. 2.4).
+  /// Шлётся только звонящему, объявившему `ringing` в `caps`.
+  Future<void> sendCallRinging({
+    required String peerProfileId,
+    required String callId,
+    String? callAttemptId,
+    Set<String>? toDeviceIds,
+  }) async {
+    final pid = peerProfileId.trim();
+    final cid = callId.trim();
+    if (pid.isEmpty || cid.isEmpty) return;
+    final payload = <String, Object?>{
+      'v': 1,
+      'action': 'ringing',
+      'callId': cid,
+      'callAttemptId': (callAttemptId ?? cid).trim(),
+      'createdAtMs': ServerClock.instance.nowMs(),
+    };
+    final ringingCaps = localCallCaps();
+    if (ringingCaps.isNotEmpty) payload['caps'] = ringingCaps;
+    await _sendCallSignalCommand(
+      peerProfileId: pid,
+      payload: payload,
+      exactTargetDeviceIds: toDeviceIds,
+      deliveryPolicyOverride: CallSignalDeliveryPolicy.forAction('ringing'),
+    );
+  }
+
+  /// Пачка ICE-кандидатов одним сигналом (ТЗ звонков п. 2.6). Шлётся только
+  /// собеседнику, объявившему `ice_batch` в `caps`.
+  Future<void> sendCallIceBatch({
+    required String peerProfileId,
+    required String callId,
+    required List<Map<String, Object?>> candidates,
+    String? callAttemptId,
+    bool recovery = false,
+    Set<String>? toDeviceIds,
+  }) async {
+    final pid = peerProfileId.trim();
+    final cid = callId.trim();
+    if (pid.isEmpty || cid.isEmpty || candidates.isEmpty) return;
+    final signalId = _uuid.v4();
+    final createdAtMs = DateTime.now().millisecondsSinceEpoch;
+    final payload = <String, Object?>{
+      'v': 1,
+      'action': 'ice_batch',
+      'callId': cid,
+      'callAttemptId': (callAttemptId ?? cid).trim(),
+      'signalId': signalId,
+      'candidates': candidates,
+      'createdAtMs': createdAtMs,
+    };
+    await _sendCallSignalCommand(
+      peerProfileId: pid,
+      payload: payload,
+      exactTargetDeviceIds: toDeviceIds,
+      deliveryPolicyOverride: CallSignalDeliveryPolicy.forAction(
+        'ice_batch',
+        recovery: recovery,
+      ),
+      transportMetaJsonOverride:
+          CallSignalDeliveryPolicy.buildTransportMetaJson(
+            action: 'ice_batch',
+            callId: cid,
+            callAttemptId: (callAttemptId ?? cid).trim(),
+            signalId: signalId,
+            createdAtMs: createdAtMs,
+            deliveryMode: recovery ? 'recovery' : 'normal',
+          ),
+    );
+  }
+
   Future<void> sendCallNeedOffer({
     required String peerProfileId,
     required String callId,
@@ -20692,6 +22773,15 @@ class AppController {
     }
   }
 
+  /// Последний прочитанный снимок созвона по комнате: значок и строка
+  /// «идёт созвон» с первого кадра, а не «созвона нет» на мгновение
+  /// (04.12.2026). Свежий снимок всё равно читается из базы.
+  final Map<String, CachedRoomCall> _roomCallMemo = <String, CachedRoomCall>{};
+
+  /// Мгновенно: последний известный созвон комнаты [roomId] (или null).
+  CachedRoomCall? cachedRoomCallSync(String roomId) =>
+      _roomCallMemo[roomId.trim()];
+
   Future<CachedRoomCall?> getCachedRoomCall(String roomId) async {
     final db = _db;
     final cleanedRoomId = roomId.trim();
@@ -20700,9 +22790,12 @@ class AppController {
     }
     final record = await db.roomCallSnapshotGet(cleanedRoomId);
     if (record == null) {
+      _roomCallMemo.remove(cleanedRoomId);
       return null;
     }
-    return _cachedRoomCallFromRecord(record);
+    final call = _cachedRoomCallFromRecord(record);
+    _roomCallMemo[cleanedRoomId] = call;
+    return call;
   }
 
   Future<List<CachedRoomCall>> listCachedActiveRoomCalls({
@@ -21066,6 +23159,22 @@ class AppController {
   /// идёт по снимку реле, как раньше).
   RoomCallCaptureIntent? roomCallCaptureIntent(String roomId) =>
       _roomCallCaptureIntents[roomId.trim()];
+
+  /// ТЗ звонков п. 3.1: созвон восстановлен после холодного старта — желание
+  /// «микрофон и камера выключены», чтобы снимок реле их не включил.
+  void noteRoomCallRestoredMuted({
+    required String roomId,
+    required String callId,
+  }) {
+    final id = roomId.trim();
+    if (id.isEmpty) return;
+    _roomCallCaptureIntents[id] = RoomCallCaptureIntent.fromJoin(
+      muted: true,
+      deafened: false,
+      videoEnabled: false,
+      screenShareEnabled: false,
+    ).withCallId(callId);
+  }
 
   /// Контракт созвона [callId] комнаты [roomId], если он известен.
   String? roomCallMediaContract(String roomId, String callId) {
@@ -24054,7 +26163,28 @@ class AppController {
     final pid = profileId.trim();
     if (db == null || pid.isEmpty) return null;
     final meta = await db.profileMetaGet(pid);
-    return _trimmedMetaString(meta, 'bio');
+    final bio = _trimmedMetaString(meta, 'bio');
+    _profileBioMemo[pid] = bio;
+    return bio;
+  }
+
+  /// Описание профиля — последнее прочитанное: профиль собеседника рисует
+  /// его с первого кадра (04.12.2026). Чат подгружает его заранее
+  /// ([warmPeerProfile]). Знак «проверен» сюда НЕ кладётся: он про
+  /// безопасность и показывается только после свежей проверки.
+  final Map<String, String?> _profileBioMemo = <String, String?>{};
+
+  /// Мгновенно: известное описание (null — нет или ещё не читали).
+  String? cachedProfileBioSync(String profileId) =>
+      _profileBioMemo[profileId.trim()];
+
+  /// Подгрузить заранее то, что показывает профиль собеседника.
+  Future<void> warmPeerProfile(String profileId) async {
+    final pid = profileId.trim();
+    if (pid.isEmpty) return;
+    try {
+      await cachedProfileBio(pid);
+    } catch (_) {}
   }
 
   /// Своё фото на устройстве, которое СВОЕГО ФАЙЛА ИМЕТЬ НЕ МОЖЕТ.
@@ -24590,6 +26720,15 @@ class AppController {
       sourcePaths.add(localPath);
     }
 
+    String? avatarCacheDirPath;
+    if (sourcePaths.isNotEmpty && kAvatarPublishCache) {
+      try {
+        avatarCacheDirPath = (await getApplicationCacheDirectory()).path;
+      } catch (_) {
+        avatarCacheDirPath = null;
+      }
+    }
+
     for (final sourcePath in sourcePaths) {
       try {
         final bytes = await File(sourcePath).readAsBytes();
@@ -24599,7 +26738,7 @@ class AppController {
         // transport-specific and may be lossy.
         final publishBytes = await compute(
           _encodeProfileMetaAvatarPngOnWorker,
-          bytes,
+          (bytes, avatarCacheDirPath),
         );
         if (publishBytes == null || publishBytes.isEmpty) {
           continue;
@@ -24628,7 +26767,7 @@ class AppController {
         try {
           final legacyBytes = await compute(
             _encodeProfileMetaAvatarPngLegacyOnWorker,
-            avatarSourceBytes,
+            (avatarSourceBytes, avatarCacheDirPath),
           );
           if (legacyBytes != null && legacyBytes.isNotEmpty) {
             avatarCandidates.add(base64Encode(legacyBytes));
@@ -32052,6 +34191,8 @@ class AppController {
     int? scheduledAtMs,
     String? topicId,
     LinkPreviewV1? linkPreview,
+    // 29.11.2026, мгновенный пузырь: id, заведённый экраном. Нет — новый.
+    String? payloadEventId,
   }) async {
     // Список тем — раньше сообщения в тему (см. [shouldResendRoomTopics]).
     unawaited(_maybeResendRoomTopics(groupId, topicId));
@@ -32098,6 +34239,7 @@ class AppController {
       mentions: mentions,
       topicId: topicId,
       linkPreview: outgoingPreview,
+      payloadEventId: payloadEventId,
     );
   }
 
@@ -32128,6 +34270,7 @@ class AppController {
     String? topicId,
     LinkPreviewV1? linkPreview,
   }) async {
+    const String? payloadEventId = null;
     final db = _db;
     final did = _deviceId;
     final crypto = _crypto;
@@ -32141,7 +34284,7 @@ class AppController {
       title: groupTitle.isEmpty ? 'Group' : groupTitle,
     );
 
-    final msgEventId = _uuid.v4();
+    final msgEventId = payloadEventId ?? _uuid.v4();
     final now = DateTime.now().millisecondsSinceEpoch;
     final normalizedTopicId = (topicId ?? '').trim().isEmpty ? null : topicId;
     // Исчезающие (ТЗ 22.10.2026): провод уходит на реле сейчас, поэтому срок
@@ -32316,6 +34459,8 @@ class AppController {
     // закреплять, 21.11.2026): «писать запрещено» и медленный режим к ней
     // не относятся.
     RoomAction gateAction = RoomAction.sendText,
+    // 29.11.2026, мгновенный пузырь: id, заведённый экраном. Нет — новый.
+    String? payloadEventId,
   }) async {
     final db = _db;
     final did = _deviceId;
@@ -32334,7 +34479,7 @@ class AppController {
       title: groupTitle.isEmpty ? 'Group' : groupTitle,
     );
 
-    final msgEventId = _uuid.v4();
+    final msgEventId = payloadEventId ?? _uuid.v4();
     RelayRoomMessageAdmissionResult? admission;
     if (_useAuthoritativeRoomRelay) {
       admission = await _admitAuthoritativeRoomMessage(
@@ -33246,6 +35391,98 @@ class AppController {
 
   /// Есть ли сообщение в переписке на этом устройстве (Д-1): по
   /// логическому id, а для строк без него — по id строки.
+  /// Время события [eventId] (логический id или id строки) в переписке.
+  Future<int?> chatEventCreatedAtMs({
+    required String convoId,
+    required String eventId,
+  }) async {
+    final db = _db;
+    final id = eventId.trim();
+    if (db == null || id.isEmpty) return null;
+    try {
+      final effective = await _canonicalChatConvoIdForLoad(convoId);
+      final at = await db.payloadEventCreatedAtMs(
+        convoId: effective,
+        payloadEventId: id,
+      );
+      if (at != null) return at;
+      final row = await db.eventGet(id);
+      if (row != null && (row['convo_id'] as String?) == effective) {
+        return (row['created_at_ms'] as num?)?.toInt();
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Время [newer]-го события новее [afterMs]; `null` — новее меньше.
+  Future<int?> chatNewerBoundMs({
+    required String convoId,
+    required int afterMs,
+    required int newer,
+  }) async {
+    final db = _db;
+    if (db == null) return null;
+    try {
+      final effective = await _canonicalChatConvoIdForLoad(convoId);
+      return await db.createdAtOfNthNewer(
+        convoId: effective,
+        afterMs: afterMs,
+        n: newer,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Сколько событий новее [afterMs].
+  Future<int> chatEventsNewerCount({
+    required String convoId,
+    required int afterMs,
+  }) async {
+    final db = _db;
+    if (db == null) return 0;
+    try {
+      final effective = await _canonicalChatConvoIdForLoad(convoId);
+      return await db.countEventsAtOrAfter(
+        convoId: effective,
+        createdAtMs: afterMs + 1,
+      );
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Сколько строк окна ленты нужно, чтобы в нём было событие [eventId]
+  /// (логический id или id строки) — 29.11.2026, переход к закреплённому за
+  /// один шаг. `null` — не нашли или не смогли посчитать.
+  Future<int?> chatEventWindowNeeded({
+    required String convoId,
+    required String eventId,
+  }) async {
+    final db = _db;
+    final id = eventId.trim();
+    if (db == null || id.isEmpty) return null;
+    try {
+      final effective = await _canonicalChatConvoIdForLoad(convoId);
+      var at = await db.payloadEventCreatedAtMs(
+        convoId: effective,
+        payloadEventId: id,
+      );
+      if (at == null) {
+        final row = await db.eventGet(id);
+        if (row != null && (row['convo_id'] as String?) == effective) {
+          at = (row['created_at_ms'] as num?)?.toInt();
+        }
+      }
+      if (at == null) return null;
+      return await db.countEventsAtOrAfter(convoId: effective, createdAtMs: at);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<bool> chatEventExists({
     required String convoId,
     required String eventId,
@@ -34500,6 +36737,9 @@ class AppController {
   }
 
   Future<String> sendGroupAttachmentFile({
+    /// Т2.5: номер сообщения, выданный заранее (заготовка хранится с ним в
+    /// базе — после перезапуска видно, записано ли сообщение). `null` — новый.
+    String? presetEventId,
     AttachmentEventFlags flags = AttachmentEventFlags.none,
     required String groupId,
     required String filePath,
@@ -34728,7 +36968,7 @@ class AppController {
       createdAtMs: now,
     );
 
-    final msgEventId = _uuid.v4();
+    final msgEventId = presetEventId ?? _uuid.v4();
     RelayRoomMessageAdmissionResult? admission;
     if (_useAuthoritativeRoomRelay) {
       admission = await _admitAuthoritativeRoomMessage(
@@ -34794,7 +37034,6 @@ class AppController {
       blobId: uploaded.blobId,
       mime: uploaded.mime,
     );
-    _attachmentLocalInsertSeq++; // О2: сообщение уже в истории
     await db.insertEvent(
       eventId: localEventId,
       convoId: groupId,
@@ -35068,6 +37307,8 @@ class AppController {
     required String convoId,
     required bool pinned,
   }) async {
+    // Официальный чат «Secretly» не строка `conversations`: менять нечего.
+    if (isOfficialConvoId(convoId)) return;
     final db = _db;
     if (db == null) return;
     await db.convoSetPinned(convoId: convoId, pinned: pinned);
@@ -35079,6 +37320,8 @@ class AppController {
     required String convoId,
     required bool muted,
   }) async {
+    // Официальный чат «Secretly» не строка `conversations`: менять нечего.
+    if (isOfficialConvoId(convoId)) return;
     final db = _db;
     if (db == null) return;
     await db.convoSetMuted(convoId: convoId, muted: muted);
@@ -35166,18 +37409,58 @@ class AppController {
     return db.blockedProfileIsBlocked(profileId);
   }
 
+  /// Первое (самое свежее) совпадение [query] в чате — для поиска по всем
+  /// чатам.
+  ///
+  /// 🔴 Аудит 27.11.2026, п. 20: смотрелись только последние 200 событий
+  /// чата (`loadEvents` по умолчанию) — более старое не находилось. Теперь
+  /// страницами по 200 до [scanLimit] строк, с остановкой на первом
+  /// совпадении и по [isCancelled] (новый запрос). Служебные строки
+  /// (голоса, темы, метки удаления) — не текст и не находятся; пересланное
+  /// ищется по видимому тексту.
   Future<String?> searchChatFirstMatch({
     required String convoId,
     required String query,
+    int scanLimit = 200,
+    bool Function()? isCancelled,
   }) async {
     final q = query.trim();
-    if (q.isEmpty) return null;
-    final events = await loadEvents(convoId);
-    for (final e in events) {
-      final text = await decryptPlainAsync(e);
-      if (text.toLowerCase().contains(q.toLowerCase())) {
-        return text;
+    if (q.isEmpty || scanLimit <= 0) return null;
+    final qLower = q.toLowerCase();
+    const pageSize = 200;
+    var scanned = 0;
+    var page = await loadEvents(convoId, limit: math.min(pageSize, scanLimit));
+    while (page.isNotEmpty) {
+      for (final e in page) {
+        if (isCancelled?.call() ?? false) return null;
+        scanned++;
+        String raw;
+        try {
+          final cacheKey =
+              '${e.eventId}|${(e.localCiphertextB64 ?? e.ciphertextB64).length}'
+              '|${(e.localCiphertextB64 ?? e.ciphertextB64).hashCode}';
+          raw = _searchPlainCache[cacheKey] ?? await decryptPlainAsync(e);
+          if (_searchPlainCache.length > 12000) {
+            _searchPlainCache.remove(_searchPlainCache.keys.first);
+          }
+          _searchPlainCache[cacheKey] = raw;
+        } catch (_) {
+          continue;
+        }
+        if (isDeleteForAllCommandText(raw) || isHiddenMessageControlText(raw)) {
+          continue;
+        }
+        final text = e.type == 'att' ? raw : visibleMessageText(raw);
+        if (text.toLowerCase().contains(qLower)) return text;
       }
+      if (scanned >= scanLimit || page.length < pageSize) break;
+      final last = page.last;
+      page = await loadOlderEvents(
+        convoId,
+        beforeCreatedAtMs: last.createdAtMs,
+        beforeEventId: last.eventId,
+        limit: math.min(pageSize, scanLimit - scanned),
+      );
     }
     return null;
   }
@@ -35205,10 +37488,13 @@ class AppController {
     if (q.isEmpty || limit <= 0) return const <ChatSearchHit>[];
     final qLower = q.toLowerCase();
     bool cancelled() => isCancelled?.call() ?? false;
+    // Замер для Т3.5 (27.11.2026): чтение, расшифровка и сравнение строк.
+    final searchWatch = Stopwatch()..start();
     // loadEvents returns newest-first (DB `ORDER BY created_at_ms DESC`).
     // Совпадения собираются от НОВЫХ к старым (предел [limit] срезает
     // старейшие, а не свежие), а отдаются по времени: 0 — самое старое.
     final events = await loadEvents(convoId, limit: scanLimit);
+    final loadMs = searchWatch.elapsedMilliseconds;
     final db = _db;
     // Удалённое у всех (метками от автора) не находится.
     final commands =
@@ -35276,6 +37562,21 @@ class AppController {
         text = payload is AttachmentEventV1
             ? (payload.caption ?? '').trim()
             : '';
+        // Голосовые и кружки ищутся и по расшифровке, если она уже есть
+        // (29.11.2026; расшифровки лежат только на этом телефоне).
+        if (text.isEmpty && payload is AttachmentEventV1) {
+          final mime = (payload.mime ?? '').toLowerCase();
+          if (payload.videoNote ||
+              mime.startsWith('audio/') ||
+              (payload.waveform?.isNotEmpty ?? false)) {
+            final pid = (e.payloadEventId ?? '').trim();
+            final key = pid.isEmpty ? e.eventId : pid;
+            text = (await VoiceTranscriptionService.instance
+                        .cachedTranscript(key))
+                    ?.trim() ??
+                '';
+          }
+        }
       } else {
         text = visibleMessageText(raw);
       }
@@ -35295,7 +37596,11 @@ class AppController {
         outgoing = false;
         senderPid = null;
       }
-      final lower = text.toLowerCase();
+      // Ищем по тексту без разметки (29.11.2026): «wo**rd**» находится по
+      // «word», спойлер — тоже. Показываем вид со скрытым спойлером, места
+      // совпадения пересчитаны в него.
+      final view = chatSearchableView(text);
+      final lower = view.searchable.toLowerCase();
       var from = 0;
       while (true) {
         final idx = lower.indexOf(qLower, from);
@@ -35304,9 +37609,9 @@ class AppController {
           ChatSearchHit(
             eventId: e.eventId,
             payloadEventId: e.payloadEventId,
-            text: text,
-            matchStart: idx,
-            matchEnd: idx + q.length,
+            text: view.masked,
+            matchStart: view.toMasked(idx),
+            matchEnd: view.toMasked(idx + q.length, isEnd: true),
             createdAtMs: e.createdAtMs,
             senderProfileId: senderPid,
             isOutgoing: outgoing,
@@ -35321,6 +37626,13 @@ class AppController {
     hits.sort((a, b) {
       final t = a.createdAtMs.compareTo(b.createdAtMs);
       return t != 0 ? t : a.matchStart.compareTo(b.matchStart);
+    });
+    DiagLog.event('search', 'chat_matches_done', {
+      'ms': searchWatch.elapsedMilliseconds,
+      'load_ms': loadMs,
+      'rows': events.length,
+      'scan_limit': scanLimit,
+      'hits': hits.length,
     });
     return hits;
   }
@@ -35523,6 +37835,55 @@ class AppController {
     return convoId.trim() == pid;
   }
 
+  /// Официальный чат «Secretly» (этап 1, только устройство). Не строка
+  /// `conversations`: его нельзя удалить, перенести, переслать в него или
+  /// зеркалить на свои устройства — этих путей у него просто нет.
+  late final OfficialChatStore officialChat = OfficialChatStore(
+    db: () => _db,
+    profileKey: () => _profileId,
+    conditions: _officialChatConditions,
+    // Этап 2: подписанная лента из админ-панели. Без ключа в сборке не
+    // запрашивается вовсе (`feedEnabled`).
+    fetchFeed: (after) => _officialFeedClient.fetch(after),
+    fetchAsset: (sha) => _officialFeedClient.asset(sha),
+    device: () => OfficialDevice(
+      platform: Platform.isIOS
+          ? 'ios'
+          : Platform.isAndroid
+          ? 'android'
+          : Platform.isMacOS
+          ? 'macos'
+          : Platform.isWindows
+          ? 'windows'
+          : 'linux',
+      build: AppController.appBuildNumber,
+      localeTag: _appL10n.localeName,
+      profileId: _profileId ?? '',
+    ),
+  );
+
+  late final OfficialFeedClient _officialFeedClient = OfficialFeedClient(
+    baseUrl: relayHttpBaseUrl,
+  );
+
+  Future<OfficialConditions> _officialChatConditions() async {
+    // Проверка доставки и копии — только на телефоне; на ПК — неизвестно,
+    // по неизвестному ничего не создаётся и не закрывается.
+    if (!(Platform.isAndroid || Platform.isIOS)) {
+      return const OfficialConditions();
+    }
+    List<OfficialDeliveryIssue>? issues;
+    try {
+      final status = await DeliveryReliabilityService().getStatus();
+      if (status != null) issues = officialIssuesFromStatus(status);
+    } catch (_) {}
+    final prefsReady = _prefs != null && (_profileId ?? '').isNotEmpty;
+    return OfficialConditions(
+      deliveryIssues: issues,
+      hasAnyBackup: prefsReady ? safeBackupLastAnySuccessAtMs > 0 : null,
+    );
+  }
+
   Future<String> ensureFavoritesChat({required String title}) async {
     final db = _db;
     final pid = _profileId;
@@ -35603,6 +37964,8 @@ class AppController {
     required String convoId,
     required bool archived,
   }) async {
+    // Официальный чат «Secretly» не строка `conversations`: менять нечего.
+    if (isOfficialConvoId(convoId)) return;
     final db = _db;
     if (db == null) return;
     await db.convoSetArchived(convoId: convoId, archived: archived);
@@ -37101,6 +39464,8 @@ class AppController {
   }
 
   Future<void> clearChatHistory({required String convoId}) async {
+    // Официальный чат «Secretly» не строка `conversations`: менять нечего.
+    if (isOfficialConvoId(convoId)) return;
     final cleanedConvoId = convoId.trim();
     if (cleanedConvoId.isEmpty) {
       return;
@@ -37239,6 +39604,8 @@ class AppController {
   }
 
   Future<void> deleteChat({required String convoId}) async {
+    // Официальный чат «Secretly» не строка `conversations`: менять нечего.
+    if (isOfficialConvoId(convoId)) return;
     final db = _db;
     if (db == null) return;
 
@@ -37272,49 +39639,6 @@ class AppController {
       // ignore folder cleanup failures
     }
     _changed.add(null);
-  }
-
-  Future<void> exportChatToClipboard({
-    required String convoId,
-    required String title,
-  }) async {
-    final db = _db;
-    if (db == null) return;
-
-    final rows = await db.listEventsChronological(convoId, limit: 500);
-    final events = rows
-        .map(
-          (r) => ChatEvent(
-            eventId: r['event_id'] as String,
-            createdAtMs: (r['created_at_ms'] as num).toInt(),
-            type: (r['type'] as String?) ?? 'msg',
-            ciphertextB64: r['ciphertext_b64'] as String,
-            localCiphertextB64: r['local_ciphertext_b64'] as String?,
-            senderDeviceId: r['sender_device_id'] as String,
-            localState: r['local_state'] as String? ?? 'received',
-            payloadEventId: r['payload_event_id'] as String?,
-          ),
-        )
-        .toList(growable: false);
-
-    final b = StringBuffer();
-    b.writeln('Secretly chat export');
-    b.writeln('title=$title');
-    b.writeln('convo_id=$convoId');
-    b.writeln('exported_at=${DateTime.now().toIso8601String()}');
-    b.writeln('---');
-
-    for (final e in events) {
-      final when = DateTime.fromMillisecondsSinceEpoch(
-        e.createdAtMs,
-      ).toIso8601String();
-      final fromMe = e.senderDeviceId == deviceId;
-      final who = fromMe ? 'me' : e.senderDeviceId;
-      final text = visibleMessageText(await decryptPlainAsync(e));
-      b.writeln('[$when] $who: $text');
-    }
-
-    await Clipboard.setData(ClipboardData(text: b.toString()));
   }
 
   Future<List<Contact>> listContacts() async {
@@ -37351,6 +39675,7 @@ class AppController {
         Contact(
           profileId: pid,
           displayName: resolvedName,
+          displayNameIsCustom: _contactDisplayNameIsCustom(r),
           avatarPath: avatarPath,
           emoji: localEmoji,
           frameId: _gatedPeerCosmetic(
@@ -39059,6 +41384,7 @@ class AppController {
         continue;
       }
       _outboxStuckLastRecoveryAtMsByPeer[peerProfileId] = now;
+      _healThrottleDirty();
       DiagLog.event('outbox', 'stuck_recovery_dispatch', {
         'peer': DiagLog.pfx(peerProfileId),
         'devices': stuckDeviceIds.length,
@@ -39485,6 +41811,7 @@ class AppController {
     if (!SilenceRecoveryPlanner.isEligibleConvoId(pid)) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     _peerSilenceRecoveryAtMs[pid] = now;
+    _healThrottleDirty();
     DiagLog.event('peer', 'silence_recovery_dispatch', {
       'peer': DiagLog.pfx(pid),
     });
@@ -39527,10 +41854,91 @@ class AppController {
         deviceIds: all,
       );
       for (final did in narrowed) {
+        // Н-14 (28.11.2026): реле ещё держит наши конверты этому устройству —
+        // оно их просто не забирало (заблокированный iPhone, выключенный
+        // телефон). Молчание тут не говорит о сломанной сессии, а сброс с
+        // пересылкой только будит его зря и плодит дубли. Заберёт — разберёт
+        // оригиналы; не сможет — пришлёт NACK.
+        final held = await _relayHeldOurUnackedTo(
+          peerProfileId: pid,
+          deviceId: did,
+        );
+        if (held != null && held > 0) {
+          DiagLog.event('peer', 'silence_skip_relay_holds', {
+            'peer': DiagLog.pfx(pid),
+            'dev': DiagLog.pfx(did),
+            'held': held,
+          });
+          continue;
+        }
         _forceSessionResetPing(did, _resetCausePeerSilent);
       }
     } catch (_) {
       // best-effort — a later trigger retries (throttle permitting).
+    }
+  }
+
+  /// Сколько копий ИМЕННО этого события для [deviceId] ещё лежит на реле
+  /// (30.11.2026). `null` — спросить не вышло (нет копий в outbox, сети,
+  /// старое реле).
+  Future<int?> _relayHeldCopiesOfEvent({
+    required String eventId,
+    required String deviceId,
+  }) async {
+    final db = _db;
+    final relay = _relay;
+    if (db == null || relay == null) return null;
+    try {
+      final ids = <String>[];
+      for (final o in await db.outboxListForEventRef(eventId)) {
+        if (((o['to_device_id'] as String?) ?? '').trim() != deviceId) continue;
+        final mid = ((o['msg_id'] as String?) ?? '').trim();
+        if (mid.isNotEmpty) ids.add(mid);
+      }
+      if (ids.isEmpty) return null;
+      return await relay.pendingCheck(
+        toDeviceId: deviceId,
+        msgIds: ids.take(64).toList(growable: false),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Н-14: сколько наших неподтверждённых конвертов этому устройству ещё
+  /// лежит на реле. `null` — спросить не вышло (нет конвертов, сети, старое
+  /// реле); тогда лечим, как раньше.
+  Future<int?> _relayHeldOurUnackedTo({
+    required String peerProfileId,
+    required String deviceId,
+  }) async {
+    final db = _db;
+    final relay = _relay;
+    if (db == null || relay == null) return null;
+    try {
+      final events = await db.undeliveredDirectSentEvents(
+        convoId: peerProfileId,
+        stuckBeforeMs: DateTime.now().millisecondsSinceEpoch,
+        limit: 20,
+      );
+      final ids = <String>[];
+      for (final row in events) {
+        final eid = ((row['event_id'] as String?) ?? '').trim();
+        if (eid.isEmpty) continue;
+        for (final o in await db.outboxListForEventRef(eid)) {
+          if (((o['to_device_id'] as String?) ?? '').trim() != deviceId) continue;
+          final mid = ((o['msg_id'] as String?) ?? '').trim();
+          if (mid.isNotEmpty) ids.add(mid);
+        }
+        if (ids.length >= 64) break;
+      }
+      if (ids.isEmpty) return null;
+      return await relay.pendingCheck(
+        toDeviceId: deviceId,
+        msgIds: ids.take(64).toList(growable: false),
+      );
+    } catch (_) {
+      return null;
     }
   }
 
@@ -39579,6 +41987,7 @@ class AppController {
     if (db == null) return false;
     final pid = peerProfileId.trim();
     if (!SilenceRecoveryPlanner.isEligibleConvoId(pid)) return false;
+    if (_healDetectorsHeld('silence_peer')) return false;
     try {
       final selfDid = (_deviceId ?? '').trim();
       int? lastOutboundAtMs;
@@ -39596,10 +42005,22 @@ class AppController {
         hasSent = true;
       }
       final lastInboundAtMs = await _resolveLastInboundAtMs(pid);
+      int? firstOutboundAfterInboundAtMs;
+      if (selfDid.isNotEmpty &&
+          lastInboundAtMs != null &&
+          lastInboundAtMs > 0 &&
+          (lastOutboundAtMs ?? 0) > lastInboundAtMs) {
+        firstOutboundAfterInboundAtMs = await db.earliestOwnEventAtMsForConvoAfter(
+          convoId: pid,
+          senderDeviceId: selfDid,
+          afterMs: lastInboundAtMs,
+        );
+      }
       final fire = SilenceRecoveryPlanner.shouldRecover(
         hasSentToPeer: hasSent,
         lastInboundAtMs: lastInboundAtMs,
         lastOutboundAtMs: lastOutboundAtMs,
+        firstOutboundAfterInboundAtMs: firstOutboundAfterInboundAtMs,
         lastRecoveryAttemptAtMs: _peerSilenceRecoveryAtMs[pid],
         nowMs: nowMs,
         // Don't blame the peer for silence caused by our own dead relay link.
@@ -39621,6 +42042,7 @@ class AppController {
   Future<void> _runSilenceRecoverySweep() async {
     final db = _db;
     if (db == null) return;
+    if (_healDetectorsHeld('silence_sweep')) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _silenceSweepLastTickAtMs < _silenceSweepMinIntervalMs) {
       return;
@@ -40751,16 +43173,14 @@ class AppController {
         1,
         kPeerHistoryMaxEventsPerChunk,
       );
-      int? beforeMs = (() {
-        // Cursor format: decimal ms. We pick it up below if pagination
-        // resumes; on the first chunk we honour `untilMs` if the caller
-        // passed one (used by PR6 "load older" UX).
-        final c = request.cursor;
-        if (c != null && c.isNotEmpty) {
-          return int.tryParse(c);
-        }
-        return request.untilMs;
-      })();
+      // Cursor format: decimal ms, or `ms:event_id` (аудит 27.11.2026, п. 27
+      // — составной: строки той же миллисекунды на границе куска больше не
+      // теряются). Курсор для запрашивающего непрозрачен: его выдаёт и
+      // разбирает только этот телефон. On the first chunk we honour
+      // `untilMs` if the caller passed one (used by PR6 "load older" UX).
+      final parsedCursor = parsePeerHistoryCursor(request.cursor);
+      int? beforeMs = parsedCursor?.ms ?? request.untilMs;
+      String? beforeEventId = parsedCursor?.eventId;
       final sinceMs = request.sinceMs ?? 0;
 
       var chunksSent = 0;
@@ -40774,6 +43194,7 @@ class AppController {
       while (!done && chunksSent < kPeerHistoryMaxChunksPerRequest) {
         final rows = await db.listRecentEventsForPeerSync(
           beforeCreatedAtMs: beforeMs,
+          beforeEventId: beforeEventId,
           convoId: request.convoId,
           limit: limitPerChunk,
           includeGroups: true,
@@ -40871,9 +43292,20 @@ class AppController {
             alreadyShippedGroupIds.add(gid);
           }
         }
+        // Курсор — по последней строке куска (порядок DESC), включая
+        // пропущенные служебные: иначе кусок из одних пропусков повторялся.
+        final tail = rows.isEmpty ? null : rows.last;
+        final tailMs = (tail?['created_at_ms'] as int?) ?? 0;
+        final tailId = (tail?['event_id'] as String?) ?? '';
+        if (tailMs > 0) {
+          oldestSeenMs = tailMs;
+        }
         final nextCursor = done || oldestSeenMs <= 0
             ? null
-            : oldestSeenMs.toString();
+            : formatPeerHistoryCursor(
+                oldestSeenMs,
+                tailMs > 0 ? tailId : null,
+              );
         if (outgoing.isEmpty && done) {
           // Nothing left to ship — still send a tail-marker chunk so the
           // requester knows we're done (and can drop the in-flight token).
@@ -40905,6 +43337,7 @@ class AppController {
         );
         chunksSent++;
         beforeMs = oldestSeenMs;
+        beforeEventId = tailMs > 0 && tailId.isNotEmpty ? tailId : null;
       }
     } catch (e) {
       callLog('AppCtrl', '_respondToPeerHistoryRequest failed: $e');
@@ -43096,6 +45529,23 @@ class AppController {
     final id = convoId.trim();
     if (id.isEmpty) return;
     _convoPreviewEpoch[id] = (_convoPreviewEpoch[id] ?? 0) + 1;
+    _emitMessageStateChangedSoon();
+  }
+
+  /// Н-13 (28.11.2026, «последнее сообщение долго крутит часики»): реле
+  /// принимало конверт за 25–100 мс и база писала `sent`, но экрану об этом
+  /// никто не говорил — пузырь ждал чужого повода перерисоваться (следующей
+  /// отправки или обновления «в сети» раз в ~30 с). Теперь смена состояния
+  /// сама будит экраны; пачка смен (веер копий, отчёты) — одна перерисовка.
+  static const Duration messageStateRepaintDelay = Duration(milliseconds: 150);
+  Timer? _messageStateChangedTimer;
+
+  void _emitMessageStateChangedSoon() {
+    if (_backgroundInboundMode) return;
+    if (_messageStateChangedTimer?.isActive ?? false) return;
+    _messageStateChangedTimer = Timer(messageStateRepaintDelay, () {
+      if (!_changed.isClosed) _changed.add(null);
+    });
   }
 
   Future<bool> editTextMessage({
@@ -43293,7 +45743,7 @@ class AppController {
     final db = _db;
     if (db == null) return const [];
     final rows = await db.contactDevicesList(peerProfileId);
-    return rows
+    final devices = rows
         .map(
           (r) => ContactDevice(
             profileId: r['contact_profile_id'] as String,
@@ -43303,6 +45753,7 @@ class AppController {
           ),
         )
         .toList(growable: false);
+    return devices;
   }
 
   Future<void> markContactDeviceVerified({
@@ -43367,6 +45818,9 @@ class AppController {
     // pushed the oldest visible one out ("старые смс исчезают сверху"). The
     // rows were never deleted — just outside the window.
     int limit = 200,
+    // 29.11.2026, лента как у Telegram: окно не от самого нового, а от
+    // события с этим временем и старше (переход к давнему сообщению).
+    int? atOrBeforeMs,
   }) async {
     final db = _db;
     if (db == null) return const [];
@@ -43374,7 +45828,11 @@ class AppController {
     if (applyRetention) {
       await _applyAutoDeleteRetentionForConvo(effectiveConvoId);
     }
-    final rows = await db.listEvents(effectiveConvoId, limit: limit);
+    final rows = await db.listEvents(
+      effectiveConvoId,
+      limit: limit,
+      beforeCreatedAtMs: atOrBeforeMs == null ? null : atOrBeforeMs + 1,
+    );
     return rows
         .map(
           (r) => ChatEvent(
@@ -43419,6 +45877,7 @@ class AppController {
   Future<List<ChatEvent>> loadOlderEvents(
     String convoId, {
     required int beforeCreatedAtMs,
+    String? beforeEventId,
     int limit = 100,
   }) async {
     final db = _db;
@@ -43429,6 +45888,7 @@ class AppController {
       effectiveConvoId,
       limit: limit,
       beforeCreatedAtMs: beforeCreatedAtMs,
+      beforeEventId: beforeEventId,
     );
     return rows
         .map(
@@ -43449,17 +45909,39 @@ class AppController {
         .toList(growable: false);
   }
 
+  /// Отпечаток вложений чата для галереи (Т2.2); пустая строка — нет базы.
+  Future<String> conversationMediaSignature(String convoId) async {
+    final db = _db;
+    if (db == null) return '';
+    try {
+      final effective = await _canonicalChatConvoIdForLoad(convoId);
+      return await db.attachmentSignature(effective);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Последние [limit] событий чата по возрастанию времени (галерея).
   Future<List<ChatEvent>> loadEventsAll(
     String convoId, {
     int limit = 5000,
+  }) => _loadNewestEvents(convoId, limit: limit);
+
+  /// 🔴 27.11.2026 (аудит, п. 18): брались [limit] самых СТАРЫХ событий —
+  /// см. [AppDb.listNewestEventsChronological].
+  Future<List<ChatEvent>> _loadNewestEvents(
+    String convoId, {
+    required int limit,
+    String? type,
   }) async {
     final db = _db;
     if (db == null) return const [];
     final effectiveConvoId = await _canonicalChatConvoIdForLoad(convoId);
     await _applyAutoDeleteRetentionForConvo(effectiveConvoId);
-    final rows = await db.listEventsChronological(
+    final rows = await db.listNewestEventsChronological(
       effectiveConvoId,
       limit: limit,
+      type: type,
     );
     return rows
         .map(
@@ -43477,18 +45959,6 @@ class AppController {
           ),
         )
         .toList(growable: false);
-  }
-
-  /// Masks `||spoiler||` markers for chat-list / notification previews so
-  /// hidden content never leaks outside the chat (where it renders under an
-  /// animated dot overlay instead). Other formatting markers are left as-is
-  /// here — only spoiler content is a privacy concern.
-  String _maskSpoilerMarkersForPreview(String text) {
-    if (!text.contains('||')) return text;
-    return text.replaceAllMapped(
-      RegExp(r'\|\|(.+?)\|\|', dotAll: true),
-      (m) => '•••',
-    );
   }
 
   /// Идентификаторы сообщений, удалённых У ВСЕХ, по меткам в окне просмотра.
@@ -43667,9 +46137,7 @@ class AppController {
       // Forwarded messages wrap their body in a control prefix — preview the
       // unwrapped text instead of skipping the message.
       final fwd = parseForwardCommand(decrypted);
-      final text = _maskSpoilerMarkersForPreview(
-        fwd != null ? fwd.text : decrypted,
-      );
+      final text = fwd != null ? fwd.text : decrypted;
       final trimmed = text.trim();
       if (trimmed.isEmpty || trimmed == '…') continue;
       if (trimmed.startsWith('__secretly_') &&
@@ -43678,7 +46146,9 @@ class AppController {
       }
       if (trimmed.startsWith('__secretly_delete__:')) continue;
       if (text.startsWith('(') && text.endsWith(')')) continue;
-      return text;
+      // Разметку снимаем после проверок служебного (29.11.2026): иначе
+      // `__secretly_…__` сам стал бы «курсивом» и прошёл бы проверку.
+      return chatPlainPreview(text);
     }
     return null;
   }
@@ -43784,10 +46254,11 @@ class AppController {
         // A forwarded message wraps its body in a control prefix; preview the
         // unwrapped text rather than hiding the message entirely.
         final fwd = parseForwardCommand(payload.text);
-        final text = _maskSpoilerMarkersForPreview(
-          (fwd != null ? fwd.text : payload.text).trim(),
-        );
-        if (hiddenControlText(text)) continue;
+        final rawText = (fwd != null ? fwd.text : payload.text).trim();
+        if (hiddenControlText(rawText)) continue;
+        // Без разметки, спойлер закрыт (29.11.2026; служебное проверено по
+        // сырому тексту выше).
+        final text = chatPlainPreview(rawText);
         final sName = await resolveSenderName(event.senderDeviceId);
         final myPid = (_profileId ?? '').trim();
         final mentionsMe =
@@ -43839,7 +46310,7 @@ class AppController {
         }
         if (mime.startsWith('image/')) {
           final imageBlobIds = <String>[payload.blobId];
-          var caption = (payload.caption ?? '').trim();
+          var caption = chatPlainPreview((payload.caption ?? '').trim());
           final groupId = (payload.mediaGroupId ?? '').trim();
           if (groupId.isNotEmpty) {
             // Подпись альбома лежит на одном из его снимков — смотрим всю
@@ -43852,7 +46323,9 @@ class AppController {
               if (!m2.startsWith('image/')) break;
               if ((p2.mediaGroupId ?? '').trim() != groupId) break;
               if (imageBlobIds.length < 3) imageBlobIds.add(p2.blobId);
-              if (caption.isEmpty) caption = (p2.caption ?? '').trim();
+              if (caption.isEmpty) {
+                caption = chatPlainPreview((p2.caption ?? '').trim());
+              }
             }
           }
           return ChatListPreview(
@@ -43897,7 +46370,7 @@ class AppController {
               senderLocalState: event.localState,
             );
           }
-          final musicCaption = (payload.caption ?? '').trim();
+          final musicCaption = chatPlainPreview((payload.caption ?? '').trim());
           return ChatListPreview(
             kind: ChatListPreviewKind.music,
             text: musicCaption.isNotEmpty
@@ -43909,7 +46382,7 @@ class AppController {
             senderLocalState: event.localState,
           );
         }
-        final fileCaption = (payload.caption ?? '').trim();
+        final fileCaption = chatPlainPreview((payload.caption ?? '').trim());
         return ChatListPreview(
           kind: ChatListPreviewKind.file,
           text: fileCaption.isNotEmpty
@@ -43943,6 +46416,7 @@ class AppController {
             isRu: isRu,
             result: payload.result,
             direction: payload.direction,
+            endReason: payload.endReason,
             isVideo: payload.hadVideo,
             durationMs: payload.durationMs,
           ),
@@ -44655,7 +47129,41 @@ class AppController {
     return v;
   }
 
+  /// Последнее ВИДИМОЕ время «был(а)» по беседе (уже с учётом приватности),
+  /// как его вернул [peerLastSeenMsForConversation]. Шапка чата рисует его с
+  /// первого кадра, пока идёт свежий запрос (04.12.2026: «моргает онлайн»).
+  final Map<String, int> _peerLastSeenMemo = <String, int>{};
+
+  /// Мгновенно, без базы: последнее известное видимое время «был(а)» —
+  /// из прошлых запросов или из списка чатов (что новее).
+  int? peerLastSeenMsCached(String convoId) {
+    final id = convoId.trim();
+    final memo = _peerLastSeenMemo[id];
+    final listed = cachedConversation(id)?.peerLastSeenAtMs;
+    if (memo == null) return listed;
+    if (listed == null) return memo;
+    return memo > listed ? memo : listed;
+  }
+
+  /// Мгновенно: собеседник в сети по [peerLastSeenMsCached].
+  bool isConversationPeerOnlineCached(String convoId) {
+    final ts = peerLastSeenMsCached(convoId);
+    if (ts == null) return false;
+    return DateTime.now().millisecondsSinceEpoch - ts < kPeerOnlineFreshMs;
+  }
+
   Future<int?> peerLastSeenMsForConversation(String convoId) async {
+    final v = await _peerLastSeenMsForConversation(convoId);
+    final id = convoId.trim();
+    if (v == null) {
+      _peerLastSeenMemo.remove(id);
+    } else {
+      _peerLastSeenMemo[id] = v;
+    }
+    return v;
+  }
+
+  Future<int?> _peerLastSeenMsForConversation(String convoId) async {
     final db = _db;
     if (db == null) return null;
 
@@ -44800,6 +47308,7 @@ class AppController {
             isRu: _isRussianSystemEventLocale,
             result: first.result,
             direction: first.direction,
+            endReason: first.endReason,
             isVideo: first.hadVideo,
             durationMs: first.durationMs,
           );
@@ -44845,6 +47354,7 @@ class AppController {
             isRu: _isRussianSystemEventLocale,
             result: first.result,
             direction: first.direction,
+            endReason: first.endReason,
             isVideo: first.hadVideo,
             durationMs: first.durationMs,
           );
@@ -44906,6 +47416,7 @@ class AppController {
             isRu: _isRussianSystemEventLocale,
             result: first.result,
             direction: first.direction,
+            endReason: first.endReason,
             isVideo: first.hadVideo,
             durationMs: first.durationMs,
           );
@@ -45001,7 +47512,18 @@ class AppController {
       a.blobId,
       accessTokenB64: accessTokenB64,
     );
-    return await attachments.decryptDownloaded(ct, fileKeyB64: a.fileKeyB64);
+    final plain = await attachments.decryptDownloaded(
+      ct,
+      fileKeyB64: a.fileKeyB64,
+    );
+    // Аудит 27.11.2026, п. 11: у буферного пути проверки размера не было
+    // вовсе — см. [AttachmentService.looksTruncatedAtChunkBoundary].
+    _rejectTruncatedAttachment(
+      a,
+      actual: plain.length,
+      chunkSize: AttachmentService.v1ChunkSizeOf(ct),
+    );
+    return plain;
   }
 
   /// Готова ли подсистема вложений: клиент хранилища и служба расшифровки.
@@ -45041,12 +47563,10 @@ class AppController {
     // контроллера: фоновый (пуш) и основной не пишут в один файл; внутри
     // контроллера одно вложение качается одним запросом
     // ([ensureCachedAttachmentFile]).
-    final ciphertextFile = File(
-      p.join(
-        tmpDir.path,
-        'att_part_${_downloadPartToken}_${a.blobId}.bin',
-      ),
-    );
+    final partSlot = await _downloadPartFor(a.blobId, tmpDir);
+    final ciphertextFile = partSlot.part;
+    final partLock = partSlot.lock;
+    var lastLockTouchMs = DateTime.now().millisecondsSinceEpoch;
     var downloaded = false;
     // В-1 (разбор медиа 22.11.2026): расшифровка частями следом за
     // скачиванием. Изолят поднимается с первым пришедшим куском (после
@@ -45069,7 +47589,21 @@ class AppController {
         a.blobId,
         outputFile: ciphertextFile,
         accessTokenB64: accessTokenB64,
+        // Т1.3: запись не отстаёт от сети (доля client2).
+        awaitWrites: _client2On(Client2Feature.downloadRaf),
         onProgress: (received, total) {
+          // Т1.4: замок куска жив, пока идёт скачивание.
+          if (partLock != null) {
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - lastLockTouchMs > 30000) {
+              lastLockTouchMs = nowMs;
+              unawaited(
+                partLock
+                    .setLastModified(DateTime.now())
+                    .catchError((Object _) {}),
+              );
+            }
+          }
           if (streamingAllowed) {
             if (!streamingTried) {
               streamingTried = true;
@@ -45119,7 +47653,11 @@ class AppController {
           outputFile: tempOutput,
         );
       }
-      await _noteAttachmentSizeMismatch(a, tempOutput);
+      await _noteAttachmentSizeMismatch(
+        a,
+        tempOutput,
+        chunkSize: await AttachmentService.v1ChunkSizeOfFile(ciphertextFile),
+      );
       if (await outputFile.exists()) {
         await outputFile.delete();
       }
@@ -45157,26 +47695,95 @@ class AppController {
           }
         } catch (_) {}
       }
+      if (partLock != null) {
+        try {
+          await partLock.delete();
+        } catch (_) {}
+      }
     }
+  }
+
+  /// Файл куска шифротекста для докачки [blobId].
+  ///
+  /// 🔴 ТЗ остатка аудита, Т1.4 (п. 30; доля client2 `stable_part_share`).
+  /// Имя включало случайную метку контроллера, поэтому после перезапуска
+  /// приложения обрыв на 90 % качался заново с нуля, а кусок лежал до уборки.
+  /// Теперь имя по одному blobId (`att_part_v2_…`), а одновременную запись
+  /// исключает файл-замок `.lock`, созданный эксклюзивно. Замок обновляется
+  /// во время скачивания; брошенный дольше 10 минут перехватывается. Занят
+  /// живым скачиванием — прежнее имя этого контроллера, без докачки, но и без
+  /// столкновения. Уборка `att_part_` при запуске убирает и эти файлы.
+  Future<({File part, File? lock})> _downloadPartFor(
+    String blobId,
+    Directory tmpDir,
+  ) => resolveDownloadPartSlot(
+    blobId: blobId,
+    tmpDir: tmpDir,
+    legacyToken: _downloadPartToken,
+    stable: _client2On(Client2Feature.stablePart),
+  );
+
+  @visibleForTesting
+  static Future<({File part, File? lock})> resolveDownloadPartSlot({
+    required String blobId,
+    required Directory tmpDir,
+    required String legacyToken,
+    required bool stable,
+  }) async {
+    final legacy = File(
+      p.join(tmpDir.path, 'att_part_${legacyToken}_$blobId.bin'),
+    );
+    if (!stable) {
+      return (part: legacy, lock: null);
+    }
+    final safe = blobId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    if (safe.isEmpty) return (part: legacy, lock: null);
+    final part = File(p.join(tmpDir.path, 'att_part_v2_$safe.bin'));
+    final lock = File('${part.path}.lock');
+    Future<bool> take() async {
+      try {
+        await lock.create(exclusive: true);
+        return true;
+      } on FileSystemException {
+        return false;
+      }
+    }
+
+    if (await take()) return (part: part, lock: lock);
+    try {
+      final age = DateTime.now().difference(await lock.lastModified());
+      if (age > const Duration(minutes: 10)) {
+        await lock.delete();
+        if (await take()) return (part: part, lock: lock);
+      }
+    } catch (_) {}
+    DiagLog.event('attachments', 'download_part_busy', const {});
+    return (part: legacy, lock: null);
   }
 
   /// П13 (разбор медиа 15.11.2026). Формат шифротекста частями не знает
   /// «последней части»: файл, обрезанный по границе 64 КБ (сломанный или
   /// злонамеренный сервер), расшифруется без ошибки, просто короче. Размер
   /// от отправителя (`sizeBytes`) это видит — но старые сборки могли считать
-  /// его до очистки метаданных снимка, и отказ по нему сломал бы настоящие
-  /// фото. Поэтому пока — только замер: насколько часто и на сколько
-  /// расходится. Решение об отказе — по этим данным (или формат v2 с меткой
-  /// конца).
+  /// его до очистки метаданных снимка, и отказ по любому расхождению сломал
+  /// бы настоящие фото. Поэтому любое расхождение — замер, а отказ — только
+  /// обрезка ровно по границе куска (аудит 27.11.2026, п. 11; см.
+  /// [AttachmentService.looksTruncatedAtChunkBoundary]).
   Future<void> _noteAttachmentSizeMismatch(
     AttachmentEventV1 a,
-    File decrypted,
-  ) async {
+    File decrypted, {
+    required int? chunkSize,
+  }) async {
     final expected = a.sizeBytes;
     if (expected <= 0) return;
+    int actual;
     try {
-      final actual = await decrypted.length();
-      if (actual == expected) return;
+      actual = await decrypted.length();
+    } catch (_) {
+      return;
+    }
+    if (actual == expected) return;
+    try {
       final delta = expected - actual;
       DiagLog.event('media', 'attachment_size_mismatch', {
         'mime': (a.mime ?? '').split('/').first,
@@ -45188,9 +47795,37 @@ class AppController {
           < 1024 => '64-1024',
           _ => '>1024',
         },
-        'chunk_aligned': delta > 0 && delta % (64 * 1024) == 0,
+        // 27.11.2026: было `delta % 64 КБ` — обрезка по границе даёт кратный
+        // куску ИТОГ, а не разницу, и прежнее поле её не видело.
+        'chunk_aligned': AttachmentService.looksTruncatedAtChunkBoundary(
+          expected: expected,
+          actual: actual,
+          chunkSize: chunkSize,
+        ),
       });
     } catch (_) {}
+    _rejectTruncatedAttachment(a, actual: actual, chunkSize: chunkSize);
+  }
+
+  /// Аудит 27.11.2026, п. 11: обрезанное по границе куска вложение — отказ
+  /// («файл повреждён», можно скачать снова), а не молча короткий файл.
+  void _rejectTruncatedAttachment(
+    AttachmentEventV1 a, {
+    required int actual,
+    required int? chunkSize,
+  }) {
+    if (!AttachmentService.looksTruncatedAtChunkBoundary(
+      expected: a.sizeBytes,
+      actual: actual,
+      chunkSize: chunkSize,
+    )) {
+      return;
+    }
+    DiagLog.event('media', 'attachment_truncated_rejected', {
+      'mime': (a.mime ?? '').split('/').first,
+      'empty': actual == 0,
+    });
+    throw StateError('truncated attachment');
   }
 
   /// О6/П5: метка этого контроллера в именах недокачанных кусков.
@@ -45509,7 +48144,9 @@ class AppController {
   Future<List<File>> _chatMediaFiles(String convoId) async {
     final files = <File>[];
     final seen = <String>{};
-    final events = await loadEventsAll(convoId, limit: 5000);
+    // Только вложения: 5 000 последних событий любого вида в длинной
+    // переписке — это ещё не все её файлы.
+    final events = await _loadNewestEvents(convoId, limit: 5000, type: 'att');
     for (final event in events) {
       if (event.type != 'att') continue;
       try {
@@ -47775,12 +50412,18 @@ class AppController {
     }
   }
 
+  /// Новый логический id сообщения — экран заводит его заранее, чтобы
+  /// мгновенный пузырь и настоящая строка были одной строкой ленты.
+  String newPayloadEventId() => _uuid.v4();
+
   Future<void> sendMessage({
     required String peerProfileId,
     required String text,
     String? replyToPayloadEventId,
     int? scheduledAtMs,
     LinkPreviewV1? linkPreview,
+    // 29.11.2026, мгновенный пузырь: id, заведённый экраном. Нет — новый.
+    String? payloadEventId,
   }) async {
     // The user is here and doing things — poll fast.
     noteInteractiveActivity();
@@ -47808,7 +50451,7 @@ class AppController {
     }
 
     if (resolvedPeerProfileId == pid) {
-      final eventId = _uuid.v4();
+      final eventId = payloadEventId ?? _uuid.v4();
       final now = DateTime.now().millisecondsSinceEpoch;
       final payload = E2ePayloadV1(
         senderDeviceId: did,
@@ -47850,7 +50493,7 @@ class AppController {
         throw StateError('Demo chats are disabled in this build.');
       }
       final demoTitle = _demoDisplayName(demoConvoId);
-      final eventId = _uuid.v4();
+      final eventId = payloadEventId ?? _uuid.v4();
       final payload = E2ePayloadV1(
         senderDeviceId: did,
         createdAtMs: DateTime.now().millisecondsSinceEpoch,
@@ -48025,7 +50668,7 @@ class AppController {
       throw StateError('Contact is blocked');
     }
 
-    final eventId = _uuid.v4();
+    final eventId = payloadEventId ?? _uuid.v4();
     // Исчезающие (ТЗ 22.10.2026, шаг 3): срок таймера чата; без таймера или
     // при закрытом флаге — `null`, и провод ровно прежний.
     final disappearExp = await _outgoingDisappearSeconds(resolvedPeerProfileId);
@@ -48335,6 +50978,8 @@ class AppController {
     CallFailureCode? failureCode,
     CallQualitySummary? qualitySummary,
     bool onlyIfAbsent = false,
+    bool? answered,
+    bool remoteBusy = false,
   }) async {
     final db = _db;
     final did = _deviceId;
@@ -48364,6 +51009,8 @@ class AppController {
       endReason: endReason,
       failureCode: failureCode,
       qualitySummary: qualitySummary,
+      answered: answered,
+      remoteBusy: remoteBusy,
     );
 
     final existingJournal = await db.callJournalGetByAttemptId(callAttemptId);
@@ -48572,6 +51219,9 @@ class AppController {
   }
 
   Future<String> sendAttachment({
+    /// Т2.5: номер сообщения, выданный заранее (заготовка хранится с ним в
+    /// базе — после перезапуска видно, записано ли сообщение). `null` — новый.
+    String? presetEventId,
     required String peerProfileId,
     required Uint8List bytes,
     String? mime,
@@ -48675,7 +51325,7 @@ class AppController {
         plaintext: bytes,
       );
 
-      final eventId = _uuid.v4();
+      final eventId = presetEventId ?? _uuid.v4();
       final payload = E2ePayloadV1(
         senderDeviceId: did,
         createdAtMs: now,
@@ -48800,7 +51450,7 @@ class AppController {
       createdAtMs: now,
     );
 
-    final eventId = _uuid.v4();
+    final eventId = presetEventId ?? _uuid.v4();
     // Исчезающие (ТЗ 22.10.2026, шаг 3). Явные адресаты — служебная передача
     // своим устройствам (привязка ПК), не сообщение собеседнику: без срока.
     final disappearExp = hasExplicitTargets
@@ -48859,7 +51509,6 @@ class AppController {
         blobId: uploaded.blobId,
         mime: uploaded.mime,
       );
-      _attachmentLocalInsertSeq++; // О2: сообщение уже в истории
       await _retryDbBusy(() async {
         await db.insertEvent(
           eventId: localEventId!,
@@ -48995,30 +51644,40 @@ class AppController {
       }
 
       var queuedTargets = 0;
+      final reached = <String>{};
+      var fanoutSkipped = 0;
+      var retrying = false;
+      Future<void> enqueueToDevice(String toDeviceId) async {
+        final msgId = _uuid.v4();
+        final wire = await _encryptToPeerSerialized(
+          ratchet: ratchet,
+          selfDeviceId: did,
+          peerProfileId: resolvedPeerProfileId,
+          peerDeviceId: toDeviceId,
+          plaintext: Uint8List.fromList(payload.encode()),
+        );
+        // Первый проход — прежнее время отправки; повтор — своё.
+        final at = retrying ? DateTime.now().millisecondsSinceEpoch : now;
+        await db.outboxUpsert(
+          msgId: msgId,
+          toDeviceId: toDeviceId,
+          ciphertextB64: base64Encode(wire),
+          ttlSeconds: _outboxUserMessageTtlSeconds,
+          state: 'pending',
+          attemptCount: 0,
+          nextRetryAtMs: at,
+          createdAtMs: at,
+          transportMetaJson: transportMetaJson,
+          eventIdRef: localEventId,
+        );
+      }
       for (final toDeviceId in targets) {
         try {
-          final msgId = _uuid.v4();
-          final wire = await _encryptToPeerSerialized(
-            ratchet: ratchet,
-            selfDeviceId: did,
-            peerProfileId: resolvedPeerProfileId,
-            peerDeviceId: toDeviceId,
-            plaintext: Uint8List.fromList(payload.encode()),
-          );
-          await db.outboxUpsert(
-            msgId: msgId,
-            toDeviceId: toDeviceId,
-            ciphertextB64: base64Encode(wire),
-            ttlSeconds: _outboxUserMessageTtlSeconds,
-            state: 'pending',
-            attemptCount: 0,
-            nextRetryAtMs: now,
-            createdAtMs: now,
-            transportMetaJson: transportMetaJson,
-            eventIdRef: localEventId,
-          );
+          await enqueueToDevice(toDeviceId);
+          reached.add(toDeviceId);
           queuedTargets++;
         } catch (e) {
+          fanoutSkipped++;
           callLog(
             'AppCtrl',
             'sendAttachment fanout skip target=$toDeviceId peer=$resolvedPeerProfileId: $e',
@@ -49029,6 +51688,21 @@ class AppController {
       if (queuedTargets == 0) {
         throw AttachmentFailure(
           AttachmentFailureCode.noDeliverableTargetDevices,
+        );
+      }
+      // Аудит 27.11.2026, п. 10: пропущенное устройство получателя не получит
+      // это вложение без повтора — см. [_retrySkippedFanoutTargets].
+      if (fanoutSkipped > 0) {
+        retrying = true;
+        unawaited(
+          _retrySkippedFanoutTargets(
+            peerProfileId: resolvedPeerProfileId,
+            selfDeviceId: did,
+            targets: targets,
+            reached: reached,
+            enqueue: enqueueToDevice,
+            kind: 'sendAttachment',
+          ),
         );
       }
 
@@ -49175,6 +51849,9 @@ class AppController {
   }
 
   Future<String> sendAttachmentFile({
+    /// Т2.5: номер сообщения, выданный заранее (заготовка хранится с ним в
+    /// базе — после перезапуска видно, записано ли сообщение). `null` — новый.
+    String? presetEventId,
     AttachmentEventFlags flags = AttachmentEventFlags.none,
     required String peerProfileId,
     required String filePath,
@@ -49292,6 +51969,7 @@ class AppController {
         });
       }
       return sendAttachment(
+        presetEventId: presetEventId,
         peerProfileId: peerProfileId,
         bytes: effectiveBytes,
         mime: resolvedMime,
@@ -49362,7 +52040,7 @@ class AppController {
     if (resolvedPeerProfileId == pid && !hasExplicitTargets) {
       final now = DateTime.now().millisecondsSinceEpoch;
       final blobId = 'local:${_uuid.v4()}';
-      final eventId = _uuid.v4();
+      final eventId = presetEventId ?? _uuid.v4();
 
       await db.convoEnsure1to1(peerProfileId: resolvedPeerProfileId);
       await db.attachmentUpsert(
@@ -49514,7 +52192,7 @@ class AppController {
       createdAtMs: now,
     );
 
-    final eventId = _uuid.v4();
+    final eventId = presetEventId ?? _uuid.v4();
     // Исчезающие (ТЗ 22.10.2026, шаг 3); явные адресаты — служебная передача.
     final disappearExp = hasExplicitTargets
         ? null
@@ -49576,7 +52254,6 @@ class AppController {
       blobId: uploaded.blobId,
       mime: uploaded.mime,
     );
-    _attachmentLocalInsertSeq++; // О2: сообщение уже в истории
     await db.insertEvent(
       eventId: localEventId,
       convoId: resolvedPeerProfileId,
@@ -49692,30 +52369,40 @@ class AppController {
       }
 
       var queuedTargets = 0;
+      final reached = <String>{};
+      var fanoutSkipped = 0;
+      var retrying = false;
+      Future<void> enqueueToDevice(String toDeviceId) async {
+        final msgId = _uuid.v4();
+        final wire = await _encryptToPeerSerialized(
+          ratchet: ratchet,
+          selfDeviceId: did,
+          peerProfileId: resolvedPeerProfileId,
+          peerDeviceId: toDeviceId,
+          plaintext: Uint8List.fromList(payload.encode()),
+        );
+        // Первый проход — прежнее время отправки; повтор — своё.
+        final at = retrying ? DateTime.now().millisecondsSinceEpoch : now;
+        await db.outboxUpsert(
+          msgId: msgId,
+          toDeviceId: toDeviceId,
+          ciphertextB64: base64Encode(wire),
+          ttlSeconds: _outboxUserMessageTtlSeconds,
+          state: 'pending',
+          attemptCount: 0,
+          nextRetryAtMs: at,
+          createdAtMs: at,
+          transportMetaJson: transportMetaJson,
+          eventIdRef: localEventId,
+        );
+      }
       for (final toDeviceId in targets) {
         try {
-          final msgId = _uuid.v4();
-          final wire = await _encryptToPeerSerialized(
-            ratchet: ratchet,
-            selfDeviceId: did,
-            peerProfileId: resolvedPeerProfileId,
-            peerDeviceId: toDeviceId,
-            plaintext: Uint8List.fromList(payload.encode()),
-          );
-          await db.outboxUpsert(
-            msgId: msgId,
-            toDeviceId: toDeviceId,
-            ciphertextB64: base64Encode(wire),
-            ttlSeconds: _outboxUserMessageTtlSeconds,
-            state: 'pending',
-            attemptCount: 0,
-            nextRetryAtMs: now,
-            createdAtMs: now,
-            transportMetaJson: transportMetaJson,
-            eventIdRef: localEventId,
-          );
+          await enqueueToDevice(toDeviceId);
+          reached.add(toDeviceId);
           queuedTargets++;
         } catch (e) {
+          fanoutSkipped++;
           callLog(
             'AppCtrl',
             'sendAttachmentFile fanout skip target=$toDeviceId peer=$resolvedPeerProfileId: $e',
@@ -49728,24 +52415,33 @@ class AppController {
           AttachmentFailureCode.noDeliverableTargetDevices,
         );
       }
+      // Аудит 27.11.2026, п. 10: пропущенное устройство получателя не получит
+      // это вложение без повтора — см. [_retrySkippedFanoutTargets].
+      if (fanoutSkipped > 0) {
+        retrying = true;
+        unawaited(
+          _retrySkippedFanoutTargets(
+            peerProfileId: resolvedPeerProfileId,
+            selfDeviceId: did,
+            targets: targets,
+            reached: reached,
+            enqueue: enqueueToDevice,
+            kind: 'sendAttachmentFile',
+          ),
+        );
+      }
 
       _changed.add(null);
       _kickRelayOutbox(relay);
       _debugAttachmentFlow('finalize.enqueued');
     }
 
-    try {
-      await finalizeSend().timeout(
-        _attachmentFinalizeTimeout,
-        onTimeout: () =>
-            throw AttachmentFailure(AttachmentFailureCode.finalizeTimedOut),
-      );
-      _debugAttachmentFlow('done');
-      // Multi-device sync: mirror to my own other devices (TZ §21.1).
-      // Skipped when caller passed explicit `targetDeviceIds` — that path is
-      // already a targeted control delivery (e.g. desktop sync bundle) and
-      // re-broadcasting it would amplify a 1-to-1 control message into
-      // accidental self-spam.
+    // Multi-device sync: mirror to my own other devices (TZ §21.1).
+    // Skipped when caller passed explicit `targetDeviceIds` — that path is
+    // already a targeted control delivery (e.g. desktop sync bundle) and
+    // re-broadcasting it would amplify a 1-to-1 control message into
+    // accidental self-spam.
+    void mirrorToOwnDevices() {
       if (!hasExplicitTargets) {
         unawaited(
           _mirrorAttachmentToOwnDevices(
@@ -49770,8 +52466,61 @@ class AppController {
           ),
         );
       }
+    }
+
+    final finalizing = finalizeSend();
+    try {
+      await finalizing.timeout(
+        _attachmentFinalizeTimeout,
+        onTimeout: () =>
+            throw AttachmentFailure(AttachmentFailureCode.finalizeTimedOut),
+      );
+      _debugAttachmentFlow('done');
+      mirrorToOwnDevices();
       return eventId;
     } catch (e) {
+      // 🔴 ТЗ остатка аудита, Т1.2 (п. 9; доля `finalize_detach_share`).
+      // `Future.timeout` финализацию не отменяет: через 45 с строка
+      // становилась «не отправлено», а рассылка шла дальше и доходила. Копия
+      // своим устройствам при этом не уходила, а «Повторить» поверх давал
+      // вторую. Теперь по таймауту строка остаётся «отправляется», финализация
+      // дожидается в фоне; копия своим — после неё; поздний сбой — как
+      // прежде: «не отправлено», если в очереди ничего.
+      if (e is AttachmentFailure &&
+          e.code == AttachmentFailureCode.finalizeTimedOut &&
+          _client2On(Client2Feature.finalizeDetach)) {
+        DiagLog.event('attachments', 'finalize_detached', const {});
+        unawaited(
+          finalizing.then(
+            (_) {
+              _debugAttachmentFlow('done_late');
+              mirrorToOwnDevices();
+              _changed.add(null);
+            },
+            onError: (Object late) async {
+              try {
+                if (await db.outboxCountForEventRef(localEventId) == 0) {
+                  await db.updateEventLocalState(
+                    eventId: localEventId,
+                    localState: 'failed',
+                  );
+                }
+              } catch (_) {}
+              _debugAttachmentFlow('fail_late', error: late);
+              _changed.add(null);
+              if (!_attachmentUploadErrors.isClosed) {
+                _attachmentUploadErrors.add(
+                  AttachmentUploadErrorEvent(
+                    convoId: resolvedPeerProfileId,
+                    error: late,
+                  ),
+                );
+              }
+            },
+          ),
+        );
+        return eventId;
+      }
       final queued = await db.outboxCountForEventRef(localEventId);
       if (queued == 0) {
         await db.updateEventLocalState(
@@ -50339,7 +53088,52 @@ class AppController {
     return _PreparedAttachmentUpload(input: input, uploaded: uploaded);
   }
 
+  /// 🔴 ТЗ остатка аудита, Т3.1 (п. 2). Альбом грузился строго по одному
+  /// снимку: десять фото на медленной сети — десять последовательных
+  /// загрузок. Здесь не больше [concurrency] разом, результат — на месте по
+  /// исходному номеру (порядок альбома и время `baseNow + index` не меняются:
+  /// запись и рассылка — после всех, как раньше). Сбой без обработчика у
+  /// одного — новые не начинаются, идущие дожидаются (не остаются висеть
+  /// в фоне), затем первая ошибка поднимается, как прежде.
+  @visibleForTesting
+  static Future<List<T?>> runOrderedUploadPool<T>({
+    required int count,
+    required int concurrency,
+    required Future<T?> Function(int index) task,
+  }) async {
+    if (count <= 0) return <T?>[];
+    final results = List<T?>.filled(count, null);
+    var next = 0;
+    var stop = false;
+    Future<void> worker() async {
+      while (!stop) {
+        final i = next++;
+        if (i >= count) return;
+        try {
+          results[i] = await task(i);
+        } catch (_) {
+          stop = true;
+          rethrow;
+        }
+      }
+    }
+
+    final workers = concurrency < 1 ? 1 : (concurrency > count ? count : concurrency);
+    await Future.wait<void>([for (var w = 0; w < workers; w++) worker()]);
+    return results;
+  }
+
+  /// Т2.5: заранее выданный номер [index]-го снимка альбома, если есть.
+  static String? _presetEventIdAt(List<String>? ids, int index) {
+    if (ids == null || index < 0 || index >= ids.length) return null;
+    final id = ids[index].trim();
+    return id.isEmpty ? null : id;
+  }
+
   Future<List<String>> sendAttachmentFiles({
+    /// Т2.5: номер сообщения, выданный заранее (заготовка хранится с ним в
+    /// базе — после перезапуска видно, записано ли сообщение). `null` — новый.
+    List<String>? presetEventIds,
     AttachmentEventFlags flags = AttachmentEventFlags.none,
     required String peerProfileId,
     required List<AttachmentFileSendRequest> files,
@@ -50404,7 +53198,7 @@ class AppController {
         final input = validated[index];
         final createdAt = baseNow + index;
         final blobId = 'local:${_uuid.v4()}';
-        final eventId = _uuid.v4();
+        final eventId = _presetEventIdAt(presetEventIds, index) ?? _uuid.v4();
         await db.attachmentUpsert(
           blobId: blobId,
           fileKeyB64: '',
@@ -50508,28 +53302,40 @@ class AppController {
       firstItemFailure ??= error;
       onItemFailed?.call(index, error);
     }
-    for (var index = 0; index < validated.length; index++) {
+    Future<_PreparedAttachmentUpload?> uploadAt(int index) {
       final token = _cancelTokenAt(cancelTokens, index);
       if (token?.isCanceled == true) {
-        prepared.add(null);
-        continue;
+        return Future<_PreparedAttachmentUpload?>.value(null);
       }
-      prepared.add(
-        await uploadAlbumItem<_PreparedAttachmentUpload>(
-          index: index,
+      return uploadAlbumItem<_PreparedAttachmentUpload>(
+        index: index,
+        cancelToken: token,
+        onItemFailed: onItemFailed == null ? null : noteItemFailure,
+        upload: () => _uploadValidatedAttachmentFile(
+          input: validated[index],
+          attachments: attachments,
+          tempDir: tempDir,
           cancelToken: token,
-          onItemFailed: onItemFailed == null ? null : noteItemFailure,
-          upload: () => _uploadValidatedAttachmentFile(
-            input: validated[index],
-            attachments: attachments,
-            tempDir: tempDir,
-            cancelToken: token,
-            onStage: onStage,
-            onUploadProgress: (sentBytes, totalBytes) =>
-                onUploadProgress?.call(index, sentBytes, totalBytes),
-          ),
+          onStage: onStage,
+          onUploadProgress: (sentBytes, totalBytes) =>
+              onUploadProgress?.call(index, sentBytes, totalBytes),
         ),
       );
+    }
+
+    if (_client2On(Client2Feature.albumPipeline)) {
+      // Т3.1 (доля `album_pipeline_share`): два снимка грузятся разом.
+      prepared.addAll(
+        await runOrderedUploadPool<_PreparedAttachmentUpload>(
+          count: validated.length,
+          concurrency: 2,
+          task: uploadAt,
+        ),
+      );
+    } else {
+      for (var index = 0; index < validated.length; index++) {
+        prepared.add(await uploadAt(index));
+      }
     }
     _dropAlbumItemsCancelledAfterUpload(prepared, cancelTokens);
     // Everything got cancelled → treat as a full-album cancel; nothing left
@@ -50565,7 +53371,7 @@ class AppController {
         expiresAtMs: uploaded.expiresAtMs,
         createdAtMs: createdAt,
       );
-      final eventId = _uuid.v4();
+      final eventId = _presetEventIdAt(presetEventIds, index) ?? _uuid.v4();
       final payload = E2ePayloadV1(
         senderDeviceId: did,
         createdAtMs: createdAt,
@@ -50714,33 +53520,49 @@ class AppController {
       }
 
       var queuedTargets = 0;
+      // Аудит 27.11.2026, п. 10: что уже поставлено в очередь — по снимку
+      // альбома и устройству, чтобы повтор не дублировал дошедшее.
+      final queuedPairs = <String>{};
+      var fanoutSkipped = 0;
+      var retrying = false;
+      Future<void> enqueueEventToDevice(
+        String localEventId,
+        String toDeviceId,
+      ) async {
+        final payloadBytes = payloadBytesByEvent[localEventId];
+        if (payloadBytes == null) return;
+        final msgId = _uuid.v4();
+        final wire = await _encryptToPeerSerialized(
+          ratchet: ratchet,
+          selfDeviceId: did,
+          peerProfileId: resolvedPeerProfileId,
+          peerDeviceId: toDeviceId,
+          plaintext: payloadBytes,
+        );
+        final at = retrying ? DateTime.now().millisecondsSinceEpoch : baseNow;
+        await db.outboxUpsert(
+          msgId: msgId,
+          toDeviceId: toDeviceId,
+          ciphertextB64: base64Encode(wire),
+          ttlSeconds: _outboxUserMessageTtlSeconds,
+          state: 'pending',
+          attemptCount: 0,
+          nextRetryAtMs: at,
+          createdAtMs: at,
+          transportMetaJson: transportMetaByEvent[localEventId],
+          eventIdRef: localEventId,
+        );
+        queuedPairs.add('$localEventId|$toDeviceId');
+      }
       for (final localEventId in localEventIds) {
         final payloadBytes = payloadBytesByEvent[localEventId];
         if (payloadBytes == null) continue;
         for (final toDeviceId in targets) {
           try {
-            final msgId = _uuid.v4();
-            final wire = await _encryptToPeerSerialized(
-              ratchet: ratchet,
-              selfDeviceId: did,
-              peerProfileId: resolvedPeerProfileId,
-              peerDeviceId: toDeviceId,
-              plaintext: payloadBytes,
-            );
-            await db.outboxUpsert(
-              msgId: msgId,
-              toDeviceId: toDeviceId,
-              ciphertextB64: base64Encode(wire),
-              ttlSeconds: _outboxUserMessageTtlSeconds,
-              state: 'pending',
-              attemptCount: 0,
-              nextRetryAtMs: baseNow,
-              createdAtMs: baseNow,
-              transportMetaJson: transportMetaByEvent[localEventId],
-              eventIdRef: localEventId,
-            );
+            await enqueueEventToDevice(localEventId, toDeviceId);
             queuedTargets++;
           } catch (error) {
+            fanoutSkipped++;
             callLog(
               'AppCtrl',
               'sendAttachmentFiles fanout skip target=$toDeviceId peer=$resolvedPeerProfileId: $error',
@@ -50751,6 +53573,41 @@ class AppController {
       if (queuedTargets == 0) {
         throw AttachmentFailure(
           AttachmentFailureCode.noDeliverableTargetDevices,
+        );
+      }
+      if (fanoutSkipped > 0) {
+        retrying = true;
+        // Устройство «дошло», только когда у него весь альбом.
+        final reached = <String>{
+          for (final d in targets)
+            if (localEventIds.every(
+              (e) =>
+                  !payloadBytesByEvent.containsKey(e) ||
+                  queuedPairs.contains('$e|$d'),
+            ))
+              d,
+        };
+        unawaited(
+          _retrySkippedFanoutTargets(
+            peerProfileId: resolvedPeerProfileId,
+            selfDeviceId: did,
+            targets: targets,
+            reached: reached,
+            kind: 'sendAttachmentFiles',
+            enqueue: (toDeviceId) async {
+              Object? failure;
+              for (final e in localEventIds) {
+                if (!payloadBytesByEvent.containsKey(e)) continue;
+                if (queuedPairs.contains('$e|$toDeviceId')) continue;
+                try {
+                  await enqueueEventToDevice(e, toDeviceId);
+                } catch (error) {
+                  failure ??= error;
+                }
+              }
+              if (failure != null) throw failure;
+            },
+          ),
         );
       }
       _changed.add(null);
@@ -50804,6 +53661,9 @@ class AppController {
   }
 
   Future<List<String>> sendGroupAttachmentFiles({
+    /// Т2.5: номер сообщения, выданный заранее (заготовка хранится с ним в
+    /// базе — после перезапуска видно, записано ли сообщение). `null` — новый.
+    List<String>? presetEventIds,
     AttachmentEventFlags flags = AttachmentEventFlags.none,
     required String groupId,
     required List<AttachmentFileSendRequest> files,
@@ -50883,28 +53743,40 @@ class AppController {
       firstItemFailure ??= error;
       onItemFailed?.call(index, error);
     }
-    for (var index = 0; index < validated.length; index++) {
+    Future<_PreparedAttachmentUpload?> uploadAt(int index) {
       final token = _cancelTokenAt(cancelTokens, index);
       if (token?.isCanceled == true) {
-        prepared.add(null);
-        continue;
+        return Future<_PreparedAttachmentUpload?>.value(null);
       }
-      prepared.add(
-        await uploadAlbumItem<_PreparedAttachmentUpload>(
-          index: index,
+      return uploadAlbumItem<_PreparedAttachmentUpload>(
+        index: index,
+        cancelToken: token,
+        onItemFailed: onItemFailed == null ? null : noteItemFailure,
+        upload: () => _uploadValidatedAttachmentFile(
+          input: validated[index],
+          attachments: attachments,
+          tempDir: tempDir,
           cancelToken: token,
-          onItemFailed: onItemFailed == null ? null : noteItemFailure,
-          upload: () => _uploadValidatedAttachmentFile(
-            input: validated[index],
-            attachments: attachments,
-            tempDir: tempDir,
-            cancelToken: token,
-            onStage: onStage,
-            onUploadProgress: (sentBytes, totalBytes) =>
-                onUploadProgress?.call(index, sentBytes, totalBytes),
-          ),
+          onStage: onStage,
+          onUploadProgress: (sentBytes, totalBytes) =>
+              onUploadProgress?.call(index, sentBytes, totalBytes),
         ),
       );
+    }
+
+    if (_client2On(Client2Feature.albumPipeline)) {
+      // Т3.1 (доля `album_pipeline_share`): два снимка грузятся разом.
+      prepared.addAll(
+        await runOrderedUploadPool<_PreparedAttachmentUpload>(
+          count: validated.length,
+          concurrency: 2,
+          task: uploadAt,
+        ),
+      );
+    } else {
+      for (var index = 0; index < validated.length; index++) {
+        prepared.add(await uploadAt(index));
+      }
     }
     _dropAlbumItemsCancelledAfterUpload(prepared, cancelTokens);
     if (prepared.every((p) => p == null)) {
@@ -50941,7 +53813,7 @@ class AppController {
       if (item == null) continue; // cancelled item — no event for it
       final input = item.input;
       final uploaded = item.uploaded;
-      final messageId = _uuid.v4();
+      final messageId = _presetEventIdAt(presetEventIds, index) ?? _uuid.v4();
       RelayRoomMessageAdmissionResult? admission;
       if (_useAuthoritativeRoomRelay) {
         admission = await _admitAuthoritativeRoomMessage(
@@ -51350,10 +54222,18 @@ class AppController {
         intents: pendingReceiptIntents,
         nowMs: now,
       );
-      await _flushPendingReceiptsBestEffort();
     }
 
+    // 🔴 29.11.2026 (жалоба: «прочитал, вышел на главный — там ещё счётчик,
+    // через несколько секунд гаснет»). Отметка у себя ждала отправки
+    // квитанций: шифрование и сеть, а при сбросах сессии — секунды. Теперь
+    // сначала прочитано у себя (счётчик гаснет сразу), потом квитанции:
+    // намерения уже записаны выше и уйдут, даже если отправка оборвётся.
     await db.markEventsReadByIds(eventIds, readAtMs: now);
+    _changed.add(null);
+    if (pendingReceiptIntents.isNotEmpty) {
+      await _flushPendingReceiptsBestEffort();
+    }
     _kickDisappearingSweep();
     final relay = _relay;
     if (!_transportBlocked) {
@@ -53137,6 +56017,11 @@ class AppController {
     return _handleDelivered(msgId: msgId, ciphertextB64: ciphertextB64);
   }
 
+  /// Стенд ТЗ `TZ_SESSION_RESET_STORM` (Э0): переигровка карантина так же,
+  /// как при открытии приложения. Только для тестов; поведение не меняет.
+  @visibleForTesting
+  Future<void> replayAllQuarantineForTesting() => _replayAllQuarantine();
+
   /// Decrypt + persist one wire from the background inbox isolate. Runs the
   /// real delivery path (so nothing diverges from the foreground); the
   /// foreground-only recovery machinery is suppressed by [_backgroundInboundMode].
@@ -53156,6 +56041,7 @@ class AppController {
     required String msgId,
     required String ciphertextB64,
     bool fromQuarantineReplay = false,
+    int replayWireParkedMs = 0,
   }) async {
     final db = _db;
     final did = _deviceId;
@@ -53452,6 +56338,21 @@ class AppController {
           // fall through to normal failure handling below
         }
       }
+      // 🔴 И-2 (29.11.2026, Р-9): повтор уже принятого рукопожатия. Его
+      // содержимое применено при первом разборе (ключ тратится вместе с
+      // журналом), поэтому — подтвердить и пропустить: без карантина, NACK и
+      // счётчиков поломки, иначе здоровую сессию объявили бы сломанной.
+      if (e is SpentHandshakeReplayException) {
+        _clearDeliveredDecryptBudget(msgId);
+        DiagLog.event('inbox', 'spent_handshake_replay_dropped', {
+          'msg': DiagLog.pfx(msgId),
+          'sender_dev': DiagLog.pfx(e.senderDeviceId),
+          'replay': fromQuarantineReplay,
+        });
+        unawaited(db.localKvCounterInc('spent_handshake_replay'));
+        _healLedgerRecord('replay.spent_handshake');
+        return true;
+      }
       callLog(
         'AppCtrl',
         '_handleDelivered decrypt failed for msgId=$msgId: $e',
@@ -53488,7 +56389,28 @@ class AppController {
         // silently stuck. Claimed once per wire, persistently.
         // Epic B: an epoch-ahead failure needs no NACK — the peer's rekey is
         // already on its way.
-        if (e is! EpochAheadException) {
+        //
+        // 🔴 28.11.2026 (владелец: «2 серые галочки несколько минут, хотя Женя
+        // прочитала»). Конверт, отложенный ДО рождения текущей сессии с этим
+        // устройством, — мёртвая история: сессия уже пересобрана после него,
+        // а новые сообщения с ней расшифровываются. Его неудача ничего не
+        // говорит о сломанной сессии, но каждый повтор (при запуске, при
+        // переподключении, раз в час) слал NACK и «сбрось сессию» — телефон
+        // собеседника пересобирал здоровую сессию, и свежие отметки и
+        // сообщения в этом окне терялись до пересылки. То же правило уже
+        // стоит в уборке восстановления (`quarantineSweepResetDecline`,
+        // ворота 2).
+        final supersededQuiet = await _replayWireSuperseded(
+          senderDeviceId,
+          replayWireParkedMs,
+        );
+        if (supersededQuiet) {
+          DiagLog.event('inbox', 'replay_superseded_quiet', {
+            'msg': DiagLog.pfx(msgId),
+            'sender_dev': DiagLog.pfx(senderDeviceId),
+          });
+        }
+        if (e is! EpochAheadException && !supersededQuiet) {
           unawaited(_nackQuarantinedWireOnce(msgId, senderDeviceId));
           // HEAL FROM THE REPLAY TOO (2026-07-20). This early return used to
           // skip the session-reset escalation below, so a replay could only
@@ -54204,6 +57126,12 @@ class AppController {
         // ЧАСТОТА: пробуем такой конверт раз в час, а не в каждый заход.
         // Починится сессия — он откроется на ближайшей попытке.
         if (_quarantineReplayTooSoon(row, nowMs: DateTime.now().millisecondsSinceEpoch)) {
+          // Старше текущей сессии — без пере-NACK (28.11.2026, см. метод).
+          final stale = await _quietStaleHopelessWire(db, row, sessionEpochMs);
+          if (stale != 0) {
+            if (stale == 2) retiredSuperseded++;
+            continue;
+          }
           skippedHopeless += 1;
           // 🔴 ПАУЗА НЕ ИМЕЕТ ПРАВА ГЛУШИТЬ ЛЕКАРСТВО (ТЗ 16.08, Л-2).
           //
@@ -54229,11 +57157,19 @@ class AppController {
             msgId: qMsgId,
             ciphertextB64: qCipher,
             fromQuarantineReplay: true,
+            replayWireParkedMs: (row['created_at_ms'] as num?)?.toInt() ?? 0,
           );
         } catch (_) {
           ok = false;
         }
         if (ok) {
+          // 🔴 И-1 (29.11.2026, Р-9): отметка «разобрано» — как у обычного
+          // разбора (`relay_client.dart`, applied → inboxMarkSeen). Без неё
+          // relay, ещё державший письмо (расширение уведомлений его не
+          // подтверждает), отдавал его снова, и тот же провод разбирался
+          // второй раз: откат сессии на рукопожатии и ложный сбой MAC на
+          // обычном письме.
+          await db.inboxMarkSeen(qMsgId);
           await db.inboxQuarantineDelete(qMsgId);
           recovered++;
         } else {
@@ -54481,6 +57417,27 @@ class AppController {
 
   bool _quarantineReplayAllInFlight = false;
 
+  /// Т1.1: где остановился прошлый проход (вышел бюджет или полная страница) —
+  /// следующий продолжает отсюда, а не снова с 500 старейших.
+  ({int createdAtMs, String msgId})? _quarantineReplayCursor;
+
+  /// Включено ли исправление [f] блока `client2` для этого устройства.
+  bool _client2On(Client2Feature f) =>
+      client2AllOnForCheckBuild ||
+      _client2Flags.enabledFor(f, _deviceId ?? '');
+
+  /// Проверочная сборка (27.11.2026): все исправления `client2` включены на
+  /// этом устройстве без доли на сервере — чтобы проверить их на своих
+  /// телефонах, не трогая живых пользователей. Включается только флагом
+  /// сборки `SECRETLY_CLIENT2_ALL` (скрипты сборки принимают его лишь с
+  /// меткой не `store…`), и даже тогда сборка с меткой `store…` его не
+  /// слушает — в магазин такое уйти не может.
+  static const bool _client2AllEnv = bool.fromEnvironment(
+    'SECRETLY_CLIENT2_ALL',
+  );
+  static bool get client2AllOnForCheckBuild =>
+      _client2AllEnv && !_buildMarkerEnv.startsWith('store');
+
   Future<void> _replayAllQuarantine() async {
     final db = _db;
     if (db == null) return;
@@ -54489,9 +57446,40 @@ class AppController {
     try {
       final count = await db.inboxQuarantineCountAll();
       if (count <= 0) return;
-      final rows = await db.inboxQuarantineListAll(limit: 500);
+      // Т1.1 (под долей `quarantine_sql_filter_share`): «можно пробовать» —
+      // в самом запросе, с продолжением от прошлого прохода.
+      final sqlFilter = _client2On(Client2Feature.quarantineSqlFilter);
+      const pageLimit = 500;
+      final startNowMs = DateTime.now().millisecondsSinceEpoch;
+      final cursor = sqlFilter ? _quarantineReplayCursor : null;
+      final rows = sqlFilter
+          ? await db.inboxQuarantineListReplayable(
+              nowMs: startNowMs,
+              hopelessAfterAttempts: _quarantineHopelessAfterAttempts,
+              retryMs: _quarantineHopelessRetryMs,
+              afterCreatedAtMs: cursor?.createdAtMs,
+              afterMsgId: cursor?.msgId,
+              limit: pageLimit,
+            )
+          : await db.inboxQuarantineListAll(limit: pageLimit);
+      ({int createdAtMs, String msgId})? lastTaken;
       var recovered = 0;
       var skippedHopeless = 0;
+      var retiredSuperseded = 0;
+      // Рождение текущей сессии по отправителю — один запрос на устройство.
+      final epochCache = <String, int>{};
+      Future<int> epochFor(String dev) async {
+        final cached = epochCache[dev];
+        if (cached != null) return cached;
+        var e = 0;
+        try {
+          e = await db.sessionV3EpochFor(dev);
+        } catch (_) {
+          e = 0;
+        }
+        epochCache[dev] = e;
+        return e;
+      }
       final budget = _quarantineReplayBudget;
       final spent = Stopwatch()..start();
       var deferred = 0;
@@ -54500,6 +57488,9 @@ class AppController {
           deferred += 1;
           continue;
         }
+        final rowCreated = (row['created_at_ms'] as num?)?.toInt() ?? 0;
+        final rowMsgId = (row['msg_id'] as String?) ?? '';
+        lastTaken = (createdAtMs: rowCreated, msgId: rowMsgId);
         // PERF(frames): this runs on relay (re)connect and boot — yield per
         // row so a 500-row replay cannot freeze startup/scroll (see the
         // per-sender replay loop above for the rationale).
@@ -54532,6 +57523,14 @@ class AppController {
           // одном пути из двух уже стоила нам трёх замеров (урок 15.08).
           final rowSender =
               ((row['sender_device_id'] as String?) ?? '').trim();
+          // Старше текущей сессии — без NACK (28.11.2026, см. метод).
+          final stale = rowSender.isEmpty
+              ? 0
+              : await _quietStaleHopelessWire(db, row, await epochFor(rowSender));
+          if (stale != 0) {
+            if (stale == 2) retiredSuperseded++;
+            continue;
+          }
           if (rowSender.isNotEmpty) {
             unawaited(_nackQuarantinedWireOnce(
               qMsgId,
@@ -54547,11 +57546,19 @@ class AppController {
             msgId: qMsgId,
             ciphertextB64: qCipher,
             fromQuarantineReplay: true,
+            replayWireParkedMs: rowCreated,
           );
         } catch (_) {
           ok = false;
         }
         if (ok) {
+          // 🔴 И-1 (29.11.2026, Р-9): отметка «разобрано» — как у обычного
+          // разбора (`relay_client.dart`, applied → inboxMarkSeen). Без неё
+          // relay, ещё державший письмо (расширение уведомлений его не
+          // подтверждает), отдавал его снова, и тот же провод разбирался
+          // второй раз: откат сессии на рукопожатии и ложный сбой MAC на
+          // обычном письме.
+          await db.inboxMarkSeen(qMsgId);
           await db.inboxQuarantineDelete(qMsgId);
           recovered++;
         } else {
@@ -54559,7 +57566,27 @@ class AppController {
             msgId: qMsgId,
             nowMs: DateTime.now().millisecondsSinceEpoch,
           );
+          // Fix C и здесь (28.11.2026): общий заход (запуск, переподключение)
+          // и есть тот, что пробует безнадёжные раз в час, — без отставки
+          // мёртвый конверт крутился в нём вечно.
+          final allSender =
+              ((row['sender_device_id'] as String?) ?? '').trim();
+          if (allSender.isNotEmpty &&
+              quarantineWireSuperseded(
+                sessionEpochMs: await epochFor(allSender),
+                wireParkedMs: rowCreated,
+                attemptCount: ((row['attempts'] as num?)?.toInt() ?? 0) + 1,
+              )) {
+            await db.inboxQuarantineDelete(qMsgId);
+            retiredSuperseded++;
+          }
         }
+      }
+      if (retiredSuperseded > 0) {
+        DiagLog.event('inbox', 'quarantine_retired_superseded', {
+          'count': retiredSuperseded,
+          'all': true,
+        });
       }
       if (recovered > 0) {
         DiagLog.event('inbox', 'quarantine_recovered_all', {
@@ -54577,6 +57604,50 @@ class AppController {
       if (deferred > 0) {
         DiagLog.event('inbox', 'quarantine_replay_budget', {
           'deferred': deferred,
+        });
+      }
+      if (sqlFilter) {
+        // Продолжение: бюджет вышел или страница полная — дальше отсюда;
+        // короткая страница без отложенных — круг пройден, снова с начала.
+        if (deferred > 0 || rows.length >= pageLimit) {
+          _quarantineReplayCursor = lastTaken ?? cursor;
+        } else {
+          _quarantineReplayCursor = null;
+        }
+        // «Остывающие» в выборку не попали — их отправителям всё равно
+        // напоминаем (раз в паузу, `_nackQuarantinedWireOnce` сам сдерживает).
+        final cooling = await db.inboxQuarantineListCooling(
+          nowMs: startNowMs,
+          hopelessAfterAttempts: _quarantineHopelessAfterAttempts,
+          retryMs: _quarantineHopelessRetryMs,
+        );
+        for (final row in cooling) {
+          final qMsgId = ((row['msg_id'] as String?) ?? '').trim();
+          final rowSender = ((row['sender_device_id'] as String?) ?? '').trim();
+          if (qMsgId.isEmpty || rowSender.isEmpty) continue;
+          // Старше текущей сессии — без NACK (28.11.2026, см. метод).
+          final stale = await _quietStaleHopelessWire(
+            db,
+            row,
+            await epochFor(rowSender),
+          );
+          if (stale != 0) {
+            if (stale == 2) retiredSuperseded++;
+            continue;
+          }
+          unawaited(
+            _nackQuarantinedWireOnce(
+              qMsgId,
+              rowSender,
+              reNackAfterMs: _quarantineHopelessRetryMs,
+            ),
+          );
+        }
+        DiagLog.event('inbox', 'quarantine_replay_sql', {
+          'taken': rows.length,
+          'cooling': cooling.length,
+          'cursor': _quarantineReplayCursor != null,
+          'retired': retiredSuperseded,
         });
       }
       await db.inboxQuarantinePrune(
@@ -54637,6 +57708,69 @@ class AppController {
     if (nowMs - lastResetAtMs < floorMs) return 'sweep_floor';
     return null;
   }
+
+  /// Конверт отложен ДО рождения текущей сессии с отправителем (см.
+  /// [quarantineWireSuperseded]): его неудача не повод ни для NACK, ни для
+  /// сброса здоровой сессии (28.11.2026). Не знаем — «нет», путь прежний.
+  Future<bool> _replayWireSuperseded(
+    String? senderDeviceId,
+    int wireParkedMs,
+  ) async {
+    final dev = (senderDeviceId ?? '').trim();
+    final db = _db;
+    if (dev.isEmpty || wireParkedMs <= 0 || db == null) return false;
+    try {
+      final epoch = await db.sessionV3EpochFor(dev);
+      return quarantineWireStale(sessionEpochMs: epoch, wireParkedMs: wireParkedMs);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Безнадёжный конверт на паузе: старше текущей сессии с отправителем?
+  /// (28.11.2026, владелец: «2 серые галочки несколько минут, хотя Женя
+  /// прочитала».) Сессия пересобрана ПОСЛЕ него — пере-NACK лишь заставил бы
+  /// собеседника снова пересобрать здоровую сессию, а свежие отметки и
+  /// сообщения в этом окне приходят только после пересылки. Такой конверт
+  /// молчит, а провалив свои попытки, снимается с повтора (Fix C).
+  /// 0 — не старый (путь прежний), 1 — старый, оставлен, 2 — снят.
+  Future<int> _quietStaleHopelessWire(
+    AppDb db,
+    Map<String, Object?> row,
+    int sessionEpochMs,
+  ) async {
+    final parkedMs = (row['created_at_ms'] as num?)?.toInt() ?? 0;
+    if (!quarantineWireStale(
+      sessionEpochMs: sessionEpochMs,
+      wireParkedMs: parkedMs,
+    )) {
+      return 0;
+    }
+    final msgId = ((row['msg_id'] as String?) ?? '').trim();
+    if (msgId.isNotEmpty &&
+        quarantineWireSuperseded(
+          sessionEpochMs: sessionEpochMs,
+          wireParkedMs: parkedMs,
+          attemptCount: (row['attempts'] as num?)?.toInt() ?? 0,
+        )) {
+      try {
+        await db.inboxQuarantineDelete(msgId);
+        return 2;
+      } catch (_) {
+        return 1;
+      }
+    }
+    return 1;
+  }
+
+  /// Конверт старше текущей сессии с отправителем: сессия родилась ПОСЛЕ
+  /// того, как он лёг в карантин (28.11.2026).
+  @visibleForTesting
+  static bool quarantineWireStale({
+    required int sessionEpochMs,
+    required int wireParkedMs,
+  }) =>
+      sessionEpochMs > 0 && wireParkedMs > 0 && sessionEpochMs > wireParkedMs;
 
   /// Pure predicate for Fix C (2026-07-24, docs/BUG_AUDIT.md / TZ_UNDECRYPTABLE
   /// §Часть3): may a parked quarantine wire be RETIRED as superseded? True iff
@@ -56730,6 +59864,8 @@ class AppController {
         final screenShare = callCmd['screenShare'] == true;
         final sdp = (callCmd['sdp'] as String?)?.trim();
         final candidate = (callCmd['candidate'] as String?)?.trim();
+        final signalReason = (callCmd['reason'] as String?)?.trim();
+        final signalCaps = parseCallSignalCaps(callCmd['caps']);
         final sdpMid = (callCmd['sdpMid'] as String?)?.trim();
         final sdpMLineIndexRaw = callCmd['sdpMLineIndex'];
         final sdpMLineIndex = sdpMLineIndexRaw is num
@@ -56797,6 +59933,33 @@ class AppController {
             continue;
           }
 
+          // ТЗ звонков п. 2.6: пачка ICE разворачивается в обычные `ice` —
+          // менеджер звонков их уже умеет, порядок внутри пачки сохраняется.
+          if (action == 'ice_batch') {
+            for (final c in parseIceBatchCandidates(callCmd['candidates'])) {
+              await _dispatchCallSignal(
+                CallSignalEvent(
+                  action: 'ice',
+                  callId: callId,
+                  callAttemptId: signalCallAttemptId.isEmpty
+                      ? callId
+                      : signalCallAttemptId,
+                  signalId: signalId,
+                  fromProfileId: fromProfileId,
+                  fromDeviceId: senderDeviceId,
+                  media: media == 'video' ? CallMedia.video : CallMedia.audio,
+                  screenShare: screenShare,
+                  sdp: null,
+                  candidate: c.candidate,
+                  sdpMid: c.sdpMid,
+                  sdpMLineIndex: c.sdpMLineIndex,
+                  createdAtMs: signalCreatedAtMs,
+                ),
+              );
+            }
+            handledCommand = true;
+            continue;
+          }
           await _dispatchCallSignal(
             CallSignalEvent(
               action: action,
@@ -56816,6 +59979,10 @@ class AppController {
               sdpMid: (sdpMid == null || sdpMid.isEmpty) ? null : sdpMid,
               sdpMLineIndex: sdpMLineIndex,
               createdAtMs: signalCreatedAtMs,
+              reason: (signalReason == null || signalReason.isEmpty)
+                  ? null
+                  : signalReason,
+              caps: signalCaps,
             ),
           );
         }
@@ -57600,7 +60767,18 @@ class AppController {
                   createdAtMs: DateTime.now().millisecondsSinceEpoch,
                   updatedAtMs: DateTime.now().millisecondsSinceEpoch,
                 );
-                unawaited(_flushPendingReceiptsBestEffort());
+                // 🔴 28.11.2026 (ТЗ «доставлено при закрытом», Н-3): в ФОНЕ
+                // не сливать — как у личных с 02.09. Слив шифрует ВСЮ таблицу
+                // отчётов (и личных тоже) записью храповика из задачи, которую
+                // обрывают по бюджету, а отправить фон их не может. Отчёт уже
+                // сохранён — его отправит основной изолят.
+                if (_backgroundInboundMode) {
+                  DiagLog.event('receipt', 'flush_deferred_background', const {
+                    'room': true,
+                  });
+                } else {
+                  unawaited(_flushPendingReceiptsBestEffort());
+                }
               } catch (e) {
                 // Never let a receipt failure cost the message itself — the
                 // pending table is retried by the receipt reconcile backstop.
@@ -57708,6 +60886,7 @@ class AppController {
             isRu: _isRussianSystemEventLocale,
             result: firstEvent.result,
             direction: firstEvent.direction,
+            endReason: firstEvent.endReason,
             isVideo: firstEvent.hadVideo,
             durationMs: firstEvent.durationMs,
           )
@@ -57867,6 +61046,43 @@ class AppController {
           'convo': DiagLog.pfx(convoId),
           'payload': DiagLog.pfx(dedupPayloadEventId),
         });
+        // 🔴 Н-10 (28.11.2026, проверка 779): повтор шлют, потому что первый
+        // отчёт до отправителя не дошёл (или ушёл по сессии, которую тот
+        // сам потом сбросил). Промолчать — значит оставить его с одной
+        // галочкой до прочтения. Отчёт ставится заново; состояние у
+        // отправителя только растёт, лишний отчёт безвреден, а «прочитано» в
+        // очереди не понижается (`pendingReceiptUpsert`).
+        final dupSenderDev = (senderDeviceId ?? '').trim();
+        final dupSenderPid = (spid ?? '').trim();
+        if (dupSenderPid.isNotEmpty &&
+            dupSenderDev.isNotEmpty &&
+            !isOwnDeviceId(dupSenderDev) &&
+            (_deviceId ?? '').trim().isNotEmpty &&
+            (firstEvent is MsgEventV1 ||
+                firstEvent is AttachmentEventV1 ||
+                firstEvent is StickerEventV1)) {
+          try {
+            final dupNow = DateTime.now().millisecondsSinceEpoch;
+            await db.pendingReceiptUpsert(
+              peerDeviceId: dupSenderDev,
+              peerProfileId: dupSenderPid,
+              payloadEventId: dedupPayloadEventId,
+              convoId: convoId,
+              status: MessageReceiptState.delivered,
+              createdAtMs: dupNow,
+              updatedAtMs: dupNow,
+            );
+            DiagLog.event('receipt', 'redelivered_on_dup', {
+              'peer': DiagLog.pfx(dupSenderPid),
+              'to_dev': DiagLog.pfx(dupSenderDev),
+            });
+            // В фоне слив сам выходит (Э0) — отчёт заберёт проход Э1 или
+            // приложение.
+            unawaited(_flushPendingReceiptsBestEffort().catchError((_) => 0));
+          } catch (_) {
+            // Не записалось — как было до правки: только подтверждение.
+          }
+        }
         return true; // already applied under another relay msg_id — ACK, no dup
       }
     }
@@ -58272,6 +61488,76 @@ class AppController {
     return null;
   }
 
+  /// 🔴 Аудит 27.11.2026, п. 10. Сбой шифрования или записи очереди для
+  /// одного устройства получателя (нет сессии и сервер ключей ответил 429,
+  /// база занята) пропускал это устройство молча: второй телефон или ПК
+  /// собеседника не получал вложение никогда. У текста повтор уже был
+  /// (FIX-C4); здесь тот же — сразу, по свежему списку устройств через тот
+  /// же фильтр «только проверенные», — и ещё раз через [delay]. Получатель
+  /// отбрасывает дубли по payload_event_id; дошедшим устройствам повтор не
+  /// шлёт ([reached]). Только устройства исходной рассылки ([targets]):
+  /// явные адресаты (пакет для ПК) не расширяются до всех устройств, новые
+  /// не добавляются. Смена профиля или устройства — повтор не идёт.
+  Future<void> _retrySkippedFanoutTargets({
+    required String peerProfileId,
+    required String selfDeviceId,
+    required List<String> targets,
+    required Set<String> reached,
+    required Future<void> Function(String toDeviceId) enqueue,
+    required String kind,
+    Duration delay = const Duration(seconds: 30),
+  }) async {
+    final dbAtStart = _db;
+    Future<int> pass() async {
+      if (!identical(_db, dbAtStart) || _deviceId != selfDeviceId) return 0;
+      final fresh = await _verifiedTargetsOnly(
+        peerProfileId,
+        await _listRecipientDevicesForSend(
+          peerProfileId: peerProfileId,
+          selfDeviceId: selfDeviceId,
+          forceRefresh: true,
+        ),
+      );
+      var missing = 0;
+      var queued = 0;
+      for (final toDeviceId in fresh) {
+        if (!targets.contains(toDeviceId)) continue;
+        if (reached.contains(toDeviceId)) continue;
+        try {
+          await enqueue(toDeviceId);
+          reached.add(toDeviceId);
+          queued++;
+          DiagLog.event('send', 'fanout_retry_ok', {
+            'kind': kind,
+            'peer': DiagLog.pfx(peerProfileId),
+            'to_dev': DiagLog.pfx(toDeviceId),
+          });
+        } catch (e) {
+          missing++;
+          DiagLog.event('send', 'fanout_retry_skip', {
+            'kind': kind,
+            'peer': DiagLog.pfx(peerProfileId),
+            'to_dev': DiagLog.pfx(toDeviceId),
+            'reason': _classifyShortReason(e),
+          });
+        }
+      }
+      if (queued > 0) {
+        _changed.add(null);
+        _kickRelayOutbox();
+      }
+      return missing;
+    }
+
+    try {
+      if (await pass() == 0) return;
+      await Future<void>.delayed(delay);
+      await pass();
+    } catch (_) {
+      // Повтор — сверх обычной доставки; его сбой ничего не ломает.
+    }
+  }
+
   Future<Uint8List> _encryptToPeerSerialized({
     required RatchetSessionManagerV3 ratchet,
     required String selfDeviceId,
@@ -58426,6 +61712,28 @@ class AppController {
   void _forceSessionResetPing(String peerDeviceId, String cause) {
     if (_backgroundInboundMode) return; // foreground heals; bg has no relay
     if (peerDeviceId.isEmpty) return;
+    // 🔴 Р-3 (heal1, 29.11.2026): «принудительный» обходил и выбор ведущего
+    // (меньший идентификатор начинает, больший ждёт 2,5 с), и 30-секундный
+    // тормоз — обе стороны сбрасывали разом, сбросы встречались в пути.
+    // Молчание — догадка, а не факт: ему хватит обычного пути с ведущим.
+    // Остальные причины остаются немедленными, но не чаще тормоза.
+    if (_heal1On(Heal1Feature.forceResetLeader)) {
+      // «Не доходят» остаётся немедленным: следом за ним в ту же очередь
+      // шифрования ставится повтор недоставленного, и он должен уйти уже по
+      // новой сессии.
+      if (cause == _resetCausePeerSilent) {
+        _scheduleSessionResetPing(peerDeviceId, cause);
+        return;
+      }
+      final lastAt = _sessionResetPingAtMs[peerDeviceId] ?? 0;
+      final sinceMs = DateTime.now().millisecondsSinceEpoch - lastAt;
+      if (sinceMs >= 0 && sinceMs < _sessionResetPingDebounceMs) {
+        _recoveryDeclined('reset_ping', 'force_debounce:$cause',
+            deviceId: peerDeviceId);
+        _healLedgerRecord('declined.force_debounce');
+        return;
+      }
+    }
     // Fix D: dispatching immediately supersedes any pending grace-delayed ping.
     _resetPingGraceTimers.remove(peerDeviceId)?.cancel();
     _sessionResetPingAtMs[peerDeviceId] = DateTime.now().millisecondsSinceEpoch;
@@ -58758,6 +62066,18 @@ class AppController {
       peerProfileId = (await _resolveProfileIdForDevice(dev)) ?? '';
     } catch (_) {}
     try {
+      // 🔴 Э0 п. 4 (28.11.2026, Н-5): до сих пор этот NACK не сохранялся —
+      // `pendingReceiptUpsert` пропускал только delivered/read — и не уходил
+      // ни разу. Включать разом нельзя (лавина пересылок), поэтому — долей
+      // `nack_store_share`; при выключенной только считаем, сколько ушло бы.
+      if (!_client3On(Client3Feature.nackStore)) {
+        unawaited(db.localKvCounterInc('nack_would_send').catchError((_) {}));
+        DiagLog.event('receipt', 'nack_not_stored', {
+          'msg': DiagLog.pfx(id),
+          'dev': DiagLog.pfx(dev),
+        });
+        return;
+      }
       await db.pendingReceiptUpsert(
         peerDeviceId: dev,
         peerProfileId: peerProfileId.isEmpty ? null : peerProfileId,
@@ -58766,6 +62086,7 @@ class AppController {
         status: MessageReceiptState.nackUndecryptable,
         createdAtMs: now,
         updatedAtMs: now,
+        allowNack: true,
       );
       DiagLog.event('receipt', 'nack_enqueued', {
         'msg': DiagLog.pfx(id),
@@ -59997,6 +63318,7 @@ class AppController {
     if (_senderConvergenceSweepRunning) return;
     final db = _db;
     if (db == null) return;
+    if (_healDetectorsHeld('sender_convergence')) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastSenderConvergenceSweepAtMs <
         _senderConvergenceSweepCadenceMs) {
@@ -60095,6 +63417,24 @@ class AppController {
                   ? _senderConvergenceBackoffMaxShift
                   : streak);
           if (now - lastReset < floorMs) continue;
+          // 🔴 Р-5 (heal1): relay ещё держит наши письма этому устройству —
+          // оно их не забирало (спит, выключено). Отчёта нет не потому, что
+          // сессия сломана; сброс и копии только плодят письма в его ящике.
+          if (_heal1On(Heal1Feature.resendHeldGate)) {
+            final held = await _relayHeldOurUnackedTo(
+              peerProfileId: peerProfileId,
+              deviceId: deviceId,
+            );
+            if (held != null && held > 0) {
+              DiagLog.event('inbox', 'converge_skip_relay_holds', {
+                'peer': DiagLog.pfx(peerProfileId),
+                'dev': DiagLog.pfx(deviceId),
+                'held': held,
+              });
+              _healLedgerRecord('declined.relay_holds');
+              continue;
+            }
+          }
           _convergenceRekeyStreakByDevice[deviceId] = streak + 1;
           DiagLog.event('inbox', 'sender_convergence_rekey', {
             'peer': DiagLog.pfx(peerProfileId),
@@ -60135,6 +63475,7 @@ class AppController {
   /// молчание свежего события не доказывает недоставку (фоновый получатель без
   /// квитанций — живой случай `6abd3ab8`).
   static const int _resendHeldZeroMinAgeMs = 30 * 60 * 1000;
+  static const int _resendHeldZeroMinAgeHeal1Ms = 2 * 60 * 1000;
 
   /// Re-entrancy guard around [_resendUndeliveredDirectInner].
   ///
@@ -60248,6 +63589,12 @@ class AppController {
     } catch (_) {
       resendEpoch = 0;
     }
+    // Р-5 (heal1): запас повторов — на сообщение и устройство за всё время.
+    // Эпоха сессии меняется при каждом сбросе и обнуляла запас: шторм сбросов
+    // давал шторм копий (39 копий трёх сообщений в одном ящике, 29.11).
+    // Разовое спасение при пустом relay (Л-3) по-прежнему — на эпоху.
+    final heldGate = _heal1On(Heal1Feature.resendHeldGate);
+    final budgetEpoch = heldGate ? 0 : resendEpoch;
     List<Map<String, Object?>> events;
     try {
       // Two ways a message can be owed to this peer. The default (local_state
@@ -60343,12 +63690,27 @@ class AppController {
       // всё ещё нет квитанции, заслуживает ОДНОЙ пере-шифровки на эпоху сессии
       // (клейм ниже в цикле) — под свежей сессией она открывается, под мёртвой
       // припаркуется и добудет NACK.
+      // 🔴 Р-5 (heal1): relay держит наши прежние копии — получатель их ещё
+      // не забирал. Новая копия ничего не ускорит, только ляжет рядом.
+      if (heldGate && held != null && held > 0) {
+        DiagLog.event('send', 'resend_skip_relay_holds', {
+          'dev': DiagLog.pfx(peerDeviceId),
+          'held': held,
+        });
+        _healLedgerRecord('declined.resend_relay_holds');
+        return;
+      }
       if (held == 0) {
         final gateNow = DateTime.now().millisecondsSinceEpoch;
+        // Р-5 (heal1): забрал, а отчёта нет — повтор через 2 минуты, а не 30:
+        // живой получатель отвечает отчётом за секунды.
+        final minAgeMs = heldGate
+            ? _resendHeldZeroMinAgeHeal1Ms
+            : _resendHeldZeroMinAgeMs;
         events = events
             .where((r) {
               final made = (r['created_at_ms'] as num?)?.toInt() ?? 0;
-              return made > 0 && gateNow - made >= _resendHeldZeroMinAgeMs;
+              return made > 0 && gateNow - made >= minAgeMs;
             })
             .toList(growable: false);
         if (events.isEmpty) return;
@@ -60390,7 +63752,7 @@ class AppController {
         await db.resendBudgetGrantBonus(
           eventId: eventId,
           deviceId: peerDeviceId,
-          epoch: resendEpoch,
+          epoch: budgetEpoch,
           maxBonus: _resendUndeliveredMaxNackBonus,
           nowMs: now,
         );
@@ -60402,7 +63764,7 @@ class AppController {
       if (!await db.resendBudgetHasRoom(
         eventId: eventId,
         deviceId: peerDeviceId,
-        epoch: resendEpoch,
+        epoch: budgetEpoch,
         maxAttempts: _resendUndeliveredMaxLifetimeAttempts,
       )) {
         DiagLog.event('send', 'resend_budget_spent', {
@@ -60415,6 +63777,28 @@ class AppController {
         // одну галочку, неотличимую от «собеседник просто не открыл чат».
         // Только для собеседника с одним устройством: при нескольких этот
         // счёт per-device и событие ещё может доехать через другое.
+        //
+        // 🔴 30.11.2026 (владелец: «пользователи думают, что ошибка, и пишут
+        // мне, почему смс не ушли»). Красили и тогда, когда реле отвечало
+        // «лежит, получатель не забирал»: у Жени три сообщения стали красными,
+        // пока телефон друга 9 часов был не в сети, — и все три дошли, когда
+        // он появился. Как у Telegram, WhatsApp, Signal: пока письмо на
+        // сервере, это одна серая галочка, а не ошибка. Красная — только
+        // когда реле ПРЯМО ответило «у меня нет» (забрал и квитанции нет —
+        // случай Л-4, либо срок хранения вышел). Спросить не вышло — тоже не
+        // красим: следующий проход спросит снова.
+        final held = await _relayHeldCopiesOfEvent(
+          eventId: eventId,
+          deviceId: peerDeviceId,
+        );
+        if (held != 0) {
+          DiagLog.event('send', 'undelivered_mark_skipped', {
+            'event': DiagLog.pfx(eventId),
+            'dev': DiagLog.pfx(peerDeviceId),
+            'held': held?.toString() ?? 'unknown',
+          });
+          continue;
+        }
         try {
           final devs = await db.contactDevicesList(peerProfileId);
           if (devs.length <= 1 &&
@@ -60568,7 +63952,7 @@ class AppController {
           msgId: msgId,
           eventId: eventId,
           deviceId: peerDeviceId,
-          epoch: resendEpoch,
+          epoch: budgetEpoch,
         );
         _resendUndeliveredAtMs[resendKey] = now;
         resent++;
@@ -60794,6 +64178,7 @@ class AppController {
   /// of which path scheduled it. The archive keeps stragglers decryptable.
   void _dispatchSessionResetPing(String peerDeviceId, String cause) {
     if (peerDeviceId.isEmpty) return;
+    _healThrottleDirty();
     // 🔴 СЕБЕ ПИНГ СБРОСА НЕ ШЛЁМ (23.08.2026).
     //
     // Проверялась только пустота идентификатора, и собственное устройство,
@@ -60890,6 +64275,7 @@ class AppController {
         });
         _sessionResetCauseCounts[cause] =
             (_sessionResetCauseCounts[cause] ?? 0) + 1;
+        _healLedgerRecord('reset.$cause');
         // Successfully queued — clear from the deferred retry set so we don't
         // resend on the next reconnect (outbox handles its own retry from here).
         _sessionResetRetryDeviceIds.remove(peerDeviceId);
@@ -61964,6 +65350,10 @@ class AppController {
   Future<void> dispose() async {
     _disappearingSweepTimer?.cancel();
     _coalescedChangedTimer?.cancel();
+    _messageStateChangedTimer?.cancel();
+    if (PushWakeService.mainIsolateBackgroundDrain == _iosBackgroundWakeDrain) {
+      PushWakeService.mainIsolateBackgroundDrain = null;
+    }
     _disappearingSweepTimer = null;
     _stickerSyncDelayTimer?.cancel();
     await _shutdownTransportPaths();
@@ -62883,12 +66273,19 @@ class Contact {
     this.coverImagePath,
     this.emojiStatus,
     this.premiumBadge = false,
+    this.displayNameIsCustom = false,
   });
 
   final String profileId;
   final String? displayName;
   final String? avatarPath;
   final String? emoji;
+
+  /// Имя задано человеком вручную (переименовал контакт). Иначе
+  /// [displayName] — ник собеседника, который обновляется с сервера.
+  /// Нужен резервной копии: без него восстановление считало ручными ВСЕ
+  /// имена, и ники застывали навсегда (поле 27.11.2026, «John»).
+  final bool displayNameIsCustom;
 
   /// Premium emoji status (cosmetic, from the peer's published profile_meta) —
   /// a single emoji shown next to the name. Null/empty → none.
@@ -63751,6 +67148,8 @@ class CallSignalEvent {
     required this.sdpMid,
     required this.sdpMLineIndex,
     required this.createdAtMs,
+    this.reason,
+    this.caps = const <String>[],
   });
 
   final String action;
@@ -63766,6 +67165,12 @@ class CallSignalEvent {
   final String? sdpMid;
   final int? sdpMLineIndex;
   final int createdAtMs;
+
+  /// Причина отказа (`busy` — собеседник уже разговаривал), иначе `null`.
+  final String? reason;
+
+  /// Возможности собеседника из приглашения/ответа (ТЗ звонков п. 2.4/2.6).
+  final List<String> caps;
 
   /// Сериализация для очереди сигналов через границу изолята.
   ///
@@ -63785,6 +67190,8 @@ class CallSignalEvent {
     'sdp_mid': sdpMid,
     'sdp_m_line_index': sdpMLineIndex,
     'created_at_ms': createdAtMs,
+    if (reason != null) 'reason': reason,
+    if (caps.isNotEmpty) 'caps': caps,
   };
 
   static CallSignalEvent? fromJson(Map<Object?, Object?> json) {
@@ -63809,6 +67216,8 @@ class CallSignalEvent {
       sdpMid: json['sdp_mid'] as String?,
       sdpMLineIndex: rawIndex is num ? rawIndex.toInt() : null,
       createdAtMs: (json['created_at_ms'] as num?)?.toInt() ?? 0,
+      reason: (json['reason'] as String?)?.trim(),
+      caps: parseCallSignalCaps(json['caps']),
     );
   }
 }

@@ -16,7 +16,13 @@ import 'chat/chat_list_row_parts.dart';
 import 'chat_screen.dart';
 import 'favorites_title.dart';
 import 'icons/app_icons.dart';
+import 'haptics.dart';
+import 'motion/capsule_pulse.dart';
+import 'motion/cross_width.dart';
+import 'motion/glass_match.dart';
+import 'motion/marmalade_icons.dart';
 import 'motion/motion.dart';
+import 'motion/rolling_text.dart';
 import 'security_lock_flow.dart';
 import 'wave1_l10n.dart';
 import 'widgets/avatar_initials.dart';
@@ -28,6 +34,7 @@ import 'widgets/liquid_pressable.dart';
 import 'package:secretly_app/ui/icons/adaptive_icons.dart';
 import 'widgets/elite_badge_mark.dart';
 import 'home/home_back_guard.dart';
+import 'widgets/ios_row_separator.dart';
 
 
 class PersonalChatsScreen extends StatefulWidget {
@@ -192,13 +199,7 @@ class _PersonalChatsScreenState extends State<PersonalChatsScreen> {
                   // cancel + count + "move to main". A separate glass segment
                   // below switches Personal↔Archive with the nav-bar jelly.
                   Widget buildHeader() {
-                    final Widget leftIsland;
-                    if (!_selectionMode) {
-                      leftIsland = FrostedHeaderIsland(
-                        radius: 22,
-                        height: 44,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: Row(
+                    final Widget normalRow = Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             LiquidIconButton(
@@ -219,29 +220,53 @@ class _PersonalChatsScreenState extends State<PersonalChatsScreen> {
                               ),
                             ),
                           ],
-                        ),
-                      );
-                    } else {
-                      leftIsland = FrostedHeaderIsland(
-                        radius: 22,
-                        height: 44,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: Row(
+                        );
+                    final Widget selectionRow = Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            LiquidIconButton(
-                              icon: AdaptiveIcons.close,
-                              tooltip: _label(
-                                context,
-                                ru: 'Отмена',
-                                en: 'Cancel',
+                            // 04.12.2026: v2 — крестик рождается из «<»
+                            // (та же стрелка, что слева в обычном виде).
+                            if (motionV2Active)
+                              Tooltip(
+                                message: _label(
+                                  context,
+                                  ru: 'Отмена',
+                                  en: 'Cancel',
+                                ),
+                                child: LiquidPressable(
+                                  onTap: _clearSelection,
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(10),
+                                    child: Builder(
+                                      builder: (context) => MarmaladeIcon(
+                                        MarmaladeKind.back,
+                                        size: 26,
+                                        color: IconTheme.of(context).color ??
+                                            Theme.of(context)
+                                                .colorScheme
+                                                .onSurface,
+                                        open: true,
+                                        animateIn: true,
+                                        strokeScale: 1.25,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else
+                              LiquidIconButton(
+                                icon: AdaptiveIcons.close,
+                                tooltip: _label(
+                                  context,
+                                  ru: 'Отмена',
+                                  en: 'Cancel',
+                                ),
+                                size: 22,
+                                onPressed: _clearSelection,
                               ),
-                              size: 22,
-                              onPressed: _clearSelection,
-                            ),
                             Padding(
                               padding: const EdgeInsets.symmetric(horizontal: 6),
-                              child: Text(
+                              child: RollingText(
                                 '${_selected.length}',
                                 style: const TextStyle(
                                   fontSize: 17,
@@ -262,6 +287,62 @@ class _PersonalChatsScreenState extends State<PersonalChatsScreen> {
                                   : () => _moveSelectedToMain(selectedConvos),
                             ),
                           ],
+                        );
+                    Widget leftIsland;
+                    if (!_selectionMode) {
+                      leftIsland = FrostedHeaderIsland(
+                        radius: 22,
+                        height: 44,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: normalRow,
+                      );
+                    } else {
+                      leftIsland = FrostedHeaderIsland(
+                        radius: 22,
+                        height: 44,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: selectionRow,
+                      );
+                    }
+
+                    // v2: один остров на оба состояния — «← Личные» и
+                    // «✕ N ⤴» перетекают друг в друга по ширине, значки
+                    // уходят в 0,2 с размытием, капсула вздрагивает
+                    // (как шапка чата Telegram при выделении).
+                    if (motionV2Active) {
+                      leftIsland = CapsulePulse(
+                        trigger: _selectionMode,
+                        child: FrostedHeaderIsland(
+                          radius: 22,
+                          height: 44,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: TweenAnimationBuilder<double>(
+                            tween: Tween<double>(
+                              end: _selectionMode ? 1.0 : 0.0,
+                            ),
+                            duration: Springs.island.settle,
+                            curve: Springs.island.curve,
+                            builder: (context, t, _) => CrossWidth(
+                              t: t,
+                              alignment: Alignment.centerLeft,
+                              from: GlassMatch(
+                                progress: 1 - t,
+                                alignment: Alignment.centerLeft,
+                                child: IgnorePointer(
+                                  ignoring: _selectionMode,
+                                  child: normalRow,
+                                ),
+                              ),
+                              to: GlassMatch(
+                                progress: t,
+                                alignment: Alignment.centerLeft,
+                                child: IgnorePointer(
+                                  ignoring: !_selectionMode,
+                                  child: selectionRow,
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
                       );
                     }
@@ -388,9 +469,15 @@ class _PersonalChatsScreenState extends State<PersonalChatsScreen> {
                           openBuilder: (_, __) => chatDestination,
                           closedBuilder: (context, openContainer) {
                             return InkWell(
-                              onLongPress: () => _toggleSelected(c.convoId),
+                              // 04.12.2026: отклики как на главной — вход в
+                              // выбор средний, отметка — щелчок.
+                              onLongPress: () {
+                                Haptics.confirm();
+                                _toggleSelected(c.convoId);
+                              },
                               onTap: () async {
                                 if (_selectionMode) {
+                                  Haptics.tap();
                                   _toggleSelected(c.convoId);
                                   return;
                                 }
@@ -527,7 +614,10 @@ class _PersonalChatsScreenState extends State<PersonalChatsScreen> {
                                       ),
                                       const SizedBox(width: 12),
                                       Expanded(
-                                        child: SizedBox(
+                                        child: IosRowSeparator(
+                                          // Тонкая линия iOS под строкой (04.12.2026).
+                                          show: i + 1 < source.length,
+                                          child: SizedBox(
                                           height: 52,
                                           child: Column(
                                             mainAxisAlignment:
@@ -658,6 +748,7 @@ class _PersonalChatsScreenState extends State<PersonalChatsScreen> {
                                               ),
                                             ],
                                           ),
+                                        ),
                                         ),
                                       ),
                                     ],

@@ -110,3 +110,42 @@ class CallSignalCommandCodec {
     ].join(':');
   }
 }
+/// Возможности собеседника из поля `caps` (ТЗ звонков п. 2.4/2.6). Неизвестные
+/// значения и мусор отбрасываются; старые сборки поле не шлют — пустой список.
+List<String> parseCallSignalCaps(Object? raw) {
+  if (raw is! List) return const <String>[];
+  const known = <String>{'ringing', 'ice_batch'};
+  return <String>[
+    for (final v in raw)
+      if (v is String && known.contains(v.trim())) v.trim(),
+  ];
+}
+
+/// Один кандидат из пачки `ice_batch`.
+class IceBatchCandidate {
+  const IceBatchCandidate(this.candidate, this.sdpMid, this.sdpMLineIndex);
+  final String candidate;
+  final String? sdpMid;
+  final int? sdpMLineIndex;
+}
+
+/// Кандидаты из пачки `ice_batch` по порядку; пустые и битые — пропускаются,
+/// не больше 64 за пачку (защита от мусора).
+List<IceBatchCandidate> parseIceBatchCandidates(Object? raw) {
+  if (raw is! List) return const <IceBatchCandidate>[];
+  final out = <IceBatchCandidate>[];
+  for (final item in raw) {
+    if (out.length >= 64) break;
+    if (item is! Map) continue;
+    final c = (item['candidate'] as Object?)?.toString().trim() ?? '';
+    if (c.isEmpty) continue;
+    final mid = (item['sdpMid'] as Object?)?.toString().trim();
+    final idx = item['sdpMLineIndex'];
+    out.add(IceBatchCandidate(
+      c,
+      (mid == null || mid.isEmpty) ? null : mid,
+      idx is num ? idx.toInt() : null,
+    ));
+  }
+  return out;
+}

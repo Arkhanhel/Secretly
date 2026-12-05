@@ -9,10 +9,15 @@ import 'package:crypto/crypto.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/widgets.dart' show WidgetsBinding;
 import 'package:path_provider/path_provider.dart';
 import 'package:whisper_cpp_flutter_plus/whisper_cpp_flutter_plus.dart';
 
 import '../../build_variant.dart';
+import '../motion/frame_stats.dart' show kFrameStats;
+import 'voice_transcript_polish.dart';
+import 'voice_transcription_prefs.dart';
 
 /// On-device voice-message transcription (premium feature #5, Phase 2).
 ///
@@ -24,6 +29,9 @@ import '../../build_variant.dart';
 ///
 /// Everything fails soft (returns null) — transcription is a convenience layer
 /// and must never throw into the chat UI.
+/// Распознавание Apple на iPhone (29.11.2026). `false` — только Whisper.
+const bool kAppleSpeechTranscription = true;
+
 class VoiceTranscriptionService {
   VoiceTranscriptionService._();
   static final VoiceTranscriptionService instance =
@@ -33,7 +41,6 @@ class VoiceTranscriptionService {
   /// плагина; теперь плагин (`whisper_cpp_flutter_plus`, MIT, 05.09.2026) о
   /// моделях ничего не знает и получает готовый путь — файл лежит там же, где
   /// и прежде, поэтому уже скачанные и проверенные модели остаются в силе.
-  static const String _modelName = 'base';
   /// 🔴 РЕВИЗИЯ ПРИБИТА, А НЕ `main` (02.09.2026, SEC-15).
   ///
   /// Раньше здесь стояло `resolve/main/…`. `main` — ПОДВИЖНАЯ ссылка: что по
@@ -44,8 +51,8 @@ class VoiceTranscriptionService {
   /// на телефоне человека.
   static const String _modelRevision =
       '5359861c739e955e79d9a303bcbc70fb988958b1';
-  static const String _modelUrl =
-      'https://huggingface.co/ggerganov/whisper.cpp/resolve/$_modelRevision/ggml-base.bin';
+  static String _modelUrlFor(WhisperModelSpec m) =>
+      'https://huggingface.co/ggerganov/whisper.cpp/resolve/$_modelRevision/ggml-${m.name}.bin';
 
   /// Эталон содержимого модели.
   ///
@@ -58,9 +65,19 @@ class VoiceTranscriptionService {
   /// что и файл. Это фиксация известного хорошего состояния, а не независимое
   /// подтверждение, — от подмены В МОМЕНТ фиксации она не защищает, зато
   /// закрывает всё, что случится после.
-  static const String _modelSha256Hex =
-      '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe';
-  static const int _modelSizeBytes = 147951465;
+  //
+  // Суммы и размеры обеих моделей сняты 29.11.2026 с той же прибитой
+  // ревизии (API хранилища, поле lfs.oid) — см. [WhisperModelSpec].
+
+  /// Модель, которой расшифровывать сейчас: «точно» — small (сжатая,
+  /// 190 МБ), «быстро» — base (148 МБ, прежняя). Выбор — в настройках
+  /// расшифровки; по умолчанию «точно».
+  WhisperModelSpec get _spec => VoiceTranscriptionPrefs.instance.accurate
+      ? WhisperModelSpec.small
+      : WhisperModelSpec.base;
+  String get _modelSha256Hex => _spec.sha256Hex;
+  int get _modelSizeBytes => _spec.sizeBytes;
+  String get _modelUrl => _modelUrlFor(_spec);
 
   /// Сколько ждать тишины в потоке скачивания.
   ///
@@ -92,7 +109,7 @@ class VoiceTranscriptionService {
   Future<String> _modelDirPath() async => (await _supportDir('whisper')).path;
 
   Future<File> _modelFile() async =>
-      File('${await _modelDirPath()}/ggml-$_modelName.bin');
+      File('${await _modelDirPath()}/ggml-${_spec.name}.bin');
 
   /// True when the Whisper model is present (so transcription won't need a
   /// 140 MB download). Used to decide whether to show a "download" prompt.
@@ -253,7 +270,35 @@ class VoiceTranscriptionService {
   /// [transcribe]/[ensureModel] call, so this is always safe to call. Also
   /// removes any leftover `.part` from an interrupted download. Best-effort —
   /// never throws.
+  /// Удалить модели, кроме выбранной сейчас (после смены точности):
+  /// держать на телефоне обе — лишние 150–190 МБ.
+  Future<void> deleteOtherModels() async {
+    try {
+      final dir = await _modelDirPath();
+      for (final m in WhisperModelSpec.all) {
+        if (m.name == _spec.name) continue;
+        for (final suffix in <String>['', '.part', _verifiedStampSuffix,
+            '.part$_verifiedStampSuffix']) {
+          final f = File('$dir/ggml-${m.name}.bin$suffix');
+          if (f.existsSync()) f.deleteSync();
+        }
+      }
+    } catch (_) {}
+  }
+
   Future<void> deleteModel() async {
+    try {
+      // Обе модели: «быстрая» могла остаться от прежних версий или выбора.
+      final dir = await _modelDirPath();
+      for (final m in WhisperModelSpec.all) {
+        if (m.name == _spec.name) continue;
+        for (final suffix in <String>['', '.part', _verifiedStampSuffix,
+            '.part$_verifiedStampSuffix']) {
+          final f = File('$dir/ggml-${m.name}.bin$suffix');
+          if (f.existsSync()) f.deleteSync();
+        }
+      }
+    } catch (_) {}
     try {
       final target = await _modelFile();
       final part = File('${target.path}.part');
@@ -331,6 +376,17 @@ class VoiceTranscriptionService {
     } catch (_) {}
   }
 
+  /// Языки телефона (системные настройки), коды вида «ru», «pt_BR».
+  List<String> _deviceLanguages() {
+    try {
+      return WidgetsBinding.instance.platformDispatcher.locales
+          .map((l) => l.languageCode)
+          .toList(growable: false);
+    } catch (_) {
+      return const <String>[];
+    }
+  }
+
   /// Converts [audioPath] to a 16 kHz mono PCM WAV — the format whisper.cpp
   /// expects. Returns the WAV path or null on failure.
   Future<String?> _toWav(String audioPath) async {
@@ -339,10 +395,21 @@ class VoiceTranscriptionService {
     try {
       if (File(out).existsSync()) File(out).deleteSync();
     } catch (_) {}
-    final cmd = '-y -i "$audioPath" -ar 16000 -ac 1 -c:a pcm_s16le "$out"';
-    final session = await FFmpegKit.execute(cmd);
-    final rc = await session.getReturnCode();
-    if (ReturnCode.isSuccess(rc) && File(out).existsSync()) return out;
+    // 29.11.2026: тишина в начале и в конце срезается, длинные паузы
+    // внутри сжимаются до 1,6 с — на долгой тишине Whisper «досочиняет»
+    // текст. Пауза ≥ 1,5 с остаётся, по ней делятся абзацы. Фильтр не
+    // сработал (старый FFmpeg) — как раньше, без него.
+    const trim = 'silenceremove=start_periods=1:start_threshold=-50dB:'
+        'start_silence=0.2:stop_periods=-1:stop_duration=2:'
+        'stop_threshold=-50dB:stop_silence=1.6';
+    for (final filter in <String?>[trim, null]) {
+      final af = filter == null ? '' : '-af "$filter" ';
+      final cmd =
+          '-y -i "$audioPath" $af-ar 16000 -ac 1 -c:a pcm_s16le "$out"';
+      final session = await FFmpegKit.execute(cmd);
+      final rc = await session.getReturnCode();
+      if (ReturnCode.isSuccess(rc) && File(out).existsSync()) return out;
+    }
     return null;
   }
 
@@ -358,6 +425,7 @@ class VoiceTranscriptionService {
     required String eventId,
     required String audioPath,
     String? language,
+    String? appLanguage,
   }) async {
     // Кэш отдаём и в облегчённой сборке: расшифровки, сделанные до перехода на
     // неё, остаются на диске и читаются без плагина.
@@ -365,12 +433,144 @@ class VoiceTranscriptionService {
     if (cached != null) return cached;
     if (!kVoiceTranscriptionAvailable) return null;
     if (!File(audioPath).existsSync()) return null;
-    if (!await ensureModel()) return null;
+    // По одной: две расшифровки сразу подняли бы модель в память дважды
+    // (автоматическая расшифровка входящих идёт пачкой).
+    final previous = _queueTail;
+    final mine = Completer<void>();
+    _queueTail = mine.future;
+    try {
+      await previous;
+    } catch (_) {}
+    try {
+      final again = await cachedTranscript(eventId);
+      if (again != null) return again;
+      return await _transcribeNow(
+        eventId: eventId,
+        audioPath: audioPath,
+        language: language,
+        appLanguage: appLanguage,
+      );
+    } finally {
+      mine.complete();
+    }
+  }
+
+  Future<void> _queueTail = Future<void>.value();
+
+  /// Распознавание Apple на iPhone (см. AppDelegate `SecretlySpeech`).
+  static const MethodChannel _apple = MethodChannel('secretly/speech_transcribe');
+
+  /// Куски от Apple или `null`: не iPhone, язык не поддержан, отказ.
+  Future<List<TxSegment>?> _appleTranscribe(String wavPath, String language) async {
+    // macOS — с 01.12.2026 (ПК): тот же канал, тот же ответ, только на
+    // устройстве (`SpeechTranscribeBridge` в MainFlutterWindow.swift).
+    if (!(Platform.isIOS || Platform.isMacOS) || !kAppleSpeechTranscription) {
+      return null;
+    }
+    try {
+      final reply = await _apple.invokeMethod<Object?>(
+        'transcribe',
+        <String, Object?>{'path': wavPath, 'language': language},
+      ).timeout(const Duration(minutes: 3));
+      if (reply is String) {
+        _debugLog('apple $language: отказ — $reply');
+        return null;
+      }
+      final raw = reply is List ? reply : null;
+      if (raw == null || raw.isEmpty) {
+        _debugLog('apple $language: пусто');
+        return null;
+      }
+      _debugLog('apple $language: ${raw.length} кусков');
+      Duration sec(Object? v) => Duration(
+            milliseconds: ((v is num ? v.toDouble() : 0.0) * 1000).round(),
+          );
+      return <TxSegment>[
+        for (final item in raw)
+          if (item is Map)
+            TxSegment(
+              text: (item['text'] as String?) ?? '',
+              start: sec(item['start']),
+              end: sec(item['end']),
+            ),
+      ];
+    } catch (e) {
+      _debugLog('apple $language: ошибка $e');
+      return null;
+    }
+  }
+
+  /// Журнал пути расшифровки — только в проверочных сборках с замером кадров
+  /// (`Documents/voice_tx.log`, забирается по кабелю). Ни текста, ни имён:
+  /// какой путь, язык, сколько кусков, причина отказа.
+  static Future<void> _debugTail = Future<void>.value();
+  static void _debugLog(String line) {
+    if (!kFrameStats) return;
+    _debugTail = _debugTail.then((_) async {
+      try {
+        final dir = await getApplicationDocumentsDirectory();
+        final f = File('${dir.path}/voice_tx.log');
+        await f.writeAsString(
+          '${DateTime.now().toIso8601String()} $line\n',
+          mode: FileMode.append,
+          flush: true,
+        );
+      } catch (_) {}
+    });
+  }
+
+  Future<String?> _transcribeNow({
+    required String eventId,
+    required String audioPath,
+    String? language,
+    String? appLanguage,
+  }) async {
+    final prefs = VoiceTranscriptionPrefs.instance;
+    await prefs.load();
+    final chosen = prefs.language == 'auto' ? '' : prefs.language;
+    if ((language ?? '').trim().isEmpty && chosen.isNotEmpty) language = chosen;
     String? wav;
     WhisperEngine? engine;
     try {
       wav = await _toWav(audioPath);
       if (wav == null) return null;
+      // iPhone: сначала распознавание Apple — без скачивания модели, сразу с
+      // пунктуацией. Язык — выбранный в настройках, иначе язык приложения.
+      if (Platform.isIOS || Platform.isMacOS) {
+        final appleLang = (language ?? '').trim().isNotEmpty
+            ? language!.trim()
+            : (preferredWhisperLanguages(
+                appLanguage: appLanguage,
+                deviceLanguages: _deviceLanguages(),
+              ).firstOrNull);
+        if (appleLang != null) {
+          final segs = await _appleTranscribe(wav, appleLang);
+          final text = segs == null ? null : assembleTranscript(segs);
+          if (text != null && text.isNotEmpty) {
+            await _cacheTranscript(eventId, text);
+            return text;
+          }
+        }
+      }
+      // Защита от вылета (29.11.2026): Whisper падает в нативном коде целиком
+      // (iPhone 11, iOS 27: abort в планировщике ggml при загрузке small на
+      // Metal). Отметку «загружается» ставим ДО загрузки и снимаем после: если
+      // приложение упало, при следующем запуске модель считается сломанной на
+      // этом телефоне и больше не грузится — вместо вылета на каждом нажатии.
+      // На ПК движка Whisper нет (плагин собран только для Android и iOS):
+      // Apple не справилась — расшифровки нет, модель не качаем.
+      if (Platform.isMacOS) return null;
+      if (prefs.whisperBroken(_spec.name)) {
+        _debugLog('whisper ${_spec.name}: помечена сломанной');
+        if (_spec.name != WhisperModelSpec.base.name &&
+            !prefs.whisperBroken(WhisperModelSpec.base.name)) {
+          await prefs.setAccurate(false);
+          _debugLog('whisper: переходим на base');
+        } else {
+          return null;
+        }
+      }
+      if (!await ensureModel()) return null;
       // 🔴 ПОСЛЕДНЯЯ ПРОВЕРКА ПЕРЕД ПЕРЕДАЧЕЙ РАЗБОРЩИКУ (SEC-15).
       //
       // Прежний плагин при отсутствии модели качал её сам — по подвижной
@@ -389,28 +589,79 @@ class VoiceTranscriptionService {
       // заголовок и отдаёт Float32-сэмплы, которые ждёт whisper.cpp.
       final samples = await WhisperAudio.readWav(File(wav));
       if (samples.isEmpty) return null;
-      engine = await WhisperEngine.load(modelFile.path);
-      final result = await engine
+      _debugLog('whisper ${_spec.name}: загрузка');
+      await prefs.markWhisperLoading(_spec.name);
+      // Без видеоускорения и flash-внимания: именно там падал планировщик
+      // ggml. На процессоре (Accelerate на iPhone) медленнее, но надёжно.
+      engine = await WhisperEngine.load(
+        modelFile.path,
+        config: const WhisperConfig(useGpu: false, useFlashAttention: false),
+      );
+      // Этап 1 качества (29.11.2026), см. voice_transcript_polish.dart.
+      final forced = (language ?? '').trim();
+      final preferred = preferredWhisperLanguages(
+        appLanguage: appLanguage,
+        deviceLanguages: _deviceLanguages(),
+      );
+      Future<WhisperResult> run(String lang, {bool detectOnly = false}) =>
+          engine!
           .transcribe(
             samples,
             options: TranscribeOptions(
-              language: (language == null || language.trim().isEmpty)
-                  ? 'auto'
-                  : language.trim(),
-              // Нужен текст, не субтитры: без меток времени быстрее и
-              // результат — одна строка, как и было с прежним плагином.
-              noTimestamps: true,
+              language: lang,
+              detectLanguage: detectOnly,
+              // Лучший из нескольких вариантов, а не первый попавшийся.
+              strategy: WhisperSamplingStrategy.beamSearch,
+              beamSize: 5,
+              // Метки кусков (не слов) нужны для абзацев по паузам.
+              noTimestamps: false,
               tokenTimestamps: false,
+              // «[музыка]», «(смех)» и прочие неречевые метки — не текст.
+              suppressNonSpeechTokens: true,
+              initialPrompt: initialPromptFor(lang == 'auto' ? null : lang),
             ),
           )
           .result;
-      final text = result.text.trim();
+      // Сначала только определение языка (один проход кодировщика по
+      // первым 30 с, без расшифровки), потом одна расшифровка на выбранном
+      // языке и с образцом грамотной речи для него.
+      var lang = forced;
+      if (lang.isEmpty) {
+        try {
+          final probe = await run('auto', detectOnly: true);
+          lang = shouldRetryWithPreferredLanguage(
+                detected: probe.language,
+                probability: probe.languageProbability,
+                preferred: preferred,
+              )
+              // Короткое голосовое приняли за чужой язык — берём свой.
+              ? preferredLanguageFor(probe.language, preferred)
+              : probe.language.trim().toLowerCase();
+        } catch (_) {
+          lang = '';
+        }
+        if (lang.isEmpty) lang = 'auto';
+      }
+      final result = await run(lang);
+      final text = assembleTranscript([
+            for (final s in result.segments)
+              TxSegment(
+                text: s.text,
+                start: s.start,
+                end: s.end,
+                noSpeechProbability: s.noSpeechProbability,
+              ),
+          ]) ??
+          '';
       if (text.isEmpty) return null;
       await _cacheTranscript(eventId, text);
       return text;
     } catch (_) {
       return null;
     } finally {
+      // Отметка снимается после ВСЕЙ работы модели (загрузка и расшифровка):
+      // нативный вылет возможен на любом из шагов. Исключение Dart — не вылет.
+      await VoiceTranscriptionPrefs.instance.markWhisperLoaded();
       // Модель ~140 МБ в памяти: освобождаем сразу, как и раньше — прежний
       // плагин тоже загружал её на каждый вызов и не держал между сообщениями.
       try {
@@ -421,4 +672,31 @@ class VoiceTranscriptionService {
       } catch (_) {}
     }
   }
+}
+
+/// Модель Whisper: имя файла `ggml-<name>.bin`, размер и сумма с прибитой
+/// ревизии хранилища (29.11.2026).
+@immutable
+class WhisperModelSpec {
+  const WhisperModelSpec._(this.name, this.sizeBytes, this.sha256Hex);
+
+  final String name;
+  final int sizeBytes;
+  final String sha256Hex;
+
+  /// Прежняя: 148 МБ, быстрее, слабее в русском и украинском.
+  static const WhisperModelSpec base = WhisperModelSpec._(
+    'base',
+    147951465,
+    '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe',
+  );
+
+  /// small в сжатом виде: 190 МБ, заметно точнее, в 2–3 раза медленнее.
+  static const WhisperModelSpec small = WhisperModelSpec._(
+    'small-q5_1',
+    190085487,
+    'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb',
+  );
+
+  static const List<WhisperModelSpec> all = <WhisperModelSpec>[base, small];
 }

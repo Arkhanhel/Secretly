@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import '../../../../l10n/app_localizations.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../design/tokens.dart';
 import '../../primitives/desktop_button.dart';
@@ -197,7 +197,7 @@ class DetailsInfoRow extends StatelessWidget {
               ] else if ((copyValue ?? '').isNotEmpty) ...[
                 const SizedBox(width: DSpace.s),
                 Icon(
-                  FluentIcons.copy_24_regular,
+                  CupertinoIcons.doc_on_doc,
                   size: 16,
                   color: hovered ? c.textSecondary : c.textTertiary,
                 ),

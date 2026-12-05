@@ -34,6 +34,10 @@ import 'fullscreen_image_viewer.dart';
 import 'l10n.dart';
 import 'local_image_gallery_dialog.dart';
 import 'motion/app_dialogs.dart';
+import 'home/home_islands.dart' show HomeTab;
+import 'home/home_shell_scope.dart';
+import 'motion/island_hero.dart';
+import 'motion/motion.dart';
 import 'motion/press_feedback.dart';
 import 'my_secretly_id_screen.dart';
 import 'premium/cosmetic_animation_scope.dart';
@@ -57,10 +61,12 @@ import 'settings_screen.dart';
 import 'wave1_l10n.dart';
 import 'widgets/apple_menu.dart';
 import 'widgets/avatar_initials.dart';
+import '../perf/perf_switches.dart';
 import 'widgets/frosted_header_island.dart';
 import 'widgets/liquid_pressable.dart';
 import 'widgets/frosted_top_bar.dart';
 import 'widgets/premium_glass.dart';
+import 'widgets/puffy_island.dart';
 import 'widgets/secretly_glass_sheet.dart';
 import '../security/app_security_manager.dart';
 import 'widgets/broken_media_box.dart';
@@ -531,6 +537,15 @@ class _ProfileScreenState extends State<ProfileScreen>
 
   /// Острова шапки уступают место прилипшим вкладкам галереи: уходят вверх
   /// с затуханием и возвращаются обратно.
+  /// Острова шапки сейчас на экране (не спрятаны под закреплёнными вкладками
+  /// и не погашены оттягиванием) — только тогда они перетекают в острова
+  /// главной.
+  /// Профиль открыт вкладкой главной (а не отдельной страницей).
+  bool _inHomeTab(BuildContext context) =>
+      HomeShellScope.maybeOf(context)?.tab == HomeTab.profile;
+
+  bool _islandVisible() => !_tabsPinned.value && _pullExpand < 0.25;
+
   Widget _hideWhenTabsPinned(Widget child) => ValueListenableBuilder<bool>(
     valueListenable: _tabsPinned,
     child: child,
@@ -624,6 +639,46 @@ class _ProfileScreenState extends State<ProfileScreen>
     );
     _scrollController.addListener(_onHeroScroll);
     _mediaTabs.addListener(() => _tabsPinned.value = _mediaTabs.pinned);
+    _tabsPinned.addListener(_onTopGlassPinned);
+  }
+
+  /// Э1 (ТЗ PERF): верхние острова — фигуры одного слоя стекла (раздельные,
+  /// не сливаются), но только пока видны полностью: стекло общего слоя рисует
+  /// сам слой, и `Opacity` над островом его не гасит. Закрепили вкладки —
+  /// сразу каждый своим слоем (уходят с затуханием); открепили — в общий слой
+  /// после конца анимации возврата (280 мс).
+  bool _topGlassSettled = true;
+  Timer? _topGlassTimer;
+
+  void _onTopGlassPinned() {
+    _topGlassTimer?.cancel();
+    if (_tabsPinned.value) {
+      if (_topGlassSettled && mounted) {
+        setState(() => _topGlassSettled = false);
+      }
+      return;
+    }
+    _topGlassTimer = Timer(const Duration(milliseconds: 320), () {
+      if (mounted && !_tabsPinned.value) {
+        setState(() => _topGlassSettled = true);
+      }
+    });
+  }
+
+  PreferredSizeWidget _topGlassRow(
+    BuildContext context,
+    PreferredSizeWidget bar,
+  ) {
+    if (!kPerfIslandGroups || !liquidGlassIslandsEnabled) return bar;
+    return PreferredSize(
+      preferredSize: bar.preferredSize,
+      child: secretlyGlassRow(
+        context,
+        // Оттягивание гасит острова через Opacity — тогда каждый своим слоем.
+        grouped: _topGlassSettled && _pullExpand <= 0.0001,
+        child: bar,
+      ),
+    );
   }
 
   /// Decides whether the round "+" add-media button should float (pinned at the
@@ -646,6 +701,7 @@ class _ProfileScreenState extends State<ProfileScreen>
     _snap.dispose();
     _copyIconController.dispose();
     _idCopiedTimer?.cancel();
+    _topGlassTimer?.cancel();
     _mediaTabs.dispose();
     _tabsPinned.dispose();
     super.dispose();
@@ -1913,6 +1969,7 @@ class _ProfileScreenState extends State<ProfileScreen>
               final path = paths[index];
               return FutureBuilder<_ProfileMusicMetadata?>(
                 future: _resolveProfileMusicMetadata(path),
+                initialData: _profileMusicMetadataResolved[path.trim()],
                 builder: (context, snapshot) {
                   final metadata = snapshot.data;
                   final title =
@@ -2147,9 +2204,17 @@ class _ProfileScreenState extends State<ProfileScreen>
     final normalizedPath = path.trim();
     return _profileMusicMetadataFutures.putIfAbsent(
       normalizedPath,
-      () => _readProfileMusicMetadata(normalizedPath),
+      () => _readProfileMusicMetadata(normalizedPath).then((v) {
+        if (v != null) _profileMusicMetadataResolved[normalizedPath] = v;
+        return v;
+      }),
     );
   }
+
+  /// Уже прочитанные теги песен — на время работы приложения: при повторном
+  /// входе название не мелькает именем файла (04.12.2026).
+  static final Map<String, _ProfileMusicMetadata>
+  _profileMusicMetadataResolved = <String, _ProfileMusicMetadata>{};
 
   Future<_ProfileMusicMetadata?> _readProfileMusicMetadata(
     String filePath,
@@ -2492,6 +2557,19 @@ class _ProfileScreenState extends State<ProfileScreen>
     ));
   }
 
+  /// Место кнопки под фото: прежде — треть ряда; со «вздутыми» — не шире
+  /// [kOwnProfileActionWidth] (04.12.2026, владелец: «уже и плотнее»).
+  Widget _ownActionSlot({required Widget child}) => kPuffyActionIslands
+      ? Flexible(
+          child: SizedBox(
+            width: puffySquareActionsActive
+                ? kProfileActionSquareSide
+                : kOwnProfileActionWidth,
+            child: child,
+          ),
+        )
+      : Expanded(child: child);
+
   Widget _circleAction({
     required BuildContext context,
     required IconData icon,
@@ -2502,28 +2580,34 @@ class _ProfileScreenState extends State<ProfileScreen>
     // Semi-square glass island with icon + label (matches the contact-details
     // action chips: frosted glass + specular highlight).
     // Кнопка-островок сжимается при нажатии, как в профиле Telegram.
-    return PressFeedback(child: FrostedHeaderIsland(
-      radius: 18,
+    // 04.12.2026: «вздутый» остров, на 4 pt ниже (puffy_island.dart).
+    return PressFeedback(child: ProfileActionIsland(
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(18),
         child: InkWell(
-          borderRadius: BorderRadius.circular(18),
+          customBorder: profileActionShape,
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 16),
+            // Кнопка уже (100) — поля по бокам меньше, подписи помещаются.
+            padding: EdgeInsets.symmetric(vertical: kProfileActionVPad, horizontal: puffySquareActionsActive ? 4 : kPuffyActionIslands ? 10 : 16),
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              // Квадратная кнопка — значок с подписью посередине.
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Icon(icon, size: 22, color: cs.onSurface),
                 const SizedBox(height: 3),
-                Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: cs.onSurface,
-                    fontWeight: FontWeight.w600,
+                // Подпись целиком: длинная (de «Einstellungen») чуть
+                // уменьшается, а не обрезается многоточием.
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                      color: cs.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
@@ -2558,13 +2642,84 @@ class _ProfileScreenState extends State<ProfileScreen>
     // pill ignores the home-indicator inset — this sat ~62px above the bar
     // instead of the 28px every other screen uses. Same helper now.
 
+    // Правый остров — он же летит при перетекании островов между разделами
+    // главной (04.12.2026).
+    final Widget profileActions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Кнопки под именем ушли под шапку — в правый остров
+        // въезжает шестерёнка (макет «Profile Redesign»).
+        ValueListenableBuilder<double>(
+          valueListenable: _hero.scroll,
+          builder: (context, offset, _) {
+            final safeTop = MediaQuery.paddingOf(context).top;
+            final show = ProfileFadeUnderHeader.hidden(
+              offset,
+              safeTop + kToolbarHeight + 218,
+              safeTop + 52,
+            );
+            // v2 (04.12.2026): остров расширяется пружиной
+            // островов (отскок 0,39), как при выделении.
+            final v2 = motionV2Active;
+            return AnimatedContainer(
+              duration: v2 && show
+                  ? Springs.island.settle
+                  : const Duration(milliseconds: 340),
+              curve: show
+                  ? (v2 ? Springs.island.curve : Curves.easeOutBack)
+                  : Curves.easeIn,
+              width: show ? 40 : 0,
+              child: ClipRect(
+                child: OverflowBox(
+                  maxWidth: 48,
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 200),
+                    opacity: show ? 1 : 0,
+                    child: _profileIslandButton(
+                      context,
+                      tooltip: _label(
+                        context,
+                        ru: 'Настройки',
+                        en: 'Settings',
+                      ),
+                      icon: AppIcons.settings,
+                      size: 23,
+                      onPressed: _openSettings,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+        _profileIslandButton(
+          context,
+          tooltip: _label(
+            context,
+            ru: 'QR профиля',
+            en: 'Profile QR',
+          ),
+          icon: AppIcons.qrCode,
+          size: 24,
+          onPressed: _openMyId,
+        ),
+        _profileIslandButton(
+          context,
+          tooltip: context.l10n.more,
+          icon: AppIcons.moreVert,
+          size: 23,
+          onPressed: _showProfileMoreMenu,
+        ),
+      ],
+    );
+
     return Stack(
       children: [
         Scaffold(
       extendBodyBehindAppBar: true,
       // Круглой плавающей «+» больше нет (21.11.2026, владелец): добавляют
       // пунктирной плиткой «+» в самой галерее.
-      appBar: frostedAppBar(
+      appBar: _topGlassRow(context, frostedAppBar(
         automaticallyImplyLeading: false,
         // Над живой обложкой значки строки состояния — светлые (24.11.2026).
         systemOverlayStyle: _ownCoverWantsLightText(widget.controller)
@@ -2579,6 +2734,151 @@ class _ProfileScreenState extends State<ProfileScreen>
         leading: _hideWhenTabsPinned(Builder(
           builder: (context) {
             final canPop = Navigator.of(context).canPop();
+            // Содержимое левого острова — оно же летит при перетекании
+            // островов между разделами главной (04.12.2026).
+            final Widget premiumContent = ValueListenableBuilder<double>(
+              valueListenable: _hero.scroll,
+              builder: (context, offset, _) {
+                // 23.11.2026 (макет «Premium Hub»): островок
+                // открывает окно Premium; рамки и обложки — на
+                // кнопке «Обложки» и в меню портрета.
+                void openCosmetics() => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => kPremiumHubFromProfile
+                        ? PremiumHubScreen(controller: controller)
+                        : ProfileCosmeticsScreen(
+                            controller: controller,
+                          ),
+                  ),
+                );
+                final premium = Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 7, 12, 7),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        AdaptiveIcons.auto_awesome,
+                        size: 17,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                      const SizedBox(width: 5),
+                      ShimmerGoldText(
+                        'Premium',
+                        colors: premiumShimmerColors(context),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+                final c = profileCollapse(offset);
+                final mk = profileSmooth(0.35, 1, c);
+                if (mk <= 0.001) {
+                  return Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(22),
+                      onTap: openCosmetics,
+                      child: premium,
+                    ),
+                  );
+                }
+                final name = controller.myNickname.trim().isNotEmpty
+                    ? controller.myNickname.trim()
+                    : context.l10n.secretlyUser;
+                final emoji = controller.myEmojiStatus ?? '';
+                final maxW =
+                    MediaQuery.sizeOf(context).width * 0.66 -
+                    (Navigator.of(context).canPop() ? 48 : 6);
+                final miniW = math.min(
+                  maxW,
+                  ProfileMiniIdentity.widthFor(
+                    context,
+                    name,
+                    extras: emoji.isNotEmpty ? 2 : 1,
+                  ),
+                );
+                const premiumW = 112.0;
+                final w = premiumW + (miniW - premiumW) * mk;
+                return Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(22),
+                    // Свёрнутый остров — наверх страницы.
+                    onTap: mk > 0.5
+                        ? () => _scrollController.animateTo(
+                            0,
+                            duration: const Duration(
+                              milliseconds: 420,
+                            ),
+                            curve: Curves.easeOutCubic,
+                          )
+                        : openCosmetics,
+                    child: SizedBox(
+                      width: w,
+                      height: kTopIslandHeight,
+                      child: ClipRect(
+                        child: Stack(
+                          alignment: Alignment.centerLeft,
+                          children: [
+                            Opacity(
+                              opacity: (1 - profileSmooth(0, 0.45, c))
+                                  .clamp(0.0, 1.0),
+                              child: OverflowBox(
+                                alignment: Alignment.centerLeft,
+                                maxWidth: double.infinity,
+                                child: premium,
+                              ),
+                            ),
+                            Opacity(
+                              opacity: mk.clamp(0.0, 1.0),
+                              child: OverflowBox(
+                                alignment: Alignment.centerLeft,
+                                maxWidth: miniW,
+                                minWidth: miniW,
+                                child: ProfileMiniIdentity(
+                                  name: name,
+                                  // Место: аватар, имя и знаки
+                                  // прилетают сюда поверх шапки.
+                                  ghost: true,
+                                  reserve:
+                                      (emoji.isNotEmpty ? 22 : 0) +
+                                      (EliteBadges.instance.badgeOf(
+                                                controller.profileId,
+                                              ) !=
+                                              null
+                                          ? 20
+                                          : 0),
+                                  avatar: const SizedBox.shrink(),
+                                  trailing: [
+                                    if (emoji.isNotEmpty) ...[
+                                      const SizedBox(width: 4),
+                                      NotoStatusEmoji(
+                                        emoji: emoji,
+                                        size: 16,
+                                      ),
+                                    ],
+                                    EliteBadgeMark(
+                                      profileId:
+                                          controller.profileId,
+                                      size: 15,
+                                      gap: 4,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            );
             return Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -2592,158 +2892,26 @@ class _ProfileScreenState extends State<ProfileScreen>
                 Opacity(
                   opacity: (1.0 - _pullExpand * 2.0).clamp(0.0, 1.0),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: PressFeedback(child: FrostedHeaderIsland(
-                      radius: 24,
-                      height: 48,
+                    // v2: островок 44 (как у Telegram), центр на месте.
+                    padding: EdgeInsets.symmetric(
+                      vertical: 4 + kTopIslandInset,
+                    ),
+                    child: IslandSlot(
+                      tab: HomeTab.profile,
+                      enabled: _inHomeTab(context),
+                      id: 'top.leading',
+                      radius: kTopIslandRadius,
+                      flight: premiumContent,
+                      canFly: _islandVisible,
+                      child: PressFeedback(child: FrostedHeaderIsland(
+                      radius: kTopIslandRadius,
+                      height: kTopIslandHeight,
                       padding: EdgeInsets.zero,
                       // Макет «Profile Redesign»: при прокрутке «Premium»
                       // уступает место аватару 34 и имени 16 — профиль
                       // сворачивается в свой остров, как шапка чата.
-                      child: ValueListenableBuilder<double>(
-                        valueListenable: _hero.scroll,
-                        builder: (context, offset, _) {
-                          // 23.11.2026 (макет «Premium Hub»): островок
-                          // открывает окно Premium; рамки и обложки — на
-                          // кнопке «Обложки» и в меню портрета.
-                          void openCosmetics() => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => kPremiumHubFromProfile
-                                  ? PremiumHubScreen(controller: controller)
-                                  : ProfileCosmeticsScreen(
-                                      controller: controller,
-                                    ),
-                            ),
-                          );
-                          final premium = Padding(
-                            padding: const EdgeInsets.fromLTRB(10, 7, 12, 7),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  AdaptiveIcons.auto_awesome,
-                                  size: 17,
-                                  color: Theme.of(context).colorScheme.primary,
-                                ),
-                                const SizedBox(width: 5),
-                                ShimmerGoldText(
-                                  'Premium',
-                                  colors: premiumShimmerColors(context),
-                                  style: const TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: 0.3,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                          final c = profileCollapse(offset);
-                          final mk = profileSmooth(0.35, 1, c);
-                          if (mk <= 0.001) {
-                            return Material(
-                              color: Colors.transparent,
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(22),
-                                onTap: openCosmetics,
-                                child: premium,
-                              ),
-                            );
-                          }
-                          final name = controller.myNickname.trim().isNotEmpty
-                              ? controller.myNickname.trim()
-                              : context.l10n.secretlyUser;
-                          final emoji = controller.myEmojiStatus ?? '';
-                          final maxW =
-                              MediaQuery.sizeOf(context).width * 0.66 -
-                              (Navigator.of(context).canPop() ? 48 : 6);
-                          final miniW = math.min(
-                            maxW,
-                            ProfileMiniIdentity.widthFor(
-                              context,
-                              name,
-                              extras: emoji.isNotEmpty ? 2 : 1,
-                            ),
-                          );
-                          const premiumW = 112.0;
-                          final w = premiumW + (miniW - premiumW) * mk;
-                          return Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(22),
-                              // Свёрнутый остров — наверх страницы.
-                              onTap: mk > 0.5
-                                  ? () => _scrollController.animateTo(
-                                      0,
-                                      duration: const Duration(
-                                        milliseconds: 420,
-                                      ),
-                                      curve: Curves.easeOutCubic,
-                                    )
-                                  : openCosmetics,
-                              child: SizedBox(
-                                width: w,
-                                height: 48,
-                                child: ClipRect(
-                                  child: Stack(
-                                    alignment: Alignment.centerLeft,
-                                    children: [
-                                      Opacity(
-                                        opacity: (1 - profileSmooth(0, 0.45, c))
-                                            .clamp(0.0, 1.0),
-                                        child: OverflowBox(
-                                          alignment: Alignment.centerLeft,
-                                          maxWidth: double.infinity,
-                                          child: premium,
-                                        ),
-                                      ),
-                                      Opacity(
-                                        opacity: mk.clamp(0.0, 1.0),
-                                        child: OverflowBox(
-                                          alignment: Alignment.centerLeft,
-                                          maxWidth: miniW,
-                                          minWidth: miniW,
-                                          child: ProfileMiniIdentity(
-                                            name: name,
-                                            // Место: аватар, имя и знаки
-                                            // прилетают сюда поверх шапки.
-                                            ghost: true,
-                                            reserve:
-                                                (emoji.isNotEmpty ? 22 : 0) +
-                                                (EliteBadges.instance.badgeOf(
-                                                          controller.profileId,
-                                                        ) !=
-                                                        null
-                                                    ? 20
-                                                    : 0),
-                                            avatar: const SizedBox.shrink(),
-                                            trailing: [
-                                              if (emoji.isNotEmpty) ...[
-                                                const SizedBox(width: 4),
-                                                NotoStatusEmoji(
-                                                  emoji: emoji,
-                                                  size: 16,
-                                                ),
-                                              ],
-                                              EliteBadgeMark(
-                                                profileId:
-                                                    controller.profileId,
-                                                size: 15,
-                                                gap: 4,
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    )),
+                      child: premiumContent,
+                    ))),
                   ),
                 ),
               ],
@@ -2755,77 +2923,30 @@ class _ProfileScreenState extends State<ProfileScreen>
           _hideWhenTabsPinned(Opacity(
             opacity: (1.0 - _pullExpand * 2.0).clamp(0.0, 1.0),
             child: Padding(
-              padding: const EdgeInsets.only(right: 8, top: 4, bottom: 4),
-              child: FrostedHeaderIsland(
-                radius: 24,
-                height: 48,
+              padding: EdgeInsets.only(
+                right: 8,
+                top: 4 + kTopIslandInset,
+                bottom: 4 + kTopIslandInset,
+              ),
+              child: IslandSlot(
+                tab: HomeTab.profile,
+                enabled: _inHomeTab(context),
+                id: 'top.trailing',
+                radius: kTopIslandRadius,
                 padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    // Кнопки под именем ушли под шапку — в правый остров
-                    // въезжает шестерёнка (макет «Profile Redesign»).
-                    ValueListenableBuilder<double>(
-                      valueListenable: _hero.scroll,
-                      builder: (context, offset, _) {
-                        final safeTop = MediaQuery.paddingOf(context).top;
-                        final show = ProfileFadeUnderHeader.hidden(
-                          offset,
-                          safeTop + kToolbarHeight + 218,
-                          safeTop + 52,
-                        );
-                        return AnimatedContainer(
-                          duration: const Duration(milliseconds: 340),
-                          curve: show ? Curves.easeOutBack : Curves.easeIn,
-                          width: show ? 40 : 0,
-                          child: ClipRect(
-                            child: OverflowBox(
-                              maxWidth: 48,
-                              child: AnimatedOpacity(
-                                duration: const Duration(milliseconds: 200),
-                                opacity: show ? 1 : 0,
-                                child: _profileIslandButton(
-                                  context,
-                                  tooltip: _label(
-                                    context,
-                                    ru: 'Настройки',
-                                    en: 'Settings',
-                                  ),
-                                  icon: AppIcons.settings,
-                                  size: 23,
-                                  onPressed: _openSettings,
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                    _profileIslandButton(
-                      context,
-                      tooltip: _label(
-                        context,
-                        ru: 'QR профиля',
-                        en: 'Profile QR',
-                      ),
-                      icon: AppIcons.qrCode,
-                      size: 24,
-                      onPressed: _openMyId,
-                    ),
-                    _profileIslandButton(
-                      context,
-                      tooltip: context.l10n.more,
-                      icon: AppIcons.moreVert,
-                      size: 23,
-                      onPressed: _showProfileMoreMenu,
-                    ),
-                  ],
+                flight: profileActions,
+                canFly: _islandVisible,
+                child: FrostedHeaderIsland(
+                  radius: kTopIslandRadius,
+                  height: kTopIslandHeight,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: profileActions,
                 ),
               ),
             ),
           )),
         ],
-      ),
+      )),
       body: StreamBuilder<void>(
         stream: controller.changed,
         builder: (context, _) {
@@ -2911,7 +3032,7 @@ class _ProfileScreenState extends State<ProfileScreen>
             _pullExpand,
           )!;
 
-          final collapsedHeroBottom = collapsedButtonsTop + 66 + 20;
+          final collapsedHeroBottom = collapsedButtonsTop + kProfileActionRowReserve + 20;
           final expandedHeroBottom = expandedAvatarTop + avatarHeight + 18;
           final heroHeight = lerpDouble(
             collapsedHeroBottom,
@@ -2931,10 +3052,10 @@ class _ProfileScreenState extends State<ProfileScreen>
           // near disk edge drawn OVER the photo → avatar sits INSIDE the hole.
           // 🔴 Сцены, построенные ВОКРУГ фотографии, должны знать, где она
           // на самом деле стоит. Обложка занимает полосу высотой
-          // `collapsedButtonsTop + 66` во всю ширину, портрет — квадрат
+          // `collapsedButtonsTop + kProfileActionRowReserve` во всю ширину, портрет — квадрат
           // `avatarSize` по центру на высоте `avatarTop`. Доли считаем от
           // ЭТОЙ полосы, а не от экрана: у сцены своя система координат.
-          final coverH = collapsedButtonsTop + 66;
+          final coverH = collapsedButtonsTop + kProfileActionRowReserve;
           // Узор обложки гаснет над кнопками.
           _hero.fadeY = buttonsTop + 6;
           // Имя упирается в шапку на этой прокрутке.
@@ -3034,7 +3155,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                             top: 0,
                             left: 0,
                             right: 0,
-                            height: collapsedButtonsTop + 66,
+                            height: collapsedButtonsTop + kProfileActionRowReserve,
                             // 🔴 ЖИВАЯ СЦЕНА ДОЛЖНА ЧУВСТВОВАТЬ ПАЛЕЦ. У
                             // прежних обложек слушать было нечего, и слой
                             // стоял под `IgnorePointer` — оттого круги на воде
@@ -3303,7 +3424,7 @@ class _ProfileScreenState extends State<ProfileScreen>
                             top: 0,
                             left: 0,
                             right: 0,
-                            height: collapsedButtonsTop + 66,
+                            height: collapsedButtonsTop + kProfileActionRowReserve,
                             child: ProfileAvatarScroll(driver: _hero, child: IgnorePointer(
                               child: Opacity(
                                 opacity: (1.0 - _pullExpand * 2.0).clamp(
@@ -3423,9 +3544,11 @@ class _ProfileScreenState extends State<ProfileScreen>
                           left: 24,
                           right: 24,
                           // Three equal-width action chips (Expanded thirds).
-                          child: ProfileFadeUnderHeader(driver: _hero, restTop: collapsedButtonsTop, line: safeTop - kToolbarHeight + 52, child: Row(
+                          // 04.12.2026: уже (≤ kOwnProfileActionWidth) и плотнее, по центру.
+                          child: ProfileFadeUnderHeader(driver: _hero, restTop: collapsedButtonsTop, line: safeTop - kToolbarHeight + 4 + kTopIslandInset + kTopIslandHeight, child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              Expanded(
+                              _ownActionSlot(
                                 child: _circleAction(
                                   context: context,
                                   icon: AppIcons.camera,
@@ -3437,8 +3560,8 @@ class _ProfileScreenState extends State<ProfileScreen>
                                   onTap: _showAvatarSourceSheet,
                                 ),
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
+                              const SizedBox(width: kOwnProfileActionGap),
+                              _ownActionSlot(
                                 // «Что нового 1.9»: перо вокруг «Обложки».
                                 child: PenMark(
                                   hint: PenHint.covers,
@@ -3469,8 +3592,8 @@ class _ProfileScreenState extends State<ProfileScreen>
                                 ),
                                 ),
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
+                              const SizedBox(width: kOwnProfileActionGap),
+                              _ownActionSlot(
                                 child: _circleAction(
                                   context: context,
                                   icon: AppIcons.settings,

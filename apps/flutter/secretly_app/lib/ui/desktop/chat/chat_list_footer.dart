@@ -3,6 +3,7 @@
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import '../../../l10n/app_localizations.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import 'dart:async';
@@ -35,7 +36,19 @@ class ChatListFooter extends StatelessWidget {
     this.onOpenArchive,
     this.archiveActive = false,
     this.compact = false,
+    this.deviceRemoved = false,
+    this.catchUp,
   });
+
+  /// Сколько писем ещё разбирается после перерыва (ноль — нет догрузки).
+  /// Пока больше нуля, пилюля говорит «Загрузка сообщений · N» вместо
+  /// «Синхронизировано»: пять минут тишины в переписках выглядели поломкой.
+  final ValueListenable<int>? catchUp;
+
+  /// Сервер снял это устройство с аккаунта (`ownDeviceRemoved`, телефон:
+  /// c1064eb7). Без предупреждения сообщения просто переставали приходить —
+  /// неотличимо от тишины в переписках.
+  final bool deviceRemoved;
 
   /// Список свёрнут в столбик портретов: вместо надписи — одна точка
   /// состояния, а сама надпись уходит в подсказку.
@@ -62,6 +75,54 @@ class ChatListFooter extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (deviceRemoved)
+          compact
+              ? Padding(
+                  padding: const EdgeInsets.only(bottom: DSpace.xs),
+                  child: Tooltip(
+                    message: l10n.desktopOwnDeviceRemoved,
+                    child: Icon(
+                      FluentIcons.plug_disconnected_24_filled,
+                      size: 20,
+                      color: c.danger,
+                    ),
+                  ),
+                )
+              : Container(
+                  margin: const EdgeInsets.fromLTRB(
+                    DSpace.s,
+                    0,
+                    DSpace.s,
+                    DSpace.s,
+                  ),
+                  padding: const EdgeInsets.all(DSpace.m),
+                  decoration: BoxDecoration(
+                    color: c.danger.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: c.danger.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        FluentIcons.plug_disconnected_24_filled,
+                        size: 18,
+                        color: c.danger,
+                      ),
+                      const SizedBox(width: DSpace.s),
+                      Expanded(
+                        child: Text(
+                          l10n.desktopOwnDeviceRemoved,
+                          style: DType.caption.copyWith(
+                            color: c.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
         if (!compact) const ServerAuthAlertBanner(compact: true),
         Container(
           height: 44,
@@ -77,7 +138,7 @@ class ChatListFooter extends StatelessWidget {
                 : MainAxisAlignment.start,
             children: [
               if (compact) ...[
-                _SyncPill(sync: sync, compact: true),
+                _SyncPill(sync: sync, catchUp: catchUp, compact: true),
                 const _UpdateButton(compact: true),
               ] else
                 // «Обновить» — вплотную к состоянию связи: оба отвечают на
@@ -85,7 +146,7 @@ class ChatListFooter extends StatelessWidget {
                 Expanded(
                   child: Row(
                     children: [
-                      Flexible(child: _SyncPill(sync: sync)),
+                      Flexible(child: _SyncPill(sync: sync, catchUp: catchUp)),
                       const _UpdateButton(),
                     ],
                   ),
@@ -110,34 +171,46 @@ class ChatListFooter extends StatelessWidget {
 }
 
 class _SyncPill extends StatelessWidget {
-  const _SyncPill({required this.sync, this.compact = false});
+  const _SyncPill({required this.sync, this.catchUp, this.compact = false});
 
   final DesktopSyncStatusController? sync;
+  final ValueListenable<int>? catchUp;
   final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final s = sync;
     if (s == null) return const SizedBox.shrink();
+    final backlog = catchUp;
     return AnimatedBuilder(
-      animation: s,
-      builder: (ctx, _) => _pill(ctx, s.value.phase),
+      animation: backlog == null ? s : Listenable.merge([s, backlog]),
+      builder: (ctx, _) => _pill(ctx, s.value.phase, backlog?.value ?? 0),
     );
   }
 
-  Widget _pill(BuildContext context, DesktopSyncPhase phase) {
+  Widget _pill(BuildContext context, DesktopSyncPhase phase, int backlog) {
     final l10n = AppLocalizations.of(context)!;
     final c = DColors.of(context);
-    final (Color tone, String label) = switch (phase) {
-      DesktopSyncPhase.online => (c.success, l10n.desktopSyncDone),
-      DesktopSyncPhase.syncing => (c.accentPrimary, l10n.desktopSyncSyncing),
-      DesktopSyncPhase.connecting => (
-        c.textSecondary,
-        l10n.desktopRailConnecting,
-      ),
-      DesktopSyncPhase.reconnecting => (c.warning, l10n.desktopSyncReconnecting),
-      DesktopSyncPhase.offline => (c.danger, l10n.desktopRailOffline),
-    };
+    final loading = backlog > 0 &&
+        (phase == DesktopSyncPhase.online || phase == DesktopSyncPhase.syncing);
+    final (Color tone, String label) = loading
+        ? (c.accentPrimary, l10n.desktopSyncLoadingMessages(backlog))
+        : switch (phase) {
+            DesktopSyncPhase.online => (c.success, l10n.desktopSyncDone),
+            DesktopSyncPhase.syncing => (
+              c.accentPrimary,
+              l10n.desktopSyncSyncing,
+            ),
+            DesktopSyncPhase.connecting => (
+              c.textSecondary,
+              l10n.desktopRailConnecting,
+            ),
+            DesktopSyncPhase.reconnecting => (
+              c.warning,
+              l10n.desktopSyncReconnecting,
+            ),
+            DesktopSyncPhase.offline => (c.danger, l10n.desktopRailOffline),
+          };
     if (compact) {
       return DesktopTooltip(
         message: label,
@@ -176,14 +249,22 @@ class _SyncPill extends StatelessWidget {
               decoration: BoxDecoration(color: tone, shape: BoxShape.circle),
             ),
             const SizedBox(width: 7),
-            Text(
-              label,
-              style: DType.tiny.copyWith(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                // Буквы светлее пятна: на плёнке в 12 % тот же цвет, что у
-                // точки, читается тускло.
-                color: _lighten(tone),
+            // «Загрузка сообщений · 312» длиннее «Синхронизировано»: в узком
+            // списке рядом с «Обновить» и архивом надпись ужимается, а не
+            // вылезает за пилюлю.
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: DType.tiny.copyWith(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  // Буквы светлее пятна: на плёнке в 12 % тот же цвет, что у
+                  // точки, читается тускло.
+                  color: _lighten(tone),
+                ),
               ),
             ),
           ],

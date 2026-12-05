@@ -79,7 +79,12 @@ class SecuritySettingsScreen extends StatelessWidget {
       builder: (context, _) {
         final manager = controller.security;
         return FutureBuilder<SecurityBiometricStatus>(
-          future: manager.biometricStatus(),
+          future: manager.biometricStatus().then(
+            (v) => _lastBiometricStatus = v,
+          ),
+          // Только для отрисовки строки: Face ID не «недоступен» на кадр
+          // (04.12.2026). Сама разблокировка проверяет заново.
+          initialData: _lastBiometricStatus,
           builder: (context, snapshot) {
             final biometricStatus =
                 snapshot.data ?? const SecurityBiometricStatus.unavailable();
@@ -750,7 +755,10 @@ class _SecurityScopeDetailScreenState
     final topPad = MediaQuery.of(context).padding.top + kToolbarHeight + 16;
     final bottomPad = MediaQuery.of(context).padding.bottom + 24;
     return FutureBuilder<SecurityBiometricStatus>(
-      future: _manager.biometricStatus(),
+      future: _manager.biometricStatus().then(
+        (v) => _lastBiometricStatus = v,
+      ),
+      initialData: _lastBiometricStatus,
       builder: (context, snapshot) {
         final biometricStatus =
             snapshot.data ?? const SecurityBiometricStatus.unavailable();
@@ -1487,3 +1495,6 @@ String _biometricLabel(BuildContext context, SecurityBiometricStatus status) {
 bool _isRussian(BuildContext context) {
   return wave1LocaleIsRussian(context);
 }
+
+/// Последний известный статус Face ID / отпечатка — только для отрисовки.
+SecurityBiometricStatus? _lastBiometricStatus;

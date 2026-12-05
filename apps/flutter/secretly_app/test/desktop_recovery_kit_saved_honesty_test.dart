@@ -90,13 +90,20 @@ void main() {
     await openKitReady(t);
     // Запись на диск — настоящая, ей нужно настоящее время: нажатие и
     // ожидание идут вне поддельных часов теста.
+    // Не фиксированные 300 мс: под нагрузкой (полный прогон в 4 потока)
+    // запись не успевала, и файл оказывался пустым (05.12.2026). Ждём, пока
+    // файл появится с содержимым, но не дольше 5 с.
+    final file = File('${tmp.path}/Secretly-recovery-kit.txt');
     await t.runAsync(() async {
       await t.tap(find.text(ru.desktopKitSaveToFile));
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline) &&
+          !(file.existsSync() && file.readAsStringSync().trim().isNotEmpty)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
     });
     await t.pumpAndSettle();
 
-    final file = File('${tmp.path}/Secretly-recovery-kit.txt');
     expect(file.existsSync(), isTrue);
     expect(file.readAsStringSync().trim(), 'KIT-PAYLOAD-0123456789');
     expect(find.text(ru.desktopKitSavedTo(file.path)), findsOneWidget);

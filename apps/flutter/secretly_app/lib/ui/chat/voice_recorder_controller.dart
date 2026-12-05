@@ -32,6 +32,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:record/record.dart';
+import 'record_haptics.dart';
+import '../motion/frame_stats.dart' show FrameStats;
 
 enum VoicePhase { idle, arming, holding, locked, preview, cancelling }
 
@@ -203,7 +205,7 @@ class VoiceRecorderController implements RecordGestureTarget {
     this.cancelDistance = 120,
     this.armDelay = const Duration(milliseconds: 150),
     this.minDuration = const Duration(milliseconds: 500),
-    this.waveformBars = 48,
+    this.waveformBars = 64,
     this.haptics = true,
   }) : _backend = backend,
        _newTempPath = newTempPath,
@@ -266,9 +268,28 @@ class VoiceRecorderController implements RecordGestureTarget {
   // ── Внутреннее ───────────────────────────────────────────────────────────
   Offset? _origin;
   Timer? _armTimer;
+
+  /// 29.11.2026: путь файла готовится, пока палец держат (150 мс), — к
+  /// началу записи он уже есть.
+  Future<String>? _prewarmPath;
+
+  /// Разрешение на микрофон уже давали в этом запуске. Отозвать его можно
+  /// только в настройках системы, а это перезапускает приложение, — второй
+  /// раз в системный вызов не ходим (он и был заметной частью задержки).
+  static bool _micGrantedThisRun = false;
+
+  @visibleForTesting
+  static void debugForgetMicGrant() => _micGrantedThisRun = false;
   Timer? _ticker;
   Timer? _cancelTimer;
   DateTime? _startedAt;
+  /// Момент вибрации «запись пошла» (начало [_arm]). От него — таймер на
+  /// экране и порог [minDuration]: микрофон iPhone включается ещё 200–300 мс
+  /// (замер 04.12.2026, сборка 852), и считать от него значило держать
+  /// ~0,9 с вместо 0,5 (владелец: «гораздо дольше, чем в Telegram»).
+  DateTime? _armedAt;
+  /// Сколько держали запись (от вибрации до остановки) — для порога.
+  Duration _takeHeld = Duration.zero;
   StreamSubscription<double>? _levelSub;
   String? _path;
   bool _releasedEarly = false;
@@ -289,8 +310,8 @@ class VoiceRecorderController implements RecordGestureTarget {
   double get cancelProgress =>
       (-drag.value.dx / cancelDistance).clamp(0.0, 1.0).toDouble();
 
-  void _buzz(Future<void> Function() f) {
-    if (haptics) unawaited(f());
+  void _buzz(RecordHaptic kind) {
+    if (haptics) RecordHaptics.play(kind);
   }
 
   // ── Жест ─────────────────────────────────────────────────────────────────
@@ -307,6 +328,9 @@ class VoiceRecorderController implements RecordGestureTarget {
     _origin = position;
     _releasedEarly = false;
     _interruptedEarly = false;
+    // Только путь — разрешение здесь не спрашиваем: короткое касание
+    // (переключить на кружок) не должно поднимать системный запрос.
+    _prewarmPath ??= _newTempPath();
     _armTimer?.cancel();
     _armTimer = Timer(armDelay, () {
       _armTimer = null;
@@ -330,7 +354,8 @@ class VoiceRecorderController implements RecordGestureTarget {
     }
     final armed = d.cancelArmed;
     if (armed != cancelArmed.value) {
-      _buzz(armed ? HapticFeedback.mediumImpact : HapticFeedback.selectionClick);
+      // Порог отмены — лёгкий щелчок; обратно — тихо (не «дрожь» на границе).
+      if (armed) _buzz(RecordHaptic.tick);
       cancelArmed.value = armed;
     }
     drag.value = d.offset;
@@ -390,20 +415,39 @@ class VoiceRecorderController implements RecordGestureTarget {
   Future<void> _arm() async {
     if (_disposed || phase.value != VoicePhase.idle) return;
     phase.value = VoicePhase.arming;
+    _armedAt = clock.now();
+    // Как Telegram: отклик — в момент начала, а не когда микрофон уже
+    // включился (на Android это сотни миллисекунд позже).
+    _buzz(RecordHaptic.start);
+    // Замер старта записи (03.12.2026, владелец: «чтобы началась запись,
+    // держать гораздо дольше, чем в Telegram») — только сборки с
+    // SECRETLY_FRAME_STATS, в остальных mark ничего не делает.
+    final armWatch = Stopwatch()..start();
     try {
       if (!await _canStart()) {
         _reset();
         return;
       }
-      if (!await _backend.hasPermission()) {
-        _reset();
-        _onHint(VoiceHint.noPermission);
-        return;
+      if (!_micGrantedThisRun) {
+        if (!await _backend.hasPermission()) {
+          _reset();
+          _onHint(VoiceHint.noPermission);
+          return;
+        }
+        _micGrantedThisRun = true;
       }
-      final path = await _newTempPath();
+      final pending = _prewarmPath;
+      _prewarmPath = null;
+      final path = await (pending ?? _newTempPath());
       // Экран закрыли, пока выясняли права и место, — микрофон не включаем.
       if (_disposed) return;
+      final beforeStart = armWatch.elapsedMilliseconds;
       await _backend.start(path);
+      FrameStats.mark(
+        'voice.started prep=${beforeStart}ms '
+        'mic=${armWatch.elapsedMilliseconds - beforeStart}ms '
+        'released_early=$_releasedEarly',
+      );
       if (_disposed) {
         // Н-7 (22.11.2026): чат закрыли, пока микрофон запускался. `dispose`
         // уже прошёл и о записи не знал (`_path` ещё пуст) — раньше рекордер
@@ -427,7 +471,7 @@ class VoiceRecorderController implements RecordGestureTarget {
     _startedAt = clock.now();
     _ticker?.cancel();
     _ticker = Timer.periodic(const Duration(milliseconds: 50), (_) {
-      final t0 = _startedAt;
+      final t0 = _armedAt ?? _startedAt;
       if (t0 != null) elapsed.value = clock.now().difference(t0);
     });
     _levelSub?.cancel();
@@ -438,25 +482,33 @@ class VoiceRecorderController implements RecordGestureTarget {
       samplesVersion.value++;
     }, onError: (_) {});
     phase.value = VoicePhase.holding;
-    _buzz(HapticFeedback.lightImpact);
     if (_interruptedEarly) {
       _interruptedEarly = false;
       lock();
     } else if (_releasedEarly) {
       _releasedEarly = false;
-      await _release();
+      // Палец подняли раньше, чем включился микрофон, — звука нет.
+      await _release(early: true);
     }
   }
 
-  Future<void> _release() async {
+  Future<void> _release({bool early = false}) async {
     if (phase.value != VoicePhase.holding) return;
+    final armedAt = _armedAt;
+    final held = early
+        ? Duration.zero
+        : armedAt != null
+        ? clock.now().difference(armedAt)
+        : elapsed.value;
+    FrameStats.mark('voice.release held=${held.inMilliseconds}ms');
     if (cancelArmed.value) {
       await cancel();
       return;
     }
-    if (elapsed.value < minDuration) {
+    if (held < minDuration) {
+      // 29.11.2026, слово владельца: короткая запись молча выбрасывается,
+      // без надписи «Слишком коротко — удерживайте дольше».
       await _discard();
-      _onHint(VoiceHint.tooShort);
       return;
     }
     await send();
@@ -469,7 +521,7 @@ class VoiceRecorderController implements RecordGestureTarget {
     drag.value = Offset.zero;
     cancelArmed.value = false;
     phase.value = VoicePhase.locked;
-    _buzz(HapticFeedback.mediumImpact);
+    _buzz(RecordHaptic.commit);
   }
 
   /// «Стоп» в закреплённой записи: остановить и прослушать.
@@ -481,7 +533,7 @@ class VoiceRecorderController implements RecordGestureTarget {
       _onHint(VoiceHint.failed);
       return;
     }
-    _buzz(HapticFeedback.lightImpact);
+    _buzz(RecordHaptic.tick);
     previewPlaying.value = false;
     previewPosition.value = 0;
     phase.value = VoicePhase.preview;
@@ -511,7 +563,7 @@ class VoiceRecorderController implements RecordGestureTarget {
   Future<void> togglePreview() async {
     final player = _player;
     if (phase.value != VoicePhase.preview || player == null) return;
-    _buzz(HapticFeedback.selectionClick);
+    _buzz(RecordHaptic.tick);
     if (previewPlaying.value) {
       previewPlaying.value = false;
       await player.pause();
@@ -535,6 +587,7 @@ class VoiceRecorderController implements RecordGestureTarget {
       return;
     }
     final duration = _takeDuration;
+    final held = _takeHeld;
     final wave = _takeWave ?? _waveform();
     _path = null;
     _reset();
@@ -542,12 +595,12 @@ class VoiceRecorderController implements RecordGestureTarget {
       _onHint(VoiceHint.failed);
       return;
     }
-    if (duration < minDuration) {
+    if (held < minDuration) {
+      // Без надписи — см. `_release` (29.11.2026).
       await _deleteFile(path);
-      _onHint(VoiceHint.tooShort);
       return;
     }
-    _buzz(HapticFeedback.mediumImpact);
+    _buzz(RecordHaptic.commit);
     await _onSend(VoiceTake(path: path, duration: duration, waveform: wave));
   }
 
@@ -555,7 +608,8 @@ class VoiceRecorderController implements RecordGestureTarget {
   Future<void> cancel() async {
     final p = phase.value;
     if (p == VoicePhase.idle || p == VoicePhase.cancelling) return;
-    _buzz(HapticFeedback.heavyImpact);
+    // Одиночный щелчок, как у Telegram (было heavyImpact — сильнее всех).
+    _buzz(RecordHaptic.commit);
     _origin = null;
     // 🔴 Идёт ли запись — решаем ДО смены фазы: иначе микрофон не
     // останавливался (фаза уже «удаляется»).
@@ -573,9 +627,13 @@ class VoiceRecorderController implements RecordGestureTarget {
   Future<String?> _stopRecorder() async {
     _ticker?.cancel();
     _ticker = null;
+    final now = clock.now();
     final t0 = _startedAt;
-    _takeDuration = t0 != null ? clock.now().difference(t0) : elapsed.value;
+    _takeDuration = t0 != null ? now.difference(t0) : elapsed.value;
+    final armedAt = _armedAt;
+    _takeHeld = armedAt != null ? now.difference(armedAt) : _takeDuration;
     _startedAt = null;
+    _armedAt = null;
     elapsed.value = _takeDuration;
     // Отписка без ожидания: дожидаться нечего, а ожидание задерживало
     // остановку на неопределённый срок.
@@ -652,6 +710,7 @@ class VoiceRecorderController implements RecordGestureTarget {
     _ticker?.cancel();
     _ticker = null;
     _startedAt = null;
+    _armedAt = null;
     _origin = null;
     _releasedEarly = false;
     _interruptedEarly = false;
@@ -694,6 +753,15 @@ class VoiceRecorderController implements RecordGestureTarget {
 /// Огибающая записи: [bars] столбиков 0…100 (пик в корзине, нормировка по
 /// самому громкому). Пусто — ровная невысокая волна, чтобы голосовое всё
 /// равно распознавалось как голосовое.
+/// Уровень записи (0…1 — dBFS −45…0 линейно) → высота полоски (29.11.2026,
+/// владелец: «всегда примерно на одном уровне»). По децибелам речь лежит
+/// узко (≈0,45…0,8), и после нормировки все столбики выходили высокими;
+/// степень 2 возвращает разницу: тихое низко, громкое высоко.
+double voiceLevelContrast(double level) {
+  final v = level.clamp(0.0, 1.0).toDouble();
+  return v * v;
+}
+
 List<int> voiceWaveformFrom(List<double> samples, int bars) {
   if (samples.isEmpty) {
     return List<int>.generate(bars, (i) => 18 + (i * 37 % 23), growable: false);
@@ -704,7 +772,8 @@ List<int> voiceWaveformFrom(List<double> samples, int bars) {
     final end = math.max(start + 1, ((i + 1) * samples.length / bars).floor());
     var peak = 0.0;
     for (var j = start; j < end && j < samples.length; j++) {
-      if (samples[j] > peak) peak = samples[j];
+      final v = voiceLevelContrast(samples[j]);
+      if (v > peak) peak = v;
     }
     out[i] = peak;
   }

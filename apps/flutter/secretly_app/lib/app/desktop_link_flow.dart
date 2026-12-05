@@ -11,6 +11,10 @@ import 'desktop_link_failure.dart'
   show DesktopLinkFailure, DesktopLinkFailureCode, desktopLinkFailureFromError;
 
 const String desktopLinkQrType = 'secretly_desktop_link_v1';
+
+/// Адрес QR привязки ПК (см. `AppController.buildDesktopLinkQrPayload`).
+/// Поля — после `#`, до сервера ссылок они не доходят.
+const String desktopLinkQrUrlPrefix = 'https://links.secretlyapp.com/link-device';
 const String desktopSyncAttachmentMime =
   'application/x-secretly-device-sync-v1';
 const String desktopLinkDecisionAttachmentMime =
@@ -176,7 +180,7 @@ class DesktopLinkQrPayload {
       targetProfileId: targetProfileId,
       targetDeviceId: targetDeviceId,
       requestNonce: requestNonce,
-      deviceLabel: (parsed['device_label'] ?? '').trim(),
+      deviceLabel: _decodeDesktopLinkLabel(parsed['device_label'] ?? ''),
       expiresAtMs: int.tryParse((parsed['expires_at_ms'] ?? '').trim()),
       serverBinding: (parsed['server_binding'] ?? '').trim(),
       identityKeyB64: (parsed['identity_key'] ?? '').trim(),
@@ -1057,6 +1061,18 @@ class DesktopLinkStateMachine {
       authFlowError: authFlowError,
       authFlowFailure: authFlowFailure,
     );
+  }
+}
+
+/// Подпись устройства в QR-ссылке закодирована (`%20` и т. п.); в старом
+/// текстовом QR — как есть. Битая кодировка — показать как есть.
+String _decodeDesktopLinkLabel(String raw) {
+  final v = raw.trim();
+  if (!v.contains('%')) return v;
+  try {
+    return Uri.decodeComponent(v).trim();
+  } catch (_) {
+    return v;
   }
 }
 

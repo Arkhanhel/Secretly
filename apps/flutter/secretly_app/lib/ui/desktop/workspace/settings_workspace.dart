@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:convert' show LineSplitter, utf8;
 import 'dart:io';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -28,10 +31,19 @@ import '../app/desktop_app_view_model.dart';
 import '../app/recovery_kit_export.dart';
 import '../app/desktop_selector.dart';
 import '../design/tokens.dart';
+import '../chat/details/self_profile_view.dart';
+import '../primitives/avatar.dart';
+import '../primitives/motion_widgets.dart';
 import 'media_devices_pane.dart';
 import 'ringtone_card.dart';
 import 'sound_picker.dart';
 import '../primitives/desktop_button.dart';
+import '../primitives/desktop_segmented.dart';
+import '../primitives/desktop_screen_window.dart';
+import '../../network_settings_screen.dart' show NetworkSettingsScreen;
+import '../../diagnostics_screen.dart' show DiagnosticsScreen;
+import '../../settings_screen.dart'
+    show donateEntryAvailable, donateSupportLandingScreen;
 import '../primitives/desktop_dialog.dart';
 import '../primitives/desktop_snackbar.dart';
 import '../primitives/hover_listener.dart';
@@ -199,8 +211,13 @@ class SettingsWorkspace extends StatelessWidget {
     this.lockService,
     this.onOpenProfile,
     this.initialSectionId,
+    this.windowed = false,
   });
   final VoidCallback? onClose;
+
+  /// Окно по макету «островков» с разделом «Профиль» первым — см.
+  /// [WorkspaceLayout.windowed] (02.12.2026).
+  final bool windowed;
 
   /// Открыть страницу профиля. `null` — строка «Имя, фото, статус» не
   /// рисуется вовсе.
@@ -234,6 +251,10 @@ class SettingsWorkspace extends StatelessWidget {
       child: WorkspaceLayout(
       title: AppLocalizations.of(context)!.desktopSettingsTitle,
       onClose: onClose,
+      windowed: windowed,
+      header: windowed && controller is AppController
+          ? _ProfileHeaderCard(controller: controller, ticks: vm!.ticks)
+          : null,
       initialIndex: initial < 0 ? 0 : initial,
       sections: sections,
       // 🔴 ПОЧЕМУ У НАСТРОЕК ЕСТЬ ПРЕДЕЛ ШИРИНЫ, А У ПЕРЕПИСКИ НЕТ.
@@ -280,6 +301,29 @@ class SettingsWorkspace extends StatelessWidget {
     final vm = this.vm;
     final l10n = AppLocalizations.of(context)!;
     return [
+        // ── Профиль — первым, в окне (02.12.2026) ────────────────────
+        // Остров «Профиль» и карточка вверху колонки открывают это окно на
+        // этом разделе: свой профиль и настройки — одно окно, как в макете.
+        if (windowed && controller is AppController)
+          WorkspaceSection(
+            id: 'profile',
+            tint: DIconTint.blue,
+            glyph: SettingsGlyph.account,
+            icon: FluentIcons.person_24_regular,
+            label: l10n.desktopProfileMine,
+            group: l10n.desktopSettingsGroupApp,
+            keywords: _keywords(l10n.desktopProfileMine),
+            contentMaxWidth: 560,
+            builder: (ctx) => SelfProfileView(
+              controller: controller,
+              onClose: onClose ?? () {},
+              embedded: true,
+              onOpenDeviceSettings: () =>
+                  WorkspaceLayout.selectSection(ctx, 'devices'),
+              onOpenAppearanceSettings: () =>
+                  WorkspaceLayout.selectSection(ctx, 'appearance'),
+            ),
+          ),
         // ── Приложение ───────────────────────────────────────────────
         WorkspaceSection(
           id: 'general',
@@ -407,6 +451,21 @@ class SettingsWorkspace extends StatelessWidget {
           keywords: _keywords(l10n.desktopSettingsSecurityKeywords),
           builder: (ctx) => _SecurityPane(vm: vm, lockService: lockService),
         ),
+        // · «СЕТЬ» (01.12.2026, паритет с телефоном 1.9.2: 01a2cf32, 741d4767).
+        // Прокси, SOCKS, Tor, запасные пути, «Без интернета» — для стран с
+        // блокировками это главный способ подключиться, а на ПК раздела не
+        // было вовсе.
+        WorkspaceSection(
+          id: 'network',
+          tint: DIconTint.blue,
+          glyph: SettingsGlyph.network,
+          icon: FluentIcons.globe_24_regular,
+          label: l10n.netSettingsTitle,
+          subtitle: l10n.desktopSettingsNetworkSubtitle,
+          group: l10n.desktopSettingsGroupPrivacy,
+          keywords: _keywords(l10n.desktopSettingsNetworkKeywords),
+          builder: (ctx) => _NetworkPane(vm: vm),
+        ),
         WorkspaceSection(
           id: 'backup',
           tint: DIconTint.cyan,
@@ -461,7 +520,13 @@ class SettingsWorkspace extends StatelessWidget {
           subtitle: l10n.desktopSettingsAccountSubtitle,
           group: l10n.desktopSettingsGroupAccount,
           keywords: _keywords(l10n.desktopSettingsAccountKeywords),
-          builder: (ctx) => _AccountPane(vm: vm, onOpenProfile: onOpenProfile),
+          builder: (ctx) => _AccountPane(
+            vm: vm,
+            // В окне профиль — соседний раздел: переход внутри окна.
+            onOpenProfile: windowed && controller is AppController
+                ? () => WorkspaceLayout.selectSection(ctx, 'profile')
+                : onOpenProfile,
+          ),
         ),
         WorkspaceSection(
           id: 'storage',
@@ -493,6 +558,23 @@ class SettingsWorkspace extends StatelessWidget {
                 : _SupportPane(controller: ctrl);
           },
         ),
+        // · «ПОДДЕРЖАТЬ SECRETLY» (01.12.2026, телефон: c738ea8c). Как у
+        // телефона — везде, кроме iPhone (App Review 3.1.1): ПК выходит с
+        // сайта, магазинной сборки у него нет.
+        if (donateEntryAvailable)
+          WorkspaceSection(
+            id: 'donate',
+            tint: DIconTint.red,
+            glyph: SettingsGlyph.donate,
+            icon: FluentIcons.heart_24_regular,
+            label: l10n.settingsRowDonate,
+            subtitle: l10n.settingsHubDonateSub,
+            group: l10n.desktopSettingsGroupAccount,
+            keywords: _keywords(
+              '${l10n.settingsRowDonate}, ${l10n.settingsHubDonateSub}',
+            ),
+            builder: (ctx) => const _DonatePane(),
+          ),
         WorkspaceSection(
           id: 'about',
           tint: DIconTint.purple,
@@ -531,6 +613,108 @@ class SettingsWorkspace extends StatelessWidget {
 /// этой причине. Нажатие кладёт строку в буфер обмена: человеку не придётся
 /// переписывать её с экрана в сообщение поддержке, а переписанная от руки
 /// версия — это версия, которой можно ошибиться.
+/// Карточка вверху колонки окна настроек: портрет с рамкой, имя и ID.
+/// Нажатие — раздел «Профиль» (как в макете «островков»).
+class _ProfileHeaderCard extends StatefulWidget {
+  const _ProfileHeaderCard({required this.controller, required this.ticks});
+
+  final AppController controller;
+
+  /// Общий редкий тик окна (см. `DesktopSelectorHub`), а не своя подписка на
+  /// `changed`: имя и портрет меняются редко.
+  final ValueListenable<int> ticks;
+
+  @override
+  State<_ProfileHeaderCard> createState() => _ProfileHeaderCardState();
+}
+
+class _ProfileHeaderCardState extends State<_ProfileHeaderCard> {
+  /// Портрет — тем же путём, что в самом профиле
+  /// (`resolvedOwnAvatarPath`): `myAvatarPath` бывает пуст, когда лицо
+  /// пришло с телефона, и карточка показывала буквы вместо фото.
+  String? _avatar;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.ticks.addListener(_reload);
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    widget.ticks.removeListener(_reload);
+    super.dispose();
+  }
+
+  Future<void> _reload() async {
+    String? path;
+    try {
+      path = await widget.controller.resolvedOwnAvatarPath();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _avatar = (path ?? '').trim());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = SettingsScope.paletteOf(context);
+    final controller = widget.controller;
+    final nick = controller.myNickname.trim();
+    final name = nick.isEmpty ? 'Secretly' : nick;
+    final avatar = (_avatar ?? '').trim();
+    final id = controller.profileId.trim();
+    return HoverListener(
+      onTap: () => WorkspaceLayout.selectSection(context, 'profile'),
+      builder: (c2, hovered, pressed) => DPressScale(
+        pressed: pressed,
+        scale: 0.98,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 20, 12, 16),
+          child: Column(
+            children: [
+              Avatar(
+                name: name,
+                image: avatar.isEmpty ? null : Avatar.fileImage(avatar),
+                frameId: controller.myFrameId,
+                allowAnimatedFrame: false,
+                size: 72,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontFamily: DType.family,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: p.head,
+                ),
+              ),
+              if (id.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  id,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontFamily: DType.monoFamily,
+                    fontSize: 12,
+                    color: hovered ? p.muted : p.faint,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SidebarFooter extends StatelessWidget {
   const _SidebarFooter({required this.controller});
 
@@ -1002,6 +1186,129 @@ class _GeneralPaneState extends State<_GeneralPane> {
 /// decision), so the one toggle that carries over is the expensive one:
 /// animated premium frames and emoji statuses. It is a shared controller
 /// preference, so turning it off here turns it off on the phone too.
+/// «Сеть»: сам экран — телефонный, целиком и без правок (как экран сверки
+/// контакта): вторая реализация настроек транспорта разошлась бы с первой на
+/// первой же правке. Здесь — что это и кнопка, открывающая его окном.
+///
+/// Tor на компьютере — Tor Browser или служба `tor`: оба отдают SOCKS на
+/// 127.0.0.1:9050/9150, тот же адрес, что телефон берёт у Orbot.
+class _NetworkPane extends StatelessWidget {
+  const _NetworkPane({this.vm});
+
+  final DesktopAppViewModel? vm;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+    final c = DColors.of(context);
+    final ctrl = vm?.controller;
+    return _PaneScaffold(
+      children: [
+        WorkspaceCard(
+          title: l10n.netSettingsPathToServersTitle,
+          description: l10n.netSettingsTryAlternativeSubtitle,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${l10n.netSettingsTorTitle} · ${l10n.netSettingsSocksTitle}',
+                style: DType.caption.copyWith(color: c.textSecondary),
+              ),
+              const SizedBox(height: DSpace.m),
+              DesktopButton(
+                label: l10n.desktopNetworkOpen,
+                icon: FluentIcons.globe_24_regular,
+                onPressed: ctrl == null
+                    ? null
+                    : () => unawaited(
+                        showDesktopScreenWindow<void>(
+                          context,
+                          width: 560,
+                          builder: (_) => NetworkSettingsScreen(controller: ctrl),
+                        ),
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// «Поддержать Secretly»: страница телефона целиком, окном.
+class _DonatePane extends StatelessWidget {
+  const _DonatePane();
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+    final c = DColors.of(context);
+    return _PaneScaffold(
+      children: [
+        WorkspaceCard(
+          title: l10n.settingsRowDonate,
+          description: l10n.settingsHubDonateSub,
+          child: Row(
+            children: [
+              const _HeartPulse(size: 28),
+              const SizedBox(width: DSpace.m),
+              Expanded(
+                child: Text(
+                  l10n.settingsHubDonateSub,
+                  style: DType.caption.copyWith(color: c.textSecondary),
+                ),
+              ),
+              DesktopButton(
+                label: l10n.settingsRowDonate,
+                onPressed: () => unawaited(
+                  showDesktopScreenWindow<void>(
+                    context,
+                    width: 560,
+                    builder: (_) => donateSupportLandingScreen(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Сердце «Поддержать»: два удара при открытии — и покой.
+///
+/// Телефонное [HeartBeatIcon] бьётся без конца; на ПК бесконечные украшения
+/// держат процессор занятым (разбор нагрузки ПК, 15.11), поэтому здесь —
+/// пара ударов и тишина.
+class _HeartPulse extends StatelessWidget {
+  const _HeartPulse({required this.size});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = Icon(CupertinoIcons.heart_fill, size: size, color: DIconTint.red);
+    if (DMotion.reduced(context)) return icon;
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 1400),
+      builder: (ctx, t, child) {
+        // Два удара: 0–0.25 и 0.35–0.6, дальше покой.
+        double beat(double a, double b) {
+          if (t < a || t > b) return 0;
+          final x = (t - a) / (b - a);
+          return math.sin(x * math.pi);
+        }
+        final k = 1 + 0.18 * beat(0, 0.25) + 0.12 * beat(0.35, 0.6);
+        return Transform.scale(scale: k, child: child);
+      },
+      child: icon,
+    );
+  }
+}
+
 class _PowerPane extends StatefulWidget {
   const _PowerPane({this.vm});
 
@@ -3827,6 +4134,37 @@ class _ScopeLockCardState extends State<_ScopeLockCard> {
               ),
               onTap: () => unawaited(_changePassword()),
             ),
+            // · ЗАДЕРЖКА ПОВТОРНОЙ БЛОКИРОВКИ (01.12.2026, как у телефона —
+            // те же варианты и подписи). Было жёстко 60 с без выбора.
+            WorkspaceRow(
+              label: l10n.securityGracePeriod,
+              icon: FluentIcons.timer_24_regular,
+              // В узком окне пять подписей не помещаются — переключатель
+              // ужимается, а не вылезает за край.
+              trailing: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: DesktopSegmented<int>(
+                values: const <int>[0, 15, 30, 60, 300],
+                labels: <String>[
+                  l10n.securityGraceImmediately,
+                  l10n.securityGraceAfterSeconds(15),
+                  l10n.securityGraceAfterSeconds(30),
+                  l10n.securityGraceAfterMinutes(1),
+                  l10n.securityGraceAfterMinutes(5),
+                ],
+                value: const <int>[0, 15, 30, 60, 300]
+                        .contains(cfg.backgroundGraceSeconds)
+                    ? cfg.backgroundGraceSeconds
+                    : 60,
+                onChanged: (v) async {
+                  await _sec.updateScopeConfig(
+                    cfg.copyWith(backgroundGraceSeconds: v),
+                  );
+                  if (mounted) setState(() {});
+                },
+              ),
+              ),
+            ),
             WorkspaceRow(
               label: l10n.desktopLockNow,
               icon: FluentIcons.lock_closed_24_regular,
@@ -4724,6 +5062,33 @@ class _SupportPaneState extends State<_SupportPane> {
         '${d.month.toString().padLeft(2, '0')} $hh:$mm';
   }
 
+  /// · ПОЛНАЯ ДИАГНОСТИКА (01.12.2026, паритет с телефоном: 2551477d,
+  /// 819e18a2). Сводки для разбора: сбросы сессий, жизнь соединения с
+  /// сервером, готовность личности, неотправленное, номер безопасности.
+  /// Экран телефона целиком, окном — вторая копия разошлась бы с первой.
+  Widget _fullDiagnosticsCard() {
+    final l10n = AppLocalizations.of(context)!;
+    return WorkspaceCard(
+      title: l10n.diagnostics,
+      description: l10n.diagnosticsSubtitle,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: DesktopButton(
+          label: l10n.diagnostics,
+          icon: FluentIcons.stethoscope_24_regular,
+          kind: DButtonKind.tonal,
+          onPressed: () => unawaited(
+            showDesktopScreenWindow<void>(
+              context,
+              width: 600,
+              builder: (_) => DiagnosticsScreen(controller: widget.controller),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = DColors.of(context);
@@ -4746,6 +5111,7 @@ class _SupportPaneState extends State<_SupportPane> {
           DesktopDeliveryDiagnostics(
             healthLoader: widget.controller.deliveryHealthCounters,
           ),
+          _fullDiagnosticsCard(),
         ],
       );
     }
@@ -4755,6 +5121,7 @@ class _SupportPaneState extends State<_SupportPane> {
         DesktopDeliveryDiagnostics(
           healthLoader: widget.controller.deliveryHealthCounters,
         ),
+        _fullDiagnosticsCard(),
         WorkspaceCard(
           title: l10n.desktopSupportThread,
           description:

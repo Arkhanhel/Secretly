@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import '../../../../l10n/app_localizations.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../app/desktop_app_view_model.dart';
 import '../../design/tokens.dart';
@@ -128,7 +128,7 @@ class _DetailsEmpty extends StatelessWidget {
                 border: Border.all(color: c.borderSubtle),
               ),
               child: Icon(
-                FluentIcons.info_24_regular,
+                CupertinoIcons.info_circle,
                 color: c.textSecondary,
                 size: 24,
               ),

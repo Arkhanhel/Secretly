@@ -97,14 +97,14 @@ void main() {
       );
     });
 
-    test('ПК: в личном чате закреплённых нет вовсе, в комнате — только '
-        'одиночное закрепление реле, общий список не читается и не шлётся', () {
+    // ✅ ИСПРАВЛЕНО 01.12.2026: ПК читает и шлёт общий список (личные чаты
+    // и комнаты), комнате ещё ставит одиночное закрепление для старых сборок.
+    test('ПК: общий список закреплённых читается и шлётся, и в личном чате', () {
       final d = _src(desktop);
-      expect(d, contains('pinnedPayloadEventId: _isDirect ? null'));
-      expect(d, contains('onTogglePinMessage: (!_isDirect && _canPinMessages)'));
-      expect(d.contains('broadcastChatPins'), isFalse);
-      expect(d.contains('loadChatPins'), isFalse);
-      expect(d.contains('broadcastRoomPins'), isFalse);
+      expect(d, contains('widget.controller.loadChatPins('));
+      expect(d, contains('widget.controller.broadcastChatPins('));
+      expect(d, contains('widget.controller.maybeResendChatPins('));
+      expect(d, contains('onTogglePinMessage: (_isDirect || _canPinMessages)'));
     });
 
     test('телефон с общим списком игнорирует смену закрепления реле '

@@ -11,6 +11,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../app/app_controller.dart';
+import '../perf/perf_switches.dart';
 import '../billing/app_update_sheet.dart';
 import '../billing/premium_trial_sheet.dart';
 import '../rooms/room_call_state.dart';
@@ -21,6 +22,7 @@ import 'chat_screen.dart';
 import 'desktop_surface_policy.dart';
 import 'liquid_glass_flags.dart';
 import 'motion/app_dialogs.dart';
+import 'motion/island_hero.dart';
 import 'motion/motion.dart';
 import 'motion/press_feedback.dart';
 import 'thermal_guard.dart';
@@ -159,7 +161,14 @@ class _AppShellState extends State<AppShell>
               !personalConvoIds.contains(c.convoId) &&
               c.unreadCount > 0,
         )
-        .length;
+        .length +
+        // Официальный чат «Secretly» (не строка `conversations`): его
+        // непрочитанное тоже видно на вкладке, если не «без звука».
+        (widget.controller.officialChat.isFor(widget.controller.profileId) &&
+                widget.controller.officialChat.summary.unread > 0 &&
+                !widget.controller.officialChat.muted.value
+            ? 1
+            : 0);
     final unreadRoomsCount = conversations
         .where((c) => c.convoId.startsWith('group:') && c.unreadCount > 0)
         .length;
@@ -182,6 +191,11 @@ class _AppShellState extends State<AppShell>
       initialIndex: _pageOf(_tab).clamp(0, _tabCount - 1),
     )..addListener(_onTabControllerChanged);
     _bannerSub = widget.controller.inAppNotifications.listen(_showInAppBanner);
+    widget.controller.homeTabRequest.addListener(_onHomeTabRequest);
+    widget.controller.officialChat.notices.addListener(_onOfficialChanged);
+    widget.controller.officialChat.posts.addListener(_onOfficialChanged);
+    widget.controller.officialChat.hidden.addListener(_onOfficialChanged);
+    widget.controller.officialChat.muted.addListener(_onOfficialChanged);
     // Premium upsell teaser. Self-throttles (skip first launch, cooldown, max
     // shows) AND is gated to never-subscribed users only. Delayed so the
     // monetization bootstrap (signed /v1/config + entitlement) has settled and
@@ -238,8 +252,28 @@ class _AppShellState extends State<AppShell>
     });
   }
 
+  void _onOfficialChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Чат открывают из уведомления — встать на вкладку бесед, чтобы «назад»
+  /// вёл в список, как в Telegram.
+  void _onHomeTabRequest() {
+    if (!mounted) return;
+    _selectHomeTab(
+      widget.controller.homeTabRequest.value.room
+          ? HomeTab.rooms
+          : HomeTab.chats,
+    );
+  }
+
   @override
   void dispose() {
+    widget.controller.homeTabRequest.removeListener(_onHomeTabRequest);
+    widget.controller.officialChat.notices.removeListener(_onOfficialChanged);
+    widget.controller.officialChat.posts.removeListener(_onOfficialChanged);
+    widget.controller.officialChat.hidden.removeListener(_onOfficialChanged);
+    widget.controller.officialChat.muted.removeListener(_onOfficialChanged);
     _bannerSub?.cancel();
     _bannerTimer?.cancel();
     _bannerEntry?.remove();
@@ -387,7 +421,7 @@ class _AppShellState extends State<AppShell>
     _liveRoomsVersion = version;
     final future = widget.controller
         .listCachedActiveRoomCalls()
-        .then((calls) => calls.isNotEmpty)
+        .then((calls) => _liveRoomsMemo = calls.isNotEmpty)
         .catchError((_) => false);
     _liveRoomsFuture = future;
     return future;
@@ -448,11 +482,15 @@ class _AppShellState extends State<AppShell>
         // Из Контактов/Профиля в ряд — без пролистывания через соседей.
         _tabController.index = page;
       }
+      final fromHome = _homeTab;
       setState(() {
         _tab = nextTab;
         if (nextTab == 3) _contactsBuilt = true;
         if (nextTab == 2) _profileBuilt = true;
       });
+      // 04.12.2026: верхние острова прежнего раздела перетекают в острова
+      // нового (свой профиль — слой, не страница; только iPhone, v2).
+      IslandMorph.morphTabs(context, from: fromHome, to: _homeTab);
       _islands.resetToIdle();
       _pulseNavLens();
       return;
@@ -1150,7 +1188,7 @@ class _AppShellState extends State<AppShell>
                         effectsAllowed;
                     return FutureBuilder<bool>(
                       future: _liveRooms(),
-                      initialData: false,
+                      initialData: _liveRoomsMemo,
                       builder: (context, live) => HomeBottomIslands(
                       controller: _islands,
                       tab: _homeTab,
@@ -1184,6 +1222,7 @@ class _AppShellState extends State<AppShell>
       tab: _homeTab,
       select: _selectHomeTab,
       islands: _islands,
+      rowTitles: [labels.chats, labels.rooms],
       child: ListenableBuilder(
         listenable: _islands,
         builder: (context, _) {
@@ -1310,8 +1349,6 @@ class _AppShellState extends State<AppShell>
                     Theme.of(context).brightness == Brightness.dark;
                 // LIGHT theme: dense near-white plate like the main-page top
                 // islands (lifted by the outer shadow below). DARK unchanged.
-                final navTopAlpha = MatteIslandLook.fillTop(isDarkNav).a;
-                final navBottomAlpha = MatteIslandLook.fillBottom(isDarkNav).a;
                 // 23.11.2026: кант как у островков в чате (было 24 % — «блик»).
                 final navHighlight = MatteIslandLook.highlight(isDarkNav);
 
@@ -1364,11 +1401,13 @@ class _AppShellState extends State<AppShell>
                                               opaquePanelFill(context),
                                               opaquePanelFill(context),
                                             ] else ...[
-                                              Colors.white.withValues(
-                                                alpha: navTopAlpha,
+                                              // Цвет целиком (тёмная тема —
+                                              // серый Telegram, не белый).
+                                              MatteIslandLook.fillTop(
+                                                isDarkNav,
                                               ),
-                                              Colors.white.withValues(
-                                                alpha: navBottomAlpha,
+                                              MatteIslandLook.fillBottom(
+                                                isDarkNav,
                                               ),
                                             ],
                                           ],
@@ -1447,6 +1486,12 @@ class _AppShellState extends State<AppShell>
   }
 }
 
+/// Зелёная точка «идёт созвон» на вкладке «Комнаты» — последнее известное.
+bool _liveRoomsMemo = false;
+
+/// Последнее состояние плашки возврата в звонок (на время работы приложения).
+(CachedRoomCall?, Conversation?)? _lastReturnCall;
+
 class _RoomCallReturnSurface extends StatelessWidget {
   const _RoomCallReturnSurface({
     required this.controller,
@@ -1477,8 +1522,13 @@ class _RoomCallReturnSurface extends StatelessWidget {
                 break;
               }
             }
-            return (call, conversation);
+            final result = (call, conversation);
+            _lastReturnCall = result;
+            return result;
           }(),
+          // Плашка «вернуться в звонок» — с первого кадра, если уже была
+          // (04.12.2026: появлялась с задержкой).
+          initialData: _lastReturnCall,
           builder: (context, snapshot) {
             final call = snapshot.data?.$1;
             if (call == null) {
@@ -2097,7 +2147,7 @@ class _InAppNotifAvatar extends StatelessWidget {
 /// solid fill and the backdrop pass would cost a full-screen capture per frame
 /// for nothing — which is exactly what the Power setting exists to avoid.
 Widget _navBlur({required bool frosted, required Widget child}) {
-  if (!frosted) return child;
+  if (!frosted || PerfOverrides.noNavBlur) return child;
   return BackdropFilter(
     filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
     child: child,

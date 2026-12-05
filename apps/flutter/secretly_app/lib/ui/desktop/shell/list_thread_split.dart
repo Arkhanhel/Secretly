@@ -53,7 +53,7 @@ class ListThreadSplit extends StatelessWidget {
          onReset: api.onListReset,
          onResizeStart: api.onListResizeStart,
          onResizeEnd: api.onListResizeEnd,
-         list: list,
+         list: api.listChrome?.call(list) ?? list,
          thread: thread,
        );
 

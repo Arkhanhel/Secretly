@@ -1,4 +1,8 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- Умные правки (29.11.2026): ML Kit GenAI просит API 26, приложение —
+         24. Код ML Kit вызывается только при SDK_INT >= 26 (SmartEditChannel.kt). -->
+    <uses-sdk tools:overrideLibrary="com.google.mlkit.genai.proofreading,com.google.mlkit.genai.rewriting,com.google.mlkit.genai.common" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- FOREGROUND_SERVICE_MICROPHONE is declared once in the
@@ -77,6 +81,7 @@
                 <data android:scheme="https" android:host="links.secretlyapp.com" android:pathPrefix="/install" />
                 <data android:scheme="https" android:host="links.secretlyapp.com" android:pathPrefix="/profile" />
                 <data android:scheme="https" android:host="links.secretlyapp.com" android:pathPrefix="/room-invite" />
+                <data android:scheme="https" android:host="links.secretlyapp.com" android:pathPrefix="/link-device" />
             </intent-filter>
             <!-- Файл сообщений без сети (.secretly), открытый из другого
                  приложения. Только свой тип: общий octet-stream сделал бы

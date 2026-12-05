@@ -4,6 +4,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app/app_controller.dart';
+import '../app/client3_flags.dart';
 import '../crypto/crypto_factory.dart';
 import '../security/secure_secrets.dart';
 import '../diagnostics/diag_log.dart';
@@ -13,6 +14,7 @@ import '../storage/app_db.dart';
 import '../transport/keys_client.dart';
 import 'background_inbound_processor.dart';
 import 'background_inbox_fetcher.dart';
+import 'background_queued_receipt.dart';
 
 /// Glue that lets the background inbox isolate DECRYPT what it fetches instead
 /// of only staging ciphertext (TZ_BG_DECRYPT_2026-07-23). Lives in its own file
@@ -51,6 +53,11 @@ class BackgroundDecrypt {
     Future<bool> Function({required int seq, required String msgId})? ack,
     /// Перед каждым сообщением: `true` — прекратить и отдать базу.
     Future<bool> Function()? shouldYield,
+    /// Э1: отправить конверт «доставлено» (подписанный `POST /v1/send`).
+    /// `null` — отчёты из фона не отправляются (прежнее поведение).
+    Future<bool> Function(BackgroundQueuedReceipt receipt)? sendReceipt,
+    /// Э1: конец бюджета прохода (мс эпохи). Без него отчёты не шлются.
+    int? deadlineMs,
   }) async {
     final keysBase = Uri.tryParse(keysBaseUrlRaw.trim());
     if (keysBase == null || !keysBase.hasScheme) {
@@ -103,6 +110,19 @@ class BackgroundDecrypt {
         return null;
       }
       final crypto = CryptoFactory.fromKey(contentKey);
+      // Э1: решение долей по этому устройству — из настроек (основной изолят
+      // кладёт его из подписанного конфига, см. Client3BackgroundGate).
+      // Атомарная запись сессии в этом изоляте — по той же доле, что и в
+      // основном; без неё отчёты из фона не шифруются вовсе.
+      final gate = AppController.client2AllOnForCheckBuild
+          ? const Client3BackgroundGate(ratchetCas: true, bgReceipts: true)
+          : Client3BackgroundGate.decode(
+              prefs.getString(Client3BackgroundGate.prefsKey),
+              nowMs: DateTime.now().millisecondsSinceEpoch,
+            );
+      // Только включаем, не выключаем: на iOS этот проход идёт в основном
+      // изоляте, и его собственное решение затирать нельзя.
+      if (gate.ratchetCas) RatchetSessionManagerV3.casPersistEnabled = true;
       final keysClient = KeysClient(baseUrl: keysBase);
       final ratchet = RatchetSessionManagerV3(
         db: db,
@@ -136,19 +156,101 @@ class BackgroundDecrypt {
       // No controller.dispose(): it would tear down the shared db handle the
       // caller still closes in its own finally, and this isolate is thrown away
       // the moment the pass returns.
-      return await BackgroundInboundProcessor.applyWires(
+      // 🔴 Э0 п. 3 (28.11.2026, ТЗ «доставлено при закрытом», Н-4): перед
+      // КАЖДЫМ конвертом — продлить аренду. Не продлилась — её забрал
+      // основной изолят (силой после 3 с ожидания) или она истекла и её занял
+      // другой: дальше храповик не трогаем. Раньше аренда бралась один раз на
+      // весь проход (до ~20 с при сроке 20 с) и не перепроверялась.
+      Future<bool> yieldOrLeaseLost() async {
+        if (shouldYield != null && await shouldYield()) return true;
+        final still = await db.acquireDecryptLease(
+          holder: _leaseHolder,
+          nowMs: DateTime.now().millisecondsSinceEpoch,
+          ttlMs: _leaseTtlMs,
+        );
+        if (!still) {
+          DiagLog.event('push', 'bg_decrypt_lease_lost', const {});
+          return true;
+        }
+        return false;
+      }
+
+      final result = await BackgroundInboundProcessor.applyWires(
         db: db,
         wires: wires,
         decrypt: controller.handleDeliveredInBackground,
         ack: ack,
         nowMs: nowMs,
-        shouldYield: shouldYield,
+        shouldYield: yieldOrLeaseLost,
       );
+      if (sendReceipt != null && deadlineMs != null && gate.bgReceiptsUsable) {
+        await _sendDeliveredReceipts(
+          controller: controller,
+          db: db,
+          sendReceipt: sendReceipt,
+          deadlineMs: deadlineMs,
+          yieldOrLeaseLost: yieldOrLeaseLost,
+        );
+      }
+      return result;
     } catch (e) {
       DiagLog.event('push', 'bg_decrypt_error', {'err': e.runtimeType.toString()});
       return null; // caller stages everything as before
     } finally {
       await db.releaseDecryptLease(_leaseHolder);
+    }
+  }
+
+  /// Э1: сколько прохода нужно в запасе, чтобы начать отчёты / отправить
+  /// ещё один конверт (запрос отправки ограничен 4 с).
+  static const int receiptsStartReserveMs = 5000;
+  static const int receiptSendReserveMs = 4500;
+
+  /// Э1: «доставлено» из фона — под той же арендой, после разбора. Никогда не
+  /// бросает: не вышло — строки в `pending_receipts` или в исходящих, их
+  /// отправит приложение (relay отбрасывает повтор того же msg_id).
+  static Future<void> _sendDeliveredReceipts({
+    required AppController controller,
+    required AppDb db,
+    required Future<bool> Function(BackgroundQueuedReceipt receipt) sendReceipt,
+    required int deadlineMs,
+    required Future<bool> Function() yieldOrLeaseLost,
+  }) async {
+    int leftMs() => deadlineMs - DateTime.now().millisecondsSinceEpoch;
+    try {
+      if (leftMs() < receiptsStartReserveMs) {
+        DiagLog.event('receipt', 'bg_no_budget', {'left_ms': leftMs()});
+        return;
+      }
+      final queued = await controller.queueDeliveredReceiptsFromBackground(
+        shouldStop: () async =>
+            leftMs() < receiptSendReserveMs || await yieldOrLeaseLost(),
+      );
+      var sent = 0;
+      for (final q in queued) {
+        if (leftMs() < receiptSendReserveMs) break;
+        var ok = false;
+        try {
+          ok = await sendReceipt(q);
+        } catch (_) {
+          ok = false;
+        }
+        if (!ok) continue; // строка в исходящих — отправит приложение
+        try {
+          await db.outboxMarkSent(q.msgId);
+        } catch (_) {}
+        sent += 1;
+      }
+      if (queued.isNotEmpty) {
+        DiagLog.event('receipt', 'bg_sent', {
+          'sent': sent,
+          'queued': queued.length,
+        });
+      }
+    } catch (e) {
+      DiagLog.event('receipt', 'bg_receipts_error', {
+        'err': e.runtimeType.toString(),
+      });
     }
   }
 }

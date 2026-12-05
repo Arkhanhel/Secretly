@@ -218,4 +218,24 @@ void main() {
     await migration.run();
     expect(store.data[dbKey], 'db-passphrase-value');
   });
+
+  test('30.11: записи класса unlocked тоже находятся и переносятся', () async {
+    // Пароль базы лежит классом `unlocked` (журнал iPhone 820), в
+    // перечислении `first_unlock` его нет — раньше перенос его не видел.
+    final store = _FakeStorage(<String, String>{
+      dbKey: 'db-passphrase-value',
+    });
+    final firstUnlockOnly = _FakeStorage(<String, String>{});
+    final unlockedClass = _FakeStorage(<String, String>{
+      dbKey: 'db-passphrase-value',
+    });
+    final migration = KeychainAccessibilityMigration(
+      storage: store,
+      legacyStorage: firstUnlockOnly,
+      extraLegacyStorages: <FlutterSecureStorage>[unlockedClass],
+    );
+    expect(await migration.discover(), <String>[dbKey]);
+    expect(await migration.run(), 1);
+    expect(store.data[dbKey], 'db-passphrase-value');
+  });
 }

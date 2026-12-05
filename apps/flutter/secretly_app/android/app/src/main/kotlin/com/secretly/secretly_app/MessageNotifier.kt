@@ -227,6 +227,13 @@ object MessageNotifier {
         }
 
         manager.notify(tag, NOTIF_ID, builder.build())
+        // 27.11.2026: «тонкое» уведомление, которое система показала сама из
+        // пуша relay (тег = беседа, номер 0), заменено этим — убрать.
+        try {
+            manager.cancel(convoId, 0)
+            if (convoId.startsWith("req:")) manager.cancel(convoId.substring(4), 0)
+        } catch (_: Exception) {
+        }
         Log.i(
             "Sly/Diag",
             "event=notif.posted convo=" + convoId.take(8) +
@@ -243,6 +250,21 @@ object MessageNotifier {
     fun cancel(context: Context, convoId: String) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(notificationTag(convoId), NOTIF_ID)
+        // 27.11.2026: пуш, который показала сама система (FCM с блоком
+        // notification), лежит с тегом = convo_id от relay и номером 0 — своя
+        // отмена выше его не видит, и уведомление висело после прочтения.
+        val bare = if (convoId.startsWith("req:")) convoId.substring(4) else convoId
+        try {
+            manager.cancel(convoId, 0)
+            if (bare != convoId) manager.cancel(bare, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                for (sbn in manager.activeNotifications) {
+                    val tag = sbn.tag ?: continue
+                    if (tag == convoId || tag == bare) manager.cancel(tag, sbn.id)
+                }
+            }
+        } catch (_: Exception) {
+        }
         Log.i(
             "Sly/Diag",
             "event=notif.cancelled convo=" + convoId.take(8),

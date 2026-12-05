@@ -21,8 +21,10 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import '../motion/motion.dart' show motionV2Active;
 import '../widgets/island_backdrop.dart' show PanelPrefs;
 import 'reaction_burst.dart';
 import 'route_bound_fx.dart';
@@ -764,39 +766,92 @@ class _ReactionCollapseState extends State<ReactionCollapse>
 
 /// Фон меню: размытие и затемнение, сообщение — резко в вырезе, с тенью
 /// «приподнято».
-class ReactionMenuBackdrop extends StatelessWidget {
+class ReactionMenuBackdrop extends StatefulWidget {
   const ReactionMenuBackdrop({
     super.key,
     required this.animation,
     required this.hole,
     this.blur = true,
+    this.snapshot,
   });
 
   final Animation<double> animation;
   final Rect? hole;
   final bool blur;
 
+  /// Размытый снимок экрана под меню (движение v2). Есть — фон не
+  /// размывается заново каждый кадр: проявляется готовая картинка. Фон
+  /// владеет снимком и освобождает его, когда меню уходит совсем.
+  final ReactionMenuSnapshot? snapshot;
+
+  @override
+  State<ReactionMenuBackdrop> createState() => _ReactionMenuBackdropState();
+}
+
+class _ReactionMenuBackdropState extends State<ReactionMenuBackdrop> {
+  late CurvedAnimation _t = _curve();
+
+  CurvedAnimation _curve() => CurvedAnimation(
+    parent: widget.animation,
+    curve: const Interval(0, 260 / kReactionMenuOpenMs, curve: Curves.easeOut),
+    reverseCurve: Curves.easeIn,
+  );
+
+  @override
+  void didUpdateWidget(ReactionMenuBackdrop old) {
+    super.didUpdateWidget(old);
+    if (old.animation != widget.animation) {
+      _t.dispose();
+      _t = _curve();
+    }
+    if (old.snapshot != widget.snapshot) old.snapshot?.dispose();
+  }
+
+  @override
+  void dispose() {
+    _t.dispose();
+    widget.snapshot?.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final t = CurvedAnimation(
-      parent: animation,
-      curve: const Interval(0, 260 / kReactionMenuOpenMs, curve: Curves.easeOut),
-      reverseCurve: Curves.easeIn,
-    );
+    final blur = widget.blur;
+    final snap = widget.snapshot;
+    // Снимок годится, только пока экран тот же (поворот — по-старому).
+    final useSnap =
+        blur && snap != null && snap.screen == MediaQuery.sizeOf(context);
     return AnimatedBuilder(
-      animation: t,
+      animation: _t,
       builder: (context, _) {
-        final v = t.value;
+        final v = _t.value;
         Widget layer = ColoredBox(
           color: Color.fromRGBO(8, 12, 18, 0.42 * v),
         );
-        if (blur && v > 0.01) {
+        if (useSnap) {
+          // Готовая размытая картинка + затемнение: одна текстура на кадр.
+          layer = Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned.fromRect(
+                rect: snap.rect,
+                child: RawImage(
+                  image: snap.image,
+                  fit: BoxFit.fill,
+                  filterQuality: FilterQuality.medium,
+                  opacity: AlwaysStoppedAnimation<double>(v.clamp(0.0, 1.0)),
+                ),
+              ),
+              layer,
+            ],
+          );
+        } else if (blur && v > 0.01) {
           layer = BackdropFilter(
             filter: ui.ImageFilter.blur(sigmaX: 10 * v, sigmaY: 10 * v),
             child: layer,
           );
         }
-        final h = hole;
+        final h = widget.hole;
         return Stack(
           fit: StackFit.expand,
           children: [
@@ -865,9 +920,104 @@ class _LiftShadowPainter extends CustomPainter {
       old.t != t || old.hole != hole;
 }
 
+/// Движение v2 на телефоне (iPhone, Android): меню быстрее, фон — снимком.
+bool get _menuV2 => motionV2Active;
+
+/// Во сколько раз быстрее идёт открытие в движении v2: весь каскад макета
+/// «Reactions Animation» сохраняет форму, но занимает 0,6 от 820 мс
+/// (≈ 490 мс; Telegram — 420 мс). Доли расписания не меняются: части меню
+/// считают свои интервалы от [kReactionMenuOpenMs].
+const double kReactionMenuV2TimeScale = 0.6;
+
+/// Настоящая длительность открытия и закрытия меню.
+Duration reactionMenuOpenDuration() => Duration(
+  milliseconds:
+      (kReactionMenuOpenMs * (_menuV2 ? kReactionMenuV2TimeScale : 1.0))
+          .round(),
+);
+Duration reactionMenuCloseDuration() =>
+    Duration(milliseconds: _menuV2 ? 220 : 300);
+
+/// Размытый снимок экрана под меню (как у Telegram Android: снимок
+/// уменьшается и размывается ОДИН раз). Раньше фон размывался
+/// `BackdropFilter` на весь экран в каждом кадре открытия — самая дорогая
+/// часть меню для видеочипа.
+class ReactionMenuSnapshot {
+  ReactionMenuSnapshot._(this.image, this.rect, this.screen);
+
+  final ui.Image image;
+
+  /// Где снимок лежит на экране (логические точки).
+  final Rect rect;
+
+  /// Размер экрана в момент снимка.
+  final Size screen;
+
+  bool _disposed = false;
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    image.dispose();
+  }
+
+  /// Снять экран под [context] в четверть разрешения и размыть. Не вышло
+  /// (экран ещё не нарисован, платформенный вид, тест) — `null`, и меню
+  /// размывает фон по-старому.
+  static ReactionMenuSnapshot? capture(
+    BuildContext context, {
+    double sigma = 10,
+  }) {
+    ui.Image? raw;
+    try {
+      final screen = MediaQuery.sizeOf(context);
+      // Самая внешняя граница перерисовки над чатом — весь экран.
+      RenderRepaintBoundary? best;
+      RenderObject? node = context.findRenderObject();
+      while (node != null) {
+        if (node is RenderRepaintBoundary && node.attached && node.hasSize) {
+          best = node;
+        }
+        node = node.parent;
+      }
+      if (best == null) return null;
+      const scale = 0.25;
+      raw = best.toImageSync(pixelRatio: scale);
+      final w = raw.width;
+      final h = raw.height;
+      if (w <= 0 || h <= 0) return null;
+      final s = sigma * scale;
+      final rec = ui.PictureRecorder();
+      Canvas(rec).drawImage(
+        raw,
+        Offset.zero,
+        Paint()
+          ..imageFilter = ui.ImageFilter.blur(
+            sigmaX: s,
+            sigmaY: s,
+            tileMode: TileMode.clamp,
+          ),
+      );
+      final pic = rec.endRecording();
+      final out = pic.toImageSync(w, h);
+      pic.dispose();
+      final topLeft = MatrixUtils.transformPoint(
+        best.getTransformTo(null),
+        Offset.zero,
+      );
+      return ReactionMenuSnapshot._(out, topLeft & best.size, screen);
+    } catch (_) {
+      return null;
+    } finally {
+      raw?.dispose();
+    }
+  }
+}
+
 /// Открыть меню реакций: свой переход (фон с вырезом, пружины). Части меню
 /// берут анимацию через [ReactionMenuMotion] и [ReactionMenuEntrance].
-/// Открытие — 820 мс (каскад успевает сесть), закрытие — 300 мс.
+/// Открытие — 820 мс (каскад успевает сесть), закрытие — 300 мс; в движении
+/// v2 на телефоне — ≈ 490 и 220 мс, фон — готовым снимком.
 Future<T?> showReactionMenu<T>({
   required BuildContext context,
   required WidgetBuilder builder,
@@ -878,6 +1028,10 @@ Future<T?> showReactionMenu<T>({
   // панелей» (разбор 22.11.2026).
   final resumeFeed = VideoNotePlayback.instance.suspendFeed();
   blur = blur && PanelPrefs.frostedEnabled.value;
+  // Снимок — до того, как меню легло поверх.
+  final snapshot = blur && _menuV2
+      ? ReactionMenuSnapshot.capture(context)
+      : null;
   return Navigator.of(context, rootNavigator: true).push<T>(
     PageRouteBuilder<T>(
       opaque: false,
@@ -889,8 +1043,8 @@ Future<T?> showReactionMenu<T>({
       // Диктор читает «Закрыть», а не служебное слово.
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       barrierColor: Colors.transparent,
-      transitionDuration: Duration(milliseconds: kReactionMenuOpenMs.round()),
-      reverseTransitionDuration: const Duration(milliseconds: 300),
+      transitionDuration: reactionMenuOpenDuration(),
+      reverseTransitionDuration: reactionMenuCloseDuration(),
       transitionsBuilder: (context, animation, secondary, child) => child,
       pageBuilder: (context, animation, secondaryAnimation) => Stack(
         fit: StackFit.expand,
@@ -900,6 +1054,7 @@ Future<T?> showReactionMenu<T>({
               animation: animation,
               hole: bubble,
               blur: blur,
+              snapshot: snapshot,
             ),
           ),
           ReactionMenuMotion(

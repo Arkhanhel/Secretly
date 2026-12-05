@@ -41,6 +41,7 @@ class KeychainAccessibilityMigration {
     FlutterSecureStorage? storage,
     this.onEvent,
     FlutterSecureStorage? legacyStorage,
+    List<FlutterSecureStorage>? extraLegacyStorages,
   }) : _storage =
            storage ??
            const SerializedSecureStorage(
@@ -64,7 +65,41 @@ class KeychainAccessibilityMigration {
                useDataProtectionKeyChain: false,
                accessibility: KeychainAccessibility.first_unlock,
              ),
-           );
+           ),
+       _extraLegacyStorages =
+           extraLegacyStorages ??
+           (legacyStorage != null
+               ? const <FlutterSecureStorage>[]
+               : const <FlutterSecureStorage>[
+                   // 🔴 30.11.2026 (Э2 шаг 3, ТЗ «доставлено при закрытом»).
+                   // Журнал iPhone 820: `keychain.db_pass_class class=unlocked`
+                   // — пароль базы записан классом по умолчанию пакета
+                   // (`unlocked`). На заблокированном телефоне он не читается:
+                   // запуск по VoIP-пушу падал в `DbPassphraseUnavailable`,
+                   // ждал разблокировки, и принятый звонок не соединялся.
+                   // Эти классы переводим тем же путём со страховочной копией.
+                   SerializedSecureStorage(
+                     aOptions: kSecretlyAndroidStorageOptions,
+                     iOptions: IOSOptions(
+                       accessibility: KeychainAccessibility.unlocked,
+                     ),
+                     mOptions: MacOsOptions(
+                       useDataProtectionKeyChain: false,
+                       accessibility: KeychainAccessibility.unlocked,
+                     ),
+                   ),
+                   SerializedSecureStorage(
+                     aOptions: kSecretlyAndroidStorageOptions,
+                     iOptions: IOSOptions(
+                       accessibility: KeychainAccessibility.unlocked_this_device,
+                     ),
+                     mOptions: MacOsOptions(
+                       useDataProtectionKeyChain: false,
+                       accessibility:
+                           KeychainAccessibility.unlocked_this_device,
+                     ),
+                   ),
+                 ]);
 
   final FlutterSecureStorage _storage;
 
@@ -75,6 +110,10 @@ class KeychainAccessibilityMigration {
   /// Перечисление новым хранилищем вернуло бы пустой список и объявило, что
   /// переносить нечего: миграция «прошла бы» и не сделала ничего.
   final FlutterSecureStorage _legacyStorage;
+
+  /// Прочие старые классы доступа (`unlocked`, `unlocked_this_device`) —
+  /// тоже только для перечисления.
+  final List<FlutterSecureStorage> _extraLegacyStorages;
 
   /// Для наблюдения в тестах: (ключ, исход).
   final void Function(String key, String outcome)? onEvent;
@@ -134,12 +173,15 @@ class KeychainAccessibilityMigration {
 
   /// Перечислить ключи, которые ещё лежат со старым атрибутом.
   Future<List<String>> discover() async {
-    try {
-      final all = await _legacyStorage.readAll();
-      return orderKeys(all.keys);
-    } catch (_) {
-      return const <String>[];
+    final keys = <String>{};
+    for (final storage in [_legacyStorage, ..._extraLegacyStorages]) {
+      try {
+        keys.addAll((await storage.readAll()).keys);
+      } catch (_) {
+        // Класс не перечисляется (заблокировано) — попробуем в следующий раз.
+      }
     }
+    return orderKeys(keys);
   }
 
   /// Перенести все ключи. Возвращает число успешно перенесённых.

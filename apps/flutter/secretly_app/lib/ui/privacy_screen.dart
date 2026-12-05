@@ -34,7 +34,10 @@ class PrivacyScreen extends StatelessWidget {
             future: Future.wait<dynamic>([
               controller.listBlockedProfiles(),
               controller.listContacts(),
-            ]).then((v) => ((v[0] as List<String>), (v[1] as List<Contact>))),
+            ]).then((v) => _privacyListsMemo = ((v[0] as List<String>), (v[1] as List<Contact>))),
+            // Последние списки — с первого кадра, а не «Нет контактов» на
+            // мгновение (04.12.2026).
+            initialData: _privacyListsMemo,
             builder: (context, snapshot) {
               final blocked = snapshot.data?.$1 ?? const <String>[];
               final contacts = snapshot.data?.$2 ?? const <Contact>[];
@@ -86,6 +89,8 @@ class PrivacyScreen extends StatelessWidget {
                     ...contacts.map(
                       (c) => FutureBuilder<bool>(
                         future: controller.isContactCallsAllowed(c.profileId),
+                        initialData:
+                            controller.isContactCallsAllowedSync(c.profileId),
                         builder: (context, permissionSnap) {
                           final allowed = permissionSnap.data ?? true;
                           final title = (c.displayName ?? '').trim().isEmpty
@@ -244,3 +249,6 @@ class PrivacyScreen extends StatelessWidget {
     );
   }
 }
+
+/// Последние списки экрана приватности (блокировки, контакты).
+(List<String>, List<Contact>)? _privacyListsMemo;

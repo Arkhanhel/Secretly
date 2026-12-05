@@ -62,18 +62,11 @@ Widget buildDesktopChatWallpaper(
     return buildChatWallpaperBackground(context, normalized, preview: preview);
   }
 
-  // anim:<style> — the shared animated renderer, shader pulse and all.
-  //
-  // Used directly rather than through `buildChatWallpaperBackground`, which
-  // reads ChatVisualsThemeExtension and Theme.colorScheme — neither of which
-  // the desktop pipeline publishes. TelegramWallpaper itself needs only a
-  // style and a mask, so it drops in unchanged: same 5 styles, same animation
-  // modes, same geodesic light wave, no new wire or asset of our own.
-  //
-  // 🔴 О1 (30.09.2026): узор и поле волны — по высоте панели, колонками от
-  // центра (`desktop_wallpaper_tiling.dart`), а не «по покрытию»: на широком
-  // окне дудлы больше не растут. Телефон раскладку не передаёт и рисует как
-  // раньше.
+  // anim:<style> — общие живые обои (дизайн 29.11.2026): градиент шейдером,
+  // узор — бесшовная плитка 616 pt, повтор по обеим осям ОТ ЛЕВОГО ВЕРХНЕГО
+  // угла панели: растягивание окна только открывает больше узора — дудлы не
+  // растут и не съезжают, ничего не декодируется заново. Палитра — под тему
+  // ПК (передаётся явно).
   final animStyle = decodeAnimatedChatWallpaperStyle(normalized);
   if (animStyle != null) {
     return TelegramWallpaper(
@@ -82,6 +75,7 @@ Widget buildDesktopChatWallpaper(
       mode: preview ? ChatWallpaperAnimMode.off : animMode,
       conduct: preview ? false : conduct,
       patternLayout: const DesktopTiledPatternLayout(),
+      brightness: palette.isDark ? Brightness.dark : Brightness.light,
     );
   }
 

@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import '../../../l10n/app_localizations.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -36,7 +38,29 @@ class WorkspaceLayout extends StatefulWidget {
     this.onClose,
     this.trailing,
     this.contentMaxWidth,
+    this.windowed = false,
+    this.header,
   });
+
+  /// 🔴 ОКНО ПО МАКЕТУ «ОСТРОВКОВ» (02.12.2026, владелец: «настройки и
+  /// страницу моего профиля в окне как на превью, просто окошко чуть
+  /// больше»). Не на всё окно приложения, а плавающей панелью по центру над
+  /// затемнённым и размытым приложением: слева карточка профиля и разделы,
+  /// справа раздел со своим заголовком и крестиком. Щелчок мимо окна и Esc
+  /// закрывают. Макет — 860×600; здесь до 1040×740, чтобы широкие разделы
+  /// («Внешний вид», «Устройства») вмещались без прокрутки вбок.
+  final bool windowed;
+
+  /// Шапка левой колонки в окне ([windowed]) — карточка профиля.
+  final Widget? header;
+
+  /// Перейти к разделу по [WorkspaceSection.id] изнутри любой панели
+  /// (например, «Устройства» из профиля). `false` — раздела нет.
+  static bool selectSection(BuildContext context, String id) {
+    final state = context.findAncestorStateOfType<_WorkspaceLayoutState>();
+    if (state == null) return false;
+    return state._selectById(id);
+  }
 
   final String title;
   final List<WorkspaceSection> sections;
@@ -172,6 +196,17 @@ class _WorkspaceLayoutState extends State<WorkspaceLayout> {
     _search.dispose();
     _keysFocus.dispose();
     super.dispose();
+  }
+
+  bool _selectById(String id) {
+    final i = widget.sections.indexWhere((s) => s.id == id);
+    if (i < 0) return false;
+    if (_query.isNotEmpty) {
+      _search.clear();
+      _query = '';
+    }
+    setState(() => _index = i);
+    return true;
   }
 
   /// Фокус в поле ввода раздела — не в поиске по разделам.
@@ -410,7 +445,9 @@ class _WorkspaceLayoutState extends State<WorkspaceLayout> {
       focusNode: _keysFocus,
       autofocus: true,
       onKeyEvent: _onKey,
-      child: Container(
+      child: widget.windowed
+          ? _buildWindow(context, p, l10n, section, maxWidth)
+          : Container(
       color: p.main,
       child: Row(
         children: [
@@ -486,7 +523,23 @@ class _WorkspaceLayoutState extends State<WorkspaceLayout> {
           ),
           // Content pane
           Expanded(
-            child: Column(
+            child: _buildContent(context, p, section, maxWidth),
+          ),
+        ],
+      ),
+      ),
+      ),
+    );
+  }
+
+  /// Правая часть: шапка раздела над прокруткой и сама страница раздела.
+  Widget _buildContent(
+    BuildContext context,
+    SettingsPalette p,
+    WorkspaceSection section,
+    double? maxWidth,
+  ) {
+    return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 // Шапка стоит над прокруткой (в макете она «липкая»): при
@@ -515,11 +568,222 @@ class _WorkspaceLayoutState extends State<WorkspaceLayout> {
                   ),
                 ),
               ],
+            );
+  }
+
+  /// Окно по макету — см. [WorkspaceLayout.windowed].
+  Widget _buildWindow(
+    BuildContext context,
+    SettingsPalette p,
+    AppLocalizations l10n,
+    WorkspaceSection section,
+    double? maxWidth,
+  ) {
+    final c = DColors.of(context);
+    final windows = defaultTargetPlatform == TargetPlatform.windows;
+    // Скругления по платформе: на Mac — мягкие, как у островков; на Windows
+    // окна Fluent скруглены едва заметно, и 34 выглядело бы чужим.
+    final outerR = windows ? 12.0 : 30.0;
+    final innerR = windows ? 8.0 : 22.0;
+    final cardBg = c.isDark
+        ? Colors.white.withValues(alpha: 0.05)
+        : Colors.black.withValues(alpha: 0.035);
+    final contentBg = c.isDark
+        ? Colors.white.withValues(alpha: 0.035)
+        : Colors.black.withValues(alpha: 0.02);
+    final hasHeader = widget.header != null;
+    final sidebar = SizedBox(
+      width: widget.sidebarWidth,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (hasHeader) ...[
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: cardBg,
+                borderRadius: BorderRadius.circular(innerR),
+              ),
+              child: widget.header!,
+            ),
+            const SizedBox(height: 12),
+          ],
+          Expanded(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: cardBg,
+                borderRadius: BorderRadius.circular(innerR),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(innerR),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!hasHeader)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 14, 6),
+                        child: Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: DType.family,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                            color: p.head,
+                          ),
+                        ),
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
+                      child: _buildSearch(p, l10n),
+                    ),
+                    Expanded(child: _buildSectionList(p)),
+                    if (widget.footer != null)
+                      Container(
+                        width: double.infinity,
+                        decoration: BoxDecoration(
+                          border: Border(top: BorderSide(color: p.border)),
+                        ),
+                        child: widget.footer!,
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
         ],
       ),
+    );
+    final content = DecoratedBox(
+      decoration: BoxDecoration(
+        color: contentBg,
+        borderRadius: BorderRadius.circular(innerR),
       ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(innerR),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: _buildContent(context, p, section, maxWidth),
+            ),
+            if (widget.onClose != null)
+              Positioned(
+                top: 12,
+                right: 12,
+                child: _WindowCloseButton(
+                  label: l10n.close,
+                  palette: p,
+                  onTap: widget.onClose!,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final w = (box.maxWidth - 64).clamp(640.0, 1040.0);
+        final h = (box.maxHeight - 64).clamp(460.0, 740.0);
+        return Stack(
+          children: [
+            // Затемнение и размытие приложения под окном; щелчок по нему —
+            // закрыть, как в макете.
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: widget.onClose,
+                child: ClipRect(
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                    child: ColoredBox(
+                      color: Colors.black.withValues(
+                        alpha: c.isDark ? 0.5 : 0.28,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Center(
+              child: SizedBox(
+                width: w,
+                height: h,
+                child: Container(
+                  key: const ValueKey<String>('workspace-window'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: p.main,
+                    borderRadius: BorderRadius.circular(outerR),
+                    border: Border.all(
+                      color: c.isDark
+                          ? Colors.white.withValues(alpha: 0.10)
+                          : Colors.black.withValues(alpha: 0.08),
+                    ),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x99000000),
+                        blurRadius: 80,
+                        offset: Offset(0, 28),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      sidebar,
+                      const SizedBox(width: 12),
+                      Expanded(child: content),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Круглый крестик окна настроек — как в макете (34, полупрозрачный).
+class _WindowCloseButton extends StatelessWidget {
+  const _WindowCloseButton({
+    required this.label,
+    required this.palette,
+    required this.onTap,
+  });
+
+  final String label;
+  final SettingsPalette palette;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = palette;
+    return Semantics(
+      button: true,
+      label: label,
+      excludeSemantics: true,
+      child: HoverListener(
+        onTap: onTap,
+        builder: (ctx, h, pressedNow) => DPressScale(
+          pressed: pressedNow,
+          scale: 0.88,
+          child: AnimatedContainer(
+            duration: DMotion.fast,
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: h ? p.hover : p.head.withValues(alpha: 0.08),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.close_rounded,
+              size: 17,
+              color: h ? p.head : p.muted,
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -98,8 +98,11 @@ Six more things a malicious server can do today; each is being closed:
   decides what share of new calls is created encrypted. An unencrypted call
   is labelled "Not end-to-end encrypted" with an open red lock on phones and
   desktops (since 14.11.2026 in every unencrypted call, not only while the
-  rollout is active). With the share at 0 (the state on 13.11.2026) every
-  room call is unencrypted to the server, and every call shows the label. The server cannot switch a
+  rollout is active). On 13.11.2026 the share was 0 and every room call was
+  unencrypted to the server; on 5.12.2026 the signed configuration sets it to
+  100 % (`e2ee_create_percent`, with `e2ee_required` still off), so a call
+  started from a current app is created encrypted, while a call started from
+  an app without the feature is still unencrypted and shows the label. The server cannot switch a
   running encrypted call to an unencrypted one, and since 1.8.66 it can only
   switch a participant's microphone, camera or screen sharing off, never on.
 
@@ -238,9 +241,12 @@ whether it is a video call travel beside the ciphertext; the invitation also
 carries the caller's display name and profile id; and the push that rings the
 phone carries the caller's display name through Apple or Google.
 
-**Group-call end-to-end encryption is implemented (builds 648+) but not yet
-switched on:** as of 13.11.2026 no store release contains it and the rollout
-share is 0, so today the media server sees room-call media. They go through our own LiveKit media server (SFU), which runs on the
+**Group-call end-to-end encryption is implemented (builds 648+) and switched
+on for new calls:** on 13.11.2026 no store release contained it and the
+rollout share was 0; on 5.12.2026 the store builds (1.9.2) contain it and the
+signed configuration creates 100 % of new calls encrypted, for up to 20
+participants. Encryption is not yet *required*: a call started from an older
+app is unencrypted to the server, and the media server sees its media. They go through our own LiveKit media server (SFU), which runs on the
 same host as the relay. In an encrypted call each participant draws a random
 256-bit key and sends it to the other participants' devices over the same
 end-to-end sessions as messages; keys are accepted only from devices that have

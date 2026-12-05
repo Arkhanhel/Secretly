@@ -70,8 +70,9 @@ void main() {
     // влезает в бюджет прохода.
     SharedPreferences.setMockInitialValues({
       BackgroundInboxFetcher.prefsMainIsolateAliveAtMsKey:
+          // Н-12: ждём конец аренды основного изолята, а не только отметку.
           DateTime.now().millisecondsSinceEpoch -
-              BackgroundInboxFetcher.mainIsolateFreshMs +
+              BackgroundInboxFetcher.mainLeaseTtlMs +
               3000,
       BackgroundInboxFetcher.prefsBaseUrlKey: '',
       'device_id': '',
@@ -87,7 +88,7 @@ void main() {
     final aliveKey = BackgroundInboxFetcher.prefsMainIsolateAliveAtMsKey;
     SharedPreferences.setMockInitialValues({
       aliveKey: DateTime.now().millisecondsSinceEpoch -
-          BackgroundInboxFetcher.mainIsolateFreshMs +
+          BackgroundInboxFetcher.mainLeaseTtlMs +
           3000,
       BackgroundInboxFetcher.prefsBaseUrlKey: '',
       'device_id': '',

@@ -71,6 +71,8 @@
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Secretly использует микрофон для голосовых и видеозвонков, а также для записи голосовых сообщений.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Голосовые сообщения превращаются в текст прямо на этом компьютере. Звук никуда не отправляется.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Secretly использует камеру для видеозвонков и сканирования QR-кодов привязки устройств.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

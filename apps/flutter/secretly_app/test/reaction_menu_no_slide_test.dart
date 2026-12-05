@@ -12,6 +12,11 @@ import 'package:secretly_app/ui/animations/page_transitions.dart';
 import 'package:secretly_app/ui/chat/reaction_fx.dart';
 
 void main() {
+  // Ветка iPhone задаётся явно: иначе переход выбирает машина, на которой
+  // идёт тест, и на Linux-CI страница шла по ветке Android (05.12.2026).
+  setUp(() => SecretlyPageRoute.debugUseCupertinoOverride = true);
+  tearDown(() => SecretlyPageRoute.debugUseCupertinoOverride = null);
+
   testWidgets('меню реакций не сдвигает страницу под собой (iPhone)', (t) async {
     final pageKey = GlobalKey();
     late BuildContext pageCtx;

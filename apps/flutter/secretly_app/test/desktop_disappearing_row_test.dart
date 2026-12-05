@@ -39,7 +39,7 @@ void main() {
   test('выключение — сразу, включение — спрашивает срок', () {
     // Иначе «включить» означало бы выбрать срок за человека.
     // Якорь — сама строка панели, а не одноимённый пункт меню выше по файлу.
-    final i = view.indexOf('DetailsToggleRow(\n                icon: FluentIcons.timer_24_regular');
+    final i = view.indexOf('DetailsToggleRow(\n                icon: CupertinoIcons.timer');
     expect(i, greaterThan(0));
     final body = view.substring(i, (i + 520).clamp(0, view.length));
     expect(body.contains('_setAutoDelete(null)'), isTrue);

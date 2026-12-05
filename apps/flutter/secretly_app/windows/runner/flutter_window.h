@@ -10,6 +10,7 @@
 #include <optional>
 
 #include "child_window.h"
+#include "drag_out.h"
 #include "screen_privacy.h"
 #include "taskbar_badge.h"
 #include "win32_window.h"
@@ -54,6 +55,9 @@ class FlutterWindow : public Win32Window {
 
   // «Защита от снимков экрана» — screen_privacy.h.
   std::unique_ptr<ScreenPrivacyChannel> screen_privacy_;
+
+  // Перетаскивание файлов из переписки наружу — drag_out.h.
+  std::unique_ptr<DragOutChannel> drag_out_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

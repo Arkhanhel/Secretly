@@ -18,6 +18,7 @@
 ///    текстом — скруглённый квадрат, нажатие сжимает углы сильнее.
 library;
 
+import 'package:secretly_app/perf/perf_switches.dart';
 import 'dart:async';
 import 'dart:ui' as ui;
 
@@ -26,6 +27,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../icons/adaptive_icons.dart';
+import '../motion/glass_touch.dart';
+import '../motion/motion.dart' show motionV2Active;
+import '../widgets/frosted_header_island.dart'
+    show
+        GlassHighlightBorderPainter,
+        IslandOuterShadowPainter,
+        MatteIslandLook,
+        kTelegramIslandTone;
 
 /// Пружина «линзы» и возврата (`cubic-bezier(.3,1.7,.45,1)`).
 const Cubic kDropPressSpring = Cubic(.3, 1.7, .45, 1);
@@ -39,7 +48,32 @@ const Cubic kDropShapeSpring = Cubic(.3, 1.5, .5, 1);
 /// Что показывает капля действия.
 enum ComposerDropAction { mic, video, send }
 
+/// Движение v2 (03.12.2026, владелец: «чтобы нижние островки булькали»):
+/// капля поля ввода на нажатие вздувается и пружинит, как стекло островов
+/// сверху (`GlassTouch`, Telegram `TouchEffect`). Вне v2 — прежний отклик.
+bool get composerGlassPress => GlassTouch.active;
+
+Widget _glassPress(
+  Widget child, {
+  required bool enabled,
+  required ShapeBorder shape,
+  double sizeIncrease = 20,
+  bool follow = true,
+}) {
+  if (!composerGlassPress) return child;
+  return GlassTouch(
+    enabled: enabled,
+    shape: shape,
+    sizeIncrease: sizeIncrease,
+    follow: follow,
+    child: child,
+  );
+}
+
 /// Оформление капель для платформы и темы.
+/// Нажатая капля в тёмной теме — серый Telegram чуть светлее.
+const Color _kTgPressed = Color(0xE0303030);
+
 @immutable
 class ComposerDropStyle {
   const ComposerDropStyle({
@@ -105,6 +139,8 @@ class ComposerDropStyle {
         size: 44,
         fill: !frosted
             ? solidFill
+            : dark && kTelegramIslandTone
+            ? MatteIslandLook.flatFill(true)
             : dark
             ? const Color(0x13FFFFFF) // rgba(255,255,255,.075)
             : const Color(0xB8FFFFFF),
@@ -113,10 +149,15 @@ class ComposerDropStyle {
                 (dark ? Colors.white : Colors.black).withValues(alpha: .08),
                 solidFill,
               )
+            : dark && kTelegramIslandTone
+            ? _kTgPressed
             : dark
             ? const Color(0x29FFFFFF) // .16
             : const Color(0xE6FFFFFF),
-        icon: dark ? const Color(0xFFEAF1F7) : cs.onSurface,
+        // Значки — чисто белые, как у Telegram (был голубоватый #EAF1F7).
+        icon: dark
+            ? (kTelegramIslandTone ? Colors.white : const Color(0xFFEAF1F7))
+            : cs.onSurface,
         hairline: dark ? const Color(0x24FFFFFF) : const Color(0x140E141B),
         highlight: dark ? const Color(0x57FFFFFF) : const Color(0xE6FFFFFF),
         shadow: [
@@ -142,6 +183,8 @@ class ComposerDropStyle {
       size: 48,
       fill: !frosted
           ? solidFill
+          : dark && kTelegramIslandTone
+          ? MatteIslandLook.flatFill(true)
           : dark
           ? const Color(0x0AFFFFFF)
           : const Color(0xA6FFFFFF),
@@ -150,6 +193,8 @@ class ComposerDropStyle {
               (dark ? Colors.white : Colors.black).withValues(alpha: .08),
               solidFill,
             )
+          : dark && kTelegramIslandTone
+          ? _kTgPressed
           : dark
           ? const Color(0x24FFFFFF)
           : const Color(0xE6FFFFFF),
@@ -242,7 +287,7 @@ class ComposerDropSurface extends StatelessWidget {
       // Матовое стекло Android (как прежняя панель): размытие 24, кант 1.
       Widget matte = ClipRRect(
         borderRadius: radius,
-        child: s.frosted
+        child: s.frosted && !PerfOverrides.noBackdrop
             ? BackdropFilter.grouped(filter: _matteFilter, child: body)
             : body,
       );
@@ -261,10 +306,37 @@ class ComposerDropSurface extends StatelessWidget {
     }
     Widget glass = ClipRRect(
       borderRadius: radius,
-      child: s.frosted
+      child: s.frosted && !PerfOverrides.noBackdrop
           ? BackdropFilter.grouped(filter: _glassFilter, child: body)
           : body,
     );
+    if (motionV2Active) {
+      // v2 (03.12.2026, владелец: «нижние островки ввода отличаются от
+      // верхних — нет таких же тонких бликов и теней»): тот же рецепт, что у
+      // островов шапки чата — волосяной блик сверху 0,6 pt и снизу 0,35 pt
+      // ([GlassHighlightBorderPainter]), без отдельного контура; тень — только
+      // в светлой теме, прижатая к краю. Было: контур 0,5 + блик 1,1 и тень
+      // размытием 22 со сдвигом 8.
+      final r = radius.topLeft.x;
+      glass = CustomPaint(
+        foregroundPainter: GlassHighlightBorderPainter(
+          radius: r,
+          strokeWidth: 1.3,
+          color: s.dark
+              ? Colors.white.withValues(alpha: 0.08)
+              : Colors.white.withValues(alpha: 0.42),
+        ),
+        child: glass,
+      );
+      if (s.dark) return glass;
+      return CustomPaint(
+        painter: IslandOuterShadowPainter(
+          radius: r,
+          color: Colors.black.withValues(alpha: 0.07),
+        ),
+        child: glass,
+      );
+    }
     glass = CustomPaint(
       foregroundPainter: _DropEdgePainter(
         radius: radius,
@@ -389,7 +461,8 @@ class ComposerAttachDrop extends StatelessWidget {
         child: ComposerDropPress(
           enabled: enabled,
           builder: (context, down) {
-            final r = s.glass ? s.radius : (down ? 14.0 : s.radius);
+            final v2 = composerGlassPress;
+            final r = s.glass || v2 ? s.radius : (down ? 14.0 : s.radius);
             final surface = TweenAnimationBuilder<double>(
               tween: Tween<double>(end: r),
               duration: const Duration(milliseconds: 350),
@@ -411,6 +484,15 @@ class ComposerAttachDrop extends StatelessWidget {
                 ),
               ),
             );
+            if (v2) {
+              return _glassPress(
+                surface,
+                enabled: enabled,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(s.radius),
+                ),
+              );
+            }
             if (!s.glass) return surface;
             return AnimatedScale(
               scale: down ? 1.12 : 1,
@@ -419,6 +501,136 @@ class ComposerAttachDrop extends StatelessWidget {
               child: surface,
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+/// «Вниз, к последним» — круглая капля в стиле островков поля ввода
+/// (28.11.2026, владелец: «стрелка овальная и не подходит по стилю»). Стекло
+/// на iPhone, тон на Android; число непрочитанных — плашка над кругом, цветом
+/// кнопки отправки.
+class ComposerJumpDrop extends StatelessWidget {
+  const ComposerJumpDrop({
+    super.key,
+    required this.style,
+    required this.onTap,
+    required this.tooltip,
+    required this.unread,
+  });
+
+  final ComposerDropStyle style;
+  final VoidCallback onTap;
+  final String tooltip;
+  final ValueListenable<int> unread;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = style;
+    return Semantics(
+      button: true,
+      label: tooltip,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: ComposerDropPress(
+          builder: (context, down) {
+            final v2 = composerGlassPress;
+            final r = s.glass || v2 ? s.radius : (down ? 14.0 : s.radius);
+            Widget surface = TweenAnimationBuilder<double>(
+              tween: Tween<double>(end: r),
+              duration: const Duration(milliseconds: 350),
+              curve: kDropShapeSpring,
+              builder: (context, rr, _) => ComposerDropSurface(
+                style: s,
+                radius: BorderRadius.circular(rr.clamp(0, s.size / 2)),
+                fill: down ? s.pressedFill : null,
+                child: SizedBox(
+                  width: s.size,
+                  height: s.size,
+                  child: Center(
+                    child: Icon(
+                      CupertinoIcons.chevron_down,
+                      size: s.glass ? 22 : 21,
+                      color: s.icon,
+                    ),
+                  ),
+                ),
+              ),
+            );
+            if (v2) {
+              surface = _glassPress(
+                surface,
+                enabled: true,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(s.radius),
+                ),
+              );
+            } else if (s.glass) {
+              surface = AnimatedScale(
+                scale: down ? 1.12 : 1,
+                duration: const Duration(milliseconds: 400),
+                curve: kDropPressSpring,
+                child: surface,
+              );
+            }
+            return Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.topCenter,
+              children: [
+                surface,
+                Positioned(
+                  top: -9,
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: unread,
+                    builder: (context, n, _) {
+                      if (n <= 0) return const SizedBox.shrink();
+                      return _JumpUnreadBadge(style: s, count: n);
+                    },
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _JumpUnreadBadge extends StatelessWidget {
+  const _JumpUnreadBadge({required this.style, required this.count});
+
+  final ComposerDropStyle style;
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = style;
+    final text = count > 999 ? '999+' : '$count';
+    return Container(
+      constraints: const BoxConstraints(minWidth: 20, minHeight: 20),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        color: s.glass ? null : s.androidAccent,
+        gradient: s.glass
+            ? LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: s.accentColors,
+              )
+            : null,
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          color: s.glass ? s.accentInk : s.androidOnAccent,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          height: 1.1,
         ),
       ),
     );
@@ -434,11 +646,25 @@ class ComposerFieldDrop extends StatelessWidget {
     required this.child,
     this.trailing,
     this.header,
+    this.expand = 0,
+    this.expandedTop,
+    this.expandedBottom,
+    this.fillOverride,
   });
 
   final ComposerDropStyle style;
   final Widget child;
   final Widget? trailing;
+
+  /// «Студия текста» (29.11.2026): насколько капля развёрнута на весь
+  /// экран, 0…1. Сверху выезжает [expandedTop], снизу — [expandedBottom],
+  /// эмодзи справа уходит (он переезжает вниз).
+  final double expand;
+  final Widget? expandedTop;
+  final Widget? expandedBottom;
+
+  /// Заливка развёрнутой капли (плотнее, чтобы текст читался).
+  final Color? fillOverride;
 
   /// Ответ / правка / пересылка над текстом — ВНУТРИ капли: капля растёт
   /// вверх и шапка выезжает из неё (22.11.2026). `null` — нет.
@@ -455,19 +681,53 @@ class ComposerFieldDrop extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             Expanded(child: child),
-            ?trailing,
+            if (trailing != null)
+              if (expand <= 0)
+                trailing!
+              else
+                ClipRect(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    widthFactor: (1 - expand).clamp(0.0, 1.0),
+                    child: Opacity(
+                      opacity: (1 - expand * 2).clamp(0.0, 1.0),
+                      child: trailing,
+                    ),
+                  ),
+                ),
           ],
         ),
       ),
     );
     final h = header;
-    return ComposerDropSurface(
+    final e = expand.clamp(0.0, 1.0);
+    Widget reveal(Widget? w, Alignment a) => w == null || e <= 0
+        ? const SizedBox.shrink()
+        : ClipRect(
+            child: Align(
+              alignment: a,
+              heightFactor: e,
+              child: Opacity(opacity: e, child: w),
+            ),
+          );
+    // v2: касание поля — капля чуть вздувается и пружинит (за пальцем не
+    // тянется: там выделяют текст); развёрнутая «Студия текста» — нет.
+    return _glassPress(
+      enabled: expand <= 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(s.radius),
+      ),
+      sizeIncrease: 10,
+      follow: false,
+      ComposerDropSurface(
       style: s,
       radius: BorderRadius.circular(s.radius),
+      fill: fillOverride,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          reveal(expandedTop, Alignment.bottomCenter),
           // Растёт снизу вверх: шапка выезжает из капли, текст стоит на месте.
           ClipRect(
             child: AnimatedSize(
@@ -502,8 +762,10 @@ class ComposerFieldDrop extends StatelessWidget {
             ),
           ),
           row,
+          reveal(expandedBottom, Alignment.topCenter),
         ],
       ),
+    ),
     );
   }
 }
@@ -581,10 +843,15 @@ class ComposerActionDropView extends StatefulWidget {
     required this.filled,
     this.pulse = 0,
     this.enabled = true,
+    this.pressable = true,
   });
 
   final ComposerDropStyle style;
   final ComposerDropAction action;
+
+  /// Движение v2: капля вздувается под пальцем. `false` — идёт запись
+  /// (палец ведёт круг записи, капля не тянется за ним).
+  final bool pressable;
 
   /// Залита цветом (есть что отправить).
   final bool filled;
@@ -734,18 +1001,25 @@ class _ComposerActionDropViewState extends State<ComposerActionDropView> {
               ),
             ),
           );
-          final scale = _squeezed ? .8 : (down ? 1.12 : 1.0);
-          return AnimatedScale(
-            scale: scale,
-            duration: Duration(milliseconds: _squeezed ? 120 : 450),
-            curve: _squeezed ? Curves.easeOut : kDropPressSpring,
-            child: drop,
+          final v2 = composerGlassPress;
+          final scale = _squeezed ? .8 : (down && !v2 ? 1.12 : 1.0);
+          return _glassPress(
+            enabled: widget.enabled && widget.pressable,
+            shape: const CircleBorder(),
+            AnimatedScale(
+              scale: scale,
+              duration: Duration(milliseconds: _squeezed ? 120 : 450),
+              curve: _squeezed ? Curves.easeOut : kDropPressSpring,
+              child: drop,
+            ),
           );
         }
         // Android: матовая капля; с текстом — заливка градиентом темы, как у
         // прежней кнопки отправки, и морф формы M3: круг → скруглённый
         // квадрат 16, нажатие — 12.
-        final radius = down ? 12.0 : (filled ? 16.0 : s.radius);
+        final radius = down && !composerGlassPress
+            ? 12.0
+            : (filled ? 16.0 : s.radius);
         drop = TweenAnimationBuilder<double>(
           tween: Tween<double>(end: radius),
           duration: const Duration(milliseconds: 400),
@@ -785,11 +1059,15 @@ class _ComposerActionDropViewState extends State<ComposerActionDropView> {
           },
           child: icons,
         );
-        return AnimatedScale(
-          scale: _squeezed ? .8 : 1,
-          duration: Duration(milliseconds: _squeezed ? 120 : 350),
-          curve: _squeezed ? Curves.easeOut : kDropMorphSpring,
-          child: drop,
+        return _glassPress(
+          enabled: widget.enabled && widget.pressable,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius)),
+          AnimatedScale(
+            scale: _squeezed ? .8 : 1,
+            duration: Duration(milliseconds: _squeezed ? 120 : 350),
+            curve: _squeezed ? Curves.easeOut : kDropMorphSpring,
+            child: drop,
+          ),
         );
       },
     );

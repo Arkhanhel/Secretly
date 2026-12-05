@@ -34,6 +34,7 @@ import '../../calls/call_state.dart';
 import '../../l10n/app_localizations.dart';
 import '../icons/adaptive_icons.dart';
 import '../theme_presets.dart' show ChatVisualsThemeExtension;
+import 'plain_preview_text.dart';
 
 /// Выключатель новой строки (время, счётчики, галочки, черновик, звонок,
 /// вспышка). `false` — прежняя строка (плашка времени, прежние счётчики).
@@ -531,7 +532,8 @@ class ChatListDraftLine extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final c = chatListColors(context);
-    final oneLine = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    // Без знаков разметки, спойлер закрыт (29.11.2026).
+    final oneLine = chatPlainPreview(text);
     return Text.rich(
       TextSpan(
         children: [

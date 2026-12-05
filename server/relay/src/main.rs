@@ -43,6 +43,7 @@ use uuid::Uuid;
 
 mod cosmetics_catalog;
 mod nonce_persist;
+mod official;
 mod sticker_catalog;
 mod store;
 use cosmetics_catalog::CosmeticsCatalogDocument;
@@ -509,6 +510,10 @@ struct AppState {
     /// Плоский каталог: имя файла = `sha256_hex`, без вложенности. См.
     /// [`http_app_asset`] — там же объяснено, почему тут не нужна подпись.
     app_assets_dir: Arc<PathBuf>,
+    /// Официальный чат: картинки постов (имя = SHA-256) и открытые
+    /// редакционные ключи — если заданы, relay сам проверяет подпись.
+    official_assets_dir: Arc<PathBuf>,
+    official_pubkeys: Arc<Vec<VerifyingKey>>,
     limiter: Arc<IpRateLimiter>,
     /// AUD-080: per-invite-slug bucket. Slows down probing of a single
     /// well-known slug, even when the caller rotates devices / IPs.
@@ -518,6 +523,10 @@ struct AppState {
     invite_redeem_caller_limiter: Arc<StringKeyRateLimiter>,
     /// С2: предел сигналов звонка на пару устройств. См. [`CallSignalGate`].
     call_signal_gate: Arc<CallSignalGate>,
+    /// Почасовые счётчики звонков (ТЗ звонков этап 1, п. 1.3).
+    call_stats: Arc<CallStats>,
+    /// Доля устройств, которым не шлём пуш на ICE-кандидат (п. 1.2), 0…100.
+    call_ice_wake_skip_percent: u8,
     max_msg_ttl_seconds: u32,
     /// Срок служебных посылок между устройствами ОДНОГО аккаунта; 0 = выкл.
     /// См. [`own_device_control_ttl`].
@@ -1258,6 +1267,196 @@ impl StringKeyRateLimiter {
     }
 }
 
+/// Почасовые счётчики звонков — ТЗ `docs/TZ_CALLS_STAGE1_SERVER_2026-11-30.md`, п. 1.3.
+///
+/// Без идентификаторов: только числа за час. Живут в памяти, раз в час уходят
+/// одной строкой `call stats hourly` в журнал и обнуляются; перезапуск теряет
+/// неполный час — так и задумано. Нужны, чтобы «звонок не доходит» мерить, а
+/// не ловить вживую.
+#[derive(Default)]
+struct CallStats {
+    sig_invite: std::sync::atomic::AtomicU64,
+    sig_offer: std::sync::atomic::AtomicU64,
+    sig_answer: std::sync::atomic::AtomicU64,
+    sig_need_offer: std::sync::atomic::AtomicU64,
+    sig_hangup: std::sync::atomic::AtomicU64,
+    sig_decline: std::sync::atomic::AtomicU64,
+    sig_ice: std::sync::atomic::AtomicU64,
+    sig_ice_batch: std::sync::atomic::AtomicU64,
+    sig_ringing: std::sync::atomic::AtomicU64,
+    gate_drop_main: std::sync::atomic::AtomicU64,
+    gate_drop_nego: std::sync::atomic::AtomicU64,
+    gate_drop_end: std::sync::atomic::AtomicU64,
+    wake_call_invite: std::sync::atomic::AtomicU64,
+    wake_call_signal: std::sync::atomic::AtomicU64,
+    voip_ok: std::sync::atomic::AtomicU64,
+    voip_fail: std::sync::atomic::AtomicU64,
+    ice_wake_skipped: std::sync::atomic::AtomicU64,
+    wake_suppressed_ended: std::sync::atomic::AtomicU64,
+    // Для сравнения половин п. 1.2: «в доле» — получателю не шлём пуш на ICE.
+    invite_to_skip_bucket: std::sync::atomic::AtomicU64,
+    invite_to_keep_bucket: std::sync::atomic::AtomicU64,
+    answer_from_skip_bucket: std::sync::atomic::AtomicU64,
+    answer_from_keep_bucket: std::sync::atomic::AtomicU64,
+    /// Уникальные звонки за час (по call_id): битовая маска
+    /// 1 — приглашён в доле, 2 — вне доли, 4 — отвечен из доли,
+    /// 8 — отвечен вне доли, 16 — «звонит». Счётчик `answer` выше считает и
+    /// ответы на переподключение, поэтому доля отвеченных — только отсюда.
+    calls_seen: std::sync::Mutex<std::collections::HashMap<String, u8>>,
+}
+
+/// Предел записей `calls_seen` за час — защита памяти от мусорных call_id.
+const CALL_STATS_MAX_CALLS_PER_HOUR: usize = 20_000;
+
+fn call_stats_bump(counter: &std::sync::atomic::AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+impl CallStats {
+    /// Сигнал звонка прошёл ведро и лёг в ящик/ушёл в сокет.
+    fn record_signal(
+        &self,
+        action: &str,
+        call_id: &str,
+        from_skip_bucket: bool,
+        to_skip_bucket: bool,
+    ) {
+        let bit = match action {
+            "invite" if to_skip_bucket => 1u8,
+            "invite" => 2,
+            "answer" if from_skip_bucket => 4,
+            "answer" => 8,
+            "ringing" => 16,
+            _ => 0,
+        };
+        if bit != 0 && !call_id.is_empty() {
+            if let Ok(mut seen) = self.calls_seen.lock() {
+                if seen.len() < CALL_STATS_MAX_CALLS_PER_HOUR || seen.contains_key(call_id) {
+                    *seen.entry(call_id.to_string()).or_insert(0) |= bit;
+                }
+            }
+        }
+        match action {
+            "invite" => {
+                call_stats_bump(&self.sig_invite);
+                call_stats_bump(if to_skip_bucket {
+                    &self.invite_to_skip_bucket
+                } else {
+                    &self.invite_to_keep_bucket
+                });
+            }
+            "offer" => call_stats_bump(&self.sig_offer),
+            "answer" => {
+                call_stats_bump(&self.sig_answer);
+                call_stats_bump(if from_skip_bucket {
+                    &self.answer_from_skip_bucket
+                } else {
+                    &self.answer_from_keep_bucket
+                });
+            }
+            "need_offer" => call_stats_bump(&self.sig_need_offer),
+            "hangup" => call_stats_bump(&self.sig_hangup),
+            "decline" => call_stats_bump(&self.sig_decline),
+            "ice" => call_stats_bump(&self.sig_ice),
+            "ice_batch" => call_stats_bump(&self.sig_ice_batch),
+            "ringing" => call_stats_bump(&self.sig_ringing),
+            _ => {}
+        }
+    }
+
+    /// Сигнал отброшен ведром: в какой корзине.
+    fn record_gate_drop(&self, action: &str) {
+        if call_signal_action_ends_call(action) {
+            call_stats_bump(&self.gate_drop_end);
+        } else if call_signal_action_negotiates(action) {
+            call_stats_bump(&self.gate_drop_nego);
+        } else {
+            call_stats_bump(&self.gate_drop_main);
+        }
+    }
+
+    /// Снять показания за час и обнулить.
+    fn take_hourly(&self) -> [(&'static str, u64); 29] {
+        let t = |c: &std::sync::atomic::AtomicU64| c.swap(0, Ordering::Relaxed);
+        let seen = self
+            .calls_seen
+            .lock()
+            .map(|mut m| std::mem::take(&mut *m))
+            .unwrap_or_default();
+        let count = |pred: &dyn Fn(u8) -> bool| seen.values().filter(|m| pred(**m)).count() as u64;
+        let invited = |m: u8| m & 3 != 0;
+        [
+            ("calls_invited", count(&invited)),
+            ("calls_answered", count(&|m| invited(m) && m & 12 != 0)),
+            ("calls_ringing", count(&|m| invited(m) && m & 16 != 0)),
+            ("calls_invited_skip_bucket", count(&|m| m & 1 != 0)),
+            ("calls_answered_skip_bucket", count(&|m| m & 1 != 0 && m & 4 != 0)),
+            ("calls_invited_keep_bucket", count(&|m| m & 2 != 0)),
+            ("calls_answered_keep_bucket", count(&|m| m & 2 != 0 && m & 8 != 0)),
+            ("invite", t(&self.sig_invite)),
+            ("offer", t(&self.sig_offer)),
+            ("answer", t(&self.sig_answer)),
+            ("need_offer", t(&self.sig_need_offer)),
+            ("hangup", t(&self.sig_hangup)),
+            ("decline", t(&self.sig_decline)),
+            ("ice", t(&self.sig_ice)),
+            ("ice_batch", t(&self.sig_ice_batch)),
+            ("ringing", t(&self.sig_ringing)),
+            ("gate_drop_main", t(&self.gate_drop_main)),
+            ("gate_drop_nego", t(&self.gate_drop_nego)),
+            ("gate_drop_end", t(&self.gate_drop_end)),
+            ("wake_call_invite", t(&self.wake_call_invite)),
+            ("wake_call_signal", t(&self.wake_call_signal)),
+            ("voip_ok", t(&self.voip_ok)),
+            ("voip_fail", t(&self.voip_fail)),
+            ("ice_wake_skipped", t(&self.ice_wake_skipped)),
+            ("wake_suppressed_ended", t(&self.wake_suppressed_ended)),
+            ("invite_to_skip_bucket", t(&self.invite_to_skip_bucket)),
+            ("invite_to_keep_bucket", t(&self.invite_to_keep_bucket)),
+            ("answer_from_skip_bucket", t(&self.answer_from_skip_bucket)),
+            ("answer_from_keep_bucket", t(&self.answer_from_keep_bucket)),
+        ]
+    }
+}
+
+/// Строка счётчиков за час: компактный JSON `{"invite":3,...}`.
+fn call_stats_hourly_json(values: &[(&'static str, u64)]) -> String {
+    let map: serde_json::Map<String, serde_json::Value> = values
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), serde_json::Value::from(*value)))
+        .collect();
+    serde_json::Value::Object(map).to_string()
+}
+
+/// Попадает ли устройство в долю «не будить пушем на ICE» (п. 1.2).
+///
+/// Доля — по хэшу device_id: одно устройство всегда в одной половине, иначе
+/// половины для сравнения смешались бы. `percent == 0` — никто (как до ТЗ),
+/// `100` — все.
+fn call_ice_wake_skip_bucket(device_id: &str, percent: u8) -> bool {
+    if percent == 0 {
+        return false;
+    }
+    if percent >= 100 {
+        return true;
+    }
+    let digest = Sha256::digest(device_id.trim().as_bytes());
+    let bucket = u16::from_be_bytes([digest[0], digest[1]]) % 100;
+    bucket < u16::from(percent)
+}
+
+/// Не будить пушем на этот сигнал звонка (п. 1.2): `ice`/`ice_batch` — только
+/// в доле; `ringing` (этап 2, п. 2.4) — никогда: звонящий и так на связи, а
+/// спящему отчёт «звонит» не нужен. Все прочие действия — приглашение, offer,
+/// answer, need_offer, отбой, отказ — будят как раньше.
+fn call_signal_wake_skipped_for_ice(action: &str, to_device_id: &str, percent: u8) -> bool {
+    match action {
+        "ringing" => true,
+        "ice" | "ice_batch" => call_ice_wake_skip_bucket(to_device_id, percent),
+        _ => false,
+    }
+}
+
 /// С2 (29.09.2026): предел сигналов звонка на пару «отправитель → получатель».
 ///
 /// 28.09 07:24–08:30 UTC одно устройство отправило другому 40 784 сигнала
@@ -1291,6 +1490,10 @@ struct CallSignalGate {
     /// Ведро конца звонка («положить трубку», «отклонить»); `0` — без предела.
     end_capacity: f64,
     end_refill_per_sec: f64,
+    /// Ведро согласования (invite / offer / answer / need_offer); `0` — эти
+    /// сигналы идут в общее ведро, как до разбора 30.11.2026.
+    nego_capacity: f64,
+    nego_refill_per_sec: f64,
     checks: std::sync::atomic::AtomicU64,
 }
 
@@ -1313,6 +1516,16 @@ const CALL_SIGNAL_GATE_DEFAULT_REFILL_PER_SEC: f64 = 1.0;
 /// Ведро конца звонка: 60 сразу, потом один в 5 с.
 const CALL_SIGNAL_GATE_END_DEFAULT_CAP: u32 = 60;
 const CALL_SIGNAL_GATE_END_DEFAULT_REFILL_PER_SEC: f64 = 0.2;
+/// Ведро согласования: 60 сразу, потом один в 2 с (разбор звонков 30.11.2026).
+///
+/// Прод 29.11: сбойный клиент сыпал ~10 ICE в секунду, общее ведро пары
+/// пустело, и offer / answer / need_offer тонули среди кандидатов (2 352
+/// отброшенных за 4,3 мин, в том числе offer). Выпущенные клиенты считают
+/// `dropped_rate_limited` успехом и не переотправляют — звонок молча висел до
+/// сторожа. Своё ведро не даёт потоку ICE задушить согласование; шторм самих
+/// offer / need_offer (28.09) по-прежнему режется — до одного в 2 с.
+const CALL_SIGNAL_GATE_NEGO_DEFAULT_CAP: u32 = 60;
+const CALL_SIGNAL_GATE_NEGO_DEFAULT_REFILL_PER_SEC: f64 = 0.5;
 /// Пара без сигналов дольше этого забывается.
 const CALL_SIGNAL_GATE_IDLE: Duration = Duration::from_secs(600);
 const CALL_SIGNAL_GATE_LOG_EVERY: Duration = Duration::from_secs(10);
@@ -1325,6 +1538,11 @@ fn call_signal_action_ends_call(action: &str) -> bool {
     matches!(action, "hangup" | "decline")
 }
 
+/// Ход согласования звонка: у этих сигналов своё ведро, поток ICE его не тратит.
+fn call_signal_action_negotiates(action: &str) -> bool {
+    matches!(action, "invite" | "offer" | "answer" | "need_offer")
+}
+
 impl CallSignalGate {
     /// `capacity == 0` — предел выключен, всё как до С2. Конец звонка — с
     /// пределом по умолчанию (см. [`Self::with_end_limits`]).
@@ -1335,6 +1553,8 @@ impl CallSignalGate {
             refill_per_sec: refill_per_sec.max(0.0),
             end_capacity: CALL_SIGNAL_GATE_END_DEFAULT_CAP as f64,
             end_refill_per_sec: CALL_SIGNAL_GATE_END_DEFAULT_REFILL_PER_SEC,
+            nego_capacity: CALL_SIGNAL_GATE_NEGO_DEFAULT_CAP as f64,
+            nego_refill_per_sec: CALL_SIGNAL_GATE_NEGO_DEFAULT_REFILL_PER_SEC,
             checks: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1344,6 +1564,14 @@ impl CallSignalGate {
     fn with_end_limits(mut self, capacity: u32, refill_per_sec: f64) -> Self {
         self.end_capacity = capacity as f64;
         self.end_refill_per_sec = refill_per_sec.max(0.0);
+        self
+    }
+
+    /// Предел согласования; `capacity == 0` — invite / offer / answer /
+    /// need_offer снова делят общее ведро пары (поведение до 30.11.2026).
+    fn with_negotiation_limits(mut self, capacity: u32, refill_per_sec: f64) -> Self {
+        self.nego_capacity = capacity as f64;
+        self.nego_refill_per_sec = refill_per_sec.max(0.0);
         self
     }
 
@@ -1359,8 +1587,12 @@ impl CallSignalGate {
         now: Instant,
     ) -> CallSignalGateVerdict {
         let ends_call = call_signal_action_ends_call(action);
+        let negotiates =
+            !ends_call && self.nego_capacity > 0.0 && call_signal_action_negotiates(action);
         let (capacity, refill_per_sec) = if ends_call {
             (self.end_capacity, self.end_refill_per_sec)
+        } else if negotiates {
+            (self.nego_capacity, self.nego_refill_per_sec)
         } else {
             (self.capacity, self.refill_per_sec)
         };
@@ -1376,6 +1608,8 @@ impl CallSignalGate {
         // Конец звонка — своё ведро пары: обычный поток его не тратит.
         let key = if ends_call {
             format!("{from_device_id}\u{1f}{to_device_id}\u{1f}end")
+        } else if negotiates {
+            format!("{from_device_id}\u{1f}{to_device_id}\u{1f}nego")
         } else {
             format!("{from_device_id}\u{1f}{to_device_id}")
         };
@@ -1433,6 +1667,10 @@ async fn rate_limit(
             // декоративная статика, как косметика и наклейки рядом: тянутся
             // пачкой при первом запуске облегчённой сборки.
             || path.starts_with("/v1/app-assets/")
+            // Официальный чат: одна общая лента и картинки с кешем — после
+            // рассылки их спрашивают все разом, как каталоги рядом.
+            || path == "/v1/official/feed"
+            || path.starts_with("/v1/official/assets/")
             || path.starts_with("/v1/sticker-catalog/assets/")
             // Куски загрузки с докачкой: каждый подписан устройством, идут
             // по одному на сессию, а сессий у устройства не больше 16. Под
@@ -1767,6 +2005,10 @@ struct PushWakePayload {
     /// `SILENT_CHANNEL_MIN_BUILD`). Иначе FCM положил бы уведомление в
     /// системный канал «Прочее» — со звуком и в обход настроек человека.
     silent_channel_ok: bool,
+    /// Ключ `alert:<payload>`, занятый ЭТИМ пробуждением (27.11.2026). Пуш не
+    /// ушёл — отметка снимается, иначе неотправленный баннер глушил бы
+    /// повтор сообщения на 7 дней.
+    alert_claim_key: Option<(String, i64)>,
 }
 
 /// Первая сборка с каналом `secretly_messages_silent_v1` (SendFlow).
@@ -2392,6 +2634,9 @@ fn parse_call_signal_transport_meta(
     if !matches!(
         action.as_str(),
         "invite" | "decline" | "hangup" | "offer" | "answer" | "ice" | "need_offer"
+            // ТЗ звонков этап 2 (2.4, 2.6): новые действия. Шлют их только
+            // устройствам, объявившим `caps`; relay лишь пропускает и считает.
+            | "ringing" | "ice_batch"
     ) {
         return Err("bad call transport action".into());
     }
@@ -7406,6 +7651,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         if let CallSignalGateVerdict::Drop { dropped_total, log } =
                             state.call_signal_gate.check(&did, &to_device_id, &signal.action)
                         {
+                            state.call_stats.record_gate_drop(&signal.action);
                             if log {
                                 tracing::warn!(from_device_ref=%from_device_ref, to_device_ref=%to_device_ref, action=%signal.action, dropped_total, "call signal rate limited; dropped");
                             }
@@ -7421,6 +7667,16 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             ));
                             continue;
                         }
+                    }
+                    // ТЗ звонков этап 1, п. 1.3: сигнал прошёл ведро — в счётчики.
+                    if let Some(signal) = call_signal.as_ref() {
+                        let pct = state.call_ice_wake_skip_percent;
+                        state.call_stats.record_signal(
+                            &signal.action,
+                            &signal.call_id,
+                            call_ice_wake_skip_bucket(&did, pct),
+                            call_ice_wake_skip_bucket(&to_device_id, pct),
+                        );
                     }
                     let store_ttl = own_device_control_ttl(
                         state.own_device_control_ttl_seconds,
@@ -8122,6 +8378,7 @@ async fn http_send(
                     .call_signal_gate
                     .check(from_device_id, &req.to_device_id, &signal.action)
             {
+                state.call_stats.record_gate_drop(&signal.action);
                 if log {
                     tracing::warn!(from_device_ref=%log_fingerprint(from_device_id), to_device_ref=%to_device_ref, action=%signal.action, dropped_total, "call signal rate limited; dropped");
                 }
@@ -8133,6 +8390,16 @@ async fn http_send(
                     device_ids: None,
                 }));
             }
+        }
+        // ТЗ звонков этап 1, п. 1.3: сигнал прошёл ведро — в счётчики.
+        if let Some(signal) = call_signal.as_ref() {
+            let pct = state.call_ice_wake_skip_percent;
+            state.call_stats.record_signal(
+                &signal.action,
+                &signal.call_id,
+                call_ice_wake_skip_bucket(from_device_id, pct),
+                call_ice_wake_skip_bucket(&req.to_device_id, pct),
+            );
         }
         store_ttl = own_device_control_ttl(
             state.own_device_control_ttl_seconds,
@@ -11354,6 +11621,248 @@ async fn http_room_call_media_join(
     Ok(Json(HttpRoomCallMediaJoinResp { ok: true, media }))
 }
 
+// ── Уборка blob-ов фоном (аудит 26.11, п. 31–32) ───────────────────────────
+//
+// Раньше просроченные удалялись ВНУТРИ GET, заливки и завершения сессии:
+// все строки разом, потом файлы по одному. Скачивание ждало чужую уборку до
+// первого байта, а оборванный клиентом запрос прерывал цикл — строк уже нет,
+// файлы на диске навсегда. Теперь — фоновый цикл: пачка, сначала файл, потом
+// строка. Плюс сверка каталога с базой: файлы без строки (сбой между
+// переименованием и записью, старые обрывы уборки) — сначала только счёт в
+// журнале, удаление — по `SECRETLY_RELAY_BLOB_RECONCILE=delete`.
+
+const BLOB_EXPIRY_SWEEP_INTERVAL_SECS: u64 = 60;
+const BLOB_EXPIRY_SWEEP_BATCH: i64 = 500;
+/// Пачек за один проход: остальное — на следующем тике.
+const BLOB_EXPIRY_SWEEP_MAX_BATCHES: usize = 8;
+/// Сверка — раз в столько тиков (~6 ч) и первый раз через 10 минут.
+const BLOB_RECONCILE_EVERY_TICKS: u64 = 360;
+const BLOB_RECONCILE_FIRST_TICK: u64 = 10;
+/// Файл моложе этого может принадлежать идущей заливке — не трогаем.
+const BLOB_ORPHAN_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+/// Тормоз: столько сирот и больше — не удаляем ничего (похоже не на сирот, а
+/// на чужую или пустую базу), только предупреждение.
+const BLOB_RECONCILE_BRAKE_MIN: u64 = 50;
+const BLOB_RECONCILE_BRAKE_PERCENT: u64 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobReconcileMode {
+    Off,
+    Report,
+    Delete,
+}
+
+fn blob_reconcile_mode() -> BlobReconcileMode {
+    match env::var("SECRETLY_RELAY_BLOB_RECONCILE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "off" | "0" | "false" => BlobReconcileMode::Off,
+        "delete" => BlobReconcileMode::Delete,
+        _ => BlobReconcileMode::Report,
+    }
+}
+
+/// Удаляет файлы по путям из очереди и снимает из неё те, которых больше нет
+/// (удалены сейчас или уже отсутствовали). Остальные ждут следующего прохода.
+async fn blob_delete_queue_drain(state: &AppState, rel_paths: Vec<String>) {
+    let mut done = Vec::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        // Путь из своей же базы, но всё равно только внутри каталога blob-ов.
+        if rel.contains("..") || rel.starts_with('/') {
+            done.push(rel);
+            continue;
+        }
+        match tokio::fs::remove_file(state.blobs_dir.join(&rel)).await {
+            Ok(()) => done.push(rel),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => done.push(rel),
+            Err(e) => tracing::warn!(error = %e, "blob delete queue: file remove failed"),
+        }
+    }
+    if let Err(e) = state.store.blob_delete_queue_remove(done).await {
+        tracing::warn!(error = %e, "blob delete queue: dequeue failed");
+    }
+}
+
+/// Один проход уборки просроченных: файл, потом строка. Возвращает число
+/// удалённых строк.
+async fn blob_expiry_sweep_once(state: &AppState, now: i64) -> usize {
+    let mut total = 0usize;
+    for _ in 0..BLOB_EXPIRY_SWEEP_MAX_BATCHES {
+        let batch = match state.store.blob_expired_batch(now, BLOB_EXPIRY_SWEEP_BATCH).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "blob expiry sweep: select failed");
+                break;
+            }
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let full = batch.len() as i64 >= BLOB_EXPIRY_SWEEP_BATCH;
+        let mut ids = Vec::with_capacity(batch.len());
+        for (blob_id, rel) in batch {
+            match tokio::fs::remove_file(state.blobs_dir.join(&rel)).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    // Строку всё равно снимаем, иначе одна застрявшая запись
+                    // держала бы всю очередь; файл подберёт сверка.
+                    tracing::warn!(error = %e, "blob expiry sweep: file remove failed");
+                }
+            }
+            ids.push(blob_id);
+        }
+        match state.store.blob_delete_rows(ids).await {
+            Ok(n) => total += n,
+            Err(e) => {
+                tracing::warn!(error = %e, "blob expiry sweep: delete rows failed");
+                break;
+            }
+        }
+        if !full {
+            break;
+        }
+    }
+    blob_sessions_sweep(state, now).await;
+    // Т0.5: повтор удалений из «удалить мои данные», сорвавшихся раньше.
+    if let Ok(queued) = state.store.blob_delete_queue_batch(BLOB_EXPIRY_SWEEP_BATCH).await {
+        blob_delete_queue_drain(state, queued).await;
+    }
+    total
+}
+
+/// Итог сверки каталога blob-ов с базой.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BlobReconcileReport {
+    scanned: u64,
+    orphan_files: u64,
+    orphan_bytes: u64,
+    removed: u64,
+    braked: bool,
+}
+
+fn blob_file_is_old(meta: &std::fs::Metadata, min_age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age >= min_age)
+}
+
+/// Сирота: `*.bin` в корне без строки `blobs` или `sessions/*.part` без строки
+/// сессии, старше [min_age]. Удаляет только в режиме `Delete` и только если
+/// сирот не подозрительно много (тормоз).
+async fn blob_reconcile_orphans(
+    state: &AppState,
+    mode: BlobReconcileMode,
+    min_age: Duration,
+) -> BlobReconcileReport {
+    let mut report = BlobReconcileReport::default();
+    if mode == BlobReconcileMode::Off {
+        return report;
+    }
+    let mut orphans: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(state.blobs_dir.as_ref()).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            report.scanned += 1;
+            if !blob_file_is_old(&meta, min_age) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            match state.store.blob_rel_path_known(name).await {
+                Ok(false) => orphans.push((path.clone(), meta.len())),
+                Ok(true) => {}
+                Err(_) => return report, // база не отвечает — ничего не решаем
+            }
+        }
+    }
+    if let Ok(mut entries) = tokio::fs::read_dir(blob_sessions_dir(state)).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("part") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            report.scanned += 1;
+            if !blob_file_is_old(&meta, min_age) {
+                continue;
+            }
+            let Some(sid) = path.file_stem().and_then(|n| n.to_str()) else { continue };
+            match state.store.blob_session_known(sid).await {
+                Ok(false) => orphans.push((path.clone(), meta.len())),
+                Ok(true) => {}
+                Err(_) => return report,
+            }
+        }
+    }
+    report.orphan_files = orphans.len() as u64;
+    report.orphan_bytes = orphans.iter().map(|(_, n)| *n).sum();
+    if mode == BlobReconcileMode::Delete && report.orphan_files > 0 {
+        report.braked = report.orphan_files >= BLOB_RECONCILE_BRAKE_MIN
+            && report.orphan_files * 100 >= report.scanned * BLOB_RECONCILE_BRAKE_PERCENT;
+        if !report.braked {
+            for (path, _) in &orphans {
+                if tokio::fs::remove_file(path).await.is_ok() {
+                    report.removed += 1;
+                }
+            }
+        }
+    }
+    report
+}
+
+async fn blob_expiry_sweep_loop(state: AppState) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(BLOB_EXPIRY_SWEEP_INTERVAL_SECS));
+    ticker.tick().await;
+    tracing::info!(
+        interval_secs = BLOB_EXPIRY_SWEEP_INTERVAL_SECS,
+        reconcile = ?blob_reconcile_mode(),
+        "blob_expiry_sweep_loop started"
+    );
+    let mut tick: u64 = 0;
+    loop {
+        ticker.tick().await;
+        tick += 1;
+        let removed = blob_expiry_sweep_once(&state, now_ms()).await;
+        if removed > 0 {
+            tracing::info!(removed, "blob expiry sweep");
+        }
+        if tick == BLOB_RECONCILE_FIRST_TICK || tick.is_multiple_of(BLOB_RECONCILE_EVERY_TICKS) {
+            let mode = blob_reconcile_mode();
+            let r = blob_reconcile_orphans(&state, mode, BLOB_ORPHAN_MIN_AGE).await;
+            if r.braked {
+                tracing::warn!(
+                    scanned = r.scanned,
+                    orphan_files = r.orphan_files,
+                    "blob reconcile: too many orphans, nothing removed (wrong or empty db?)"
+                );
+            } else if r.orphan_files > 0 || mode != BlobReconcileMode::Off {
+                tracing::info!(
+                    mode = ?mode,
+                    scanned = r.scanned,
+                    orphan_files = r.orphan_files,
+                    orphan_kb = r.orphan_bytes / 1024,
+                    removed = r.removed,
+                    "blob reconcile"
+                );
+            }
+        }
+    }
+}
+
 /// Убирает `*.tmp`, пережившие прошлые запуски: обрыв соединения, падение
 /// процесса, перезапуск посреди заливки.
 ///
@@ -11704,13 +12213,8 @@ async fn http_blob_upload(
             .ok_or((StatusCode::UNAUTHORIZED, "unknown device".into()))?;
     }
 
-    // Best-effort cleanup of expired blobs.
-    if let Ok(expired) = state.store.cleanup_expired_blobs(now).await {
-        for rel in expired {
-            let _ = tokio::fs::remove_file(state.blobs_dir.join(rel)).await;
-        }
-    }
-
+    // Аудит 26.11, п. 31: уборка просроченных — фоном (`blob_expiry_sweep_loop`),
+    // а не внутри заливки.
     tokio::fs::rename(&tmp_path, &abs_path)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -11719,7 +12223,9 @@ async fn http_blob_upload(
     // только что принятый блоб по его новому имени.
     tmp_guard.disarm();
 
-    state
+    // Аудит 26.11, п. 32: строка не записалась — файл без строки не нужен
+    // никому (blob_id клиент не получит), а убрать его потом было бы нечем.
+    if let Err(e) = state
         .store
         .blob_insert(
             &blob_id,
@@ -11732,7 +12238,10 @@ async fn http_blob_upload(
             &access_token_sha256_b64,
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    {
+        let _ = tokio::fs::remove_file(&abs_path).await;
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
 
     Ok(Json(BlobUploadResp {
         blob_id,
@@ -11756,6 +12265,9 @@ const BLOB_SESSION_MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const BLOB_SESSION_TTL_MS: i64 = 24 * 3600 * 1000;
 /// Одновременно открытых сессий на устройство.
 const BLOB_SESSION_MAX_OPEN_PER_DEVICE: i64 = 16;
+/// Сколько помнить законченную сессию (аудит 26.11, п. 3): столько же, сколько
+/// живёт незаконченная, но не дольше самого файла.
+const BLOB_SESSION_COMPLETED_KEEP_MS: i64 = BLOB_SESSION_TTL_MS;
 
 fn blob_sessions_dir(state: &AppState) -> std::path::PathBuf {
     state.blobs_dir.join("sessions")
@@ -11993,6 +12505,36 @@ async fn blob_session_load(
     Ok(row)
 }
 
+/// Законченная сессия этого устройства (аудит 26.11, п. 3). Чужая — `None`,
+/// как и неизвестная: о чужих загрузках ничего не говорим.
+async fn blob_session_completed_for(
+    state: &AppState,
+    session_id: &str,
+    device_id: &str,
+    now: i64,
+) -> Result<Option<crate::store::BlobUploadCompletedRow>, (StatusCode, String)> {
+    if !is_valid_id(session_id, 64) {
+        return Ok(None);
+    }
+    let done = state
+        .store
+        .blob_upload_completed_get(session_id, now)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(done.filter(|d| !require_auth_enabled() || d.device_id == device_id))
+}
+
+fn blob_session_completed_resp(done: crate::store::BlobUploadCompletedRow) -> axum::response::Response {
+    Json(BlobSessionPutResp {
+        offset: done.size_bytes,
+        complete: true,
+        blob_id: Some(done.blob_id),
+        size_bytes: Some(done.size_bytes),
+        expires_at_ms: Some(done.blob_expires_at_ms),
+    })
+    .into_response()
+}
+
 async fn http_blob_session_status(
     Path(session_id): Path<String>,
     State(state): State<AppState>,
@@ -12001,6 +12543,15 @@ async fn http_blob_session_status(
     let (device_id, ts_ms, nonce_b64, _sig) = http_auth_headers(&headers)?;
     let msg = http_blob_session_status_auth_message(&device_id, &session_id, ts_ms, &nonce_b64);
     let device_id = verify_http_auth(&state, &headers, Some(&device_id), msg).await?;
+    // Аудит п. 3: ответ на последний кусок потерялся — сессия уже закончена.
+    // Смещение = длина: клиент (и сборка 768 без правок) шлёт пустой кусок
+    // в конце и получает тот же blob_id, а не заливает файл заново.
+    if let Some(done) = blob_session_completed_for(&state, &session_id, &device_id, now_ms()).await? {
+        return Ok(Json(BlobSessionStatusResp {
+            offset: done.size_bytes,
+            upload_length: done.size_bytes,
+        }));
+    }
     let row = blob_session_load(&state, &session_id, &device_id, now_ms()).await?;
     let offset = blob_part_len(&blob_session_part_path(&state, &session_id)).await;
     Ok(Json(BlobSessionStatusResp {
@@ -12033,6 +12584,11 @@ async fn http_blob_session_put(
     );
     let device_id = verify_http_auth(&state, &headers, Some(&device_id), msg).await?;
     let now = now_ms();
+    // Аудит п. 3: повтор после потерянного последнего ответа — тот же итог.
+    // Данные повтора не принимаются: файл уже закрыт хешем всего шифротекста.
+    if let Some(done) = blob_session_completed_for(&state, &session_id, &device_id, now).await? {
+        return Ok(blob_session_completed_resp(done));
+    }
     let row = blob_session_load(&state, &session_id, &device_id, now).await?;
     let Some(_busy) = BlobSessionBusyGuard::try_take(&session_id) else {
         return Err((StatusCode::CONFLICT, "upload busy".into()));
@@ -12057,14 +12613,17 @@ async fn http_blob_session_put(
         }
         chunk.extend_from_slice(piece.as_ref());
     }
-    if chunk.is_empty() {
+    // Всё уже принято, а закончить не вышло (сбой после последнего куска):
+    // пустой кусок в конце — повтор завершения, как у клиента после статуса.
+    let finalize_retry = chunk.is_empty() && current == row.upload_length;
+    if chunk.is_empty() && !finalize_retry {
         return Err((StatusCode::BAD_REQUEST, "empty chunk".into()));
     }
     let got = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&chunk));
-    if got != chunk_sha256_b64 {
+    if !finalize_retry && got != chunk_sha256_b64 {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "chunk hash mismatch".into()));
     }
-    {
+    if !finalize_retry {
         let mut f = tokio::fs::OpenOptions::new()
             .append(true)
             .open(&part_path)
@@ -12118,32 +12677,34 @@ async fn http_blob_session_put(
         return Err((StatusCode::UNAUTHORIZED, "body hash mismatch".into()));
     }
 
-    if let Ok(expired) = state.store.cleanup_expired_blobs(now).await {
-        for rel in expired {
-            let _ = tokio::fs::remove_file(state.blobs_dir.join(rel)).await;
-        }
-    }
     let blob_id = Uuid::now_v7().to_string();
     let rel_path = format!("{blob_id}.bin");
-    tokio::fs::rename(&part_path, state.blobs_dir.join(&rel_path))
+    let final_path = state.blobs_dir.join(&rel_path);
+    tokio::fs::rename(&part_path, &final_path)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let expires_at_ms = now + row.ttl_seconds * 1000;
-    state
+    // 🔴 Аудит 26.11, п. 3 и 32: строка blob, запись «закончено» и удаление
+    // сессии — одной транзакцией. Не вышло — файл обратно в `.part`: сессия
+    // цела, повтор клиента (пустой кусок в конце) закончит заново, а не
+    // оставит на диске файл без строки.
+    if let Err(e) = state
         .store
-        .blob_insert(
+        .blob_session_finalize(
+            &row,
             &blob_id,
             &rel_path,
-            row.upload_length,
             expires_at_ms,
             now,
-            &row.device_id,
-            &row.profile_id,
-            &row.access_token_sha256_b64,
+            (now + BLOB_SESSION_COMPLETED_KEEP_MS).min(expires_at_ms),
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let _ = state.store.blob_session_delete(&session_id).await;
+    {
+        if tokio::fs::rename(&final_path, &part_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&final_path).await;
+        }
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
 
     Ok(Json(BlobSessionPutResp {
         offset: row.upload_length,
@@ -12484,13 +13045,9 @@ async fn http_blob_get(
             .ok_or((StatusCode::UNAUTHORIZED, "unknown device".into()))?;
     }
 
-    // Best-effort cleanup.
-    if let Ok(expired) = state.store.cleanup_expired_blobs(now_ms()).await {
-        for rel in expired {
-            let _ = tokio::fs::remove_file(state.blobs_dir.join(rel)).await;
-        }
-    }
-
+    // Аудит 26.11, п. 31: уборка всех просроченных шла здесь, до первого байта
+    // скачивания, без предела. Теперь фоном; просроченный blob и так 404
+    // (`blob_get` проверяет срок).
     let now = now_ms();
     let row = state
         .store
@@ -13757,6 +14314,7 @@ fn build_generic_push_wake_payload(
         badge: None,
         sound_off: false,
         silent_channel_ok: false,
+        alert_claim_key: None,
     }
 }
 
@@ -13784,6 +14342,7 @@ async fn build_push_wake_payload(
         .unwrap_or(true);
     let mut notification_title = notification_title;
     let mut notification_tag = msg_id.unwrap_or("secretly_pending").to_string();
+    let mut alert_claim_key: Option<(String, i64)> = None;
 
     let mut data = serde_json::Map::new();
     data.insert(
@@ -14150,20 +14709,33 @@ async fn build_push_wake_payload(
                 //
                 // Конверт доезжает как раньше: тихое пробуждение будит
                 // устройство, и оно забирает почту. Молчит только баннер.
+                //
+                // 🔴 27.11.2026: окно 10 минут → 7 дней, и отметку ставит ещё и
+                // ПОДТВЕРЖДЕНИЕ ДОСТАВКИ (`store.ack`). Поле: человек открыл
+                // приложение и только прочитал — его устройство вылечило сессию
+                // и переотправило старое сообщение без квитанции; через полчаса
+                // окно уже истекло, а если собеседник был в приложении при
+                // первой доставке, баннера не было вовсе — «John: New message»,
+                // а в чате ничего нового. Сообщение, которое устройство уже
+                // забрало или о котором уже звенело, повторно не звенит;
+                // конверт доезжает тихим пробуждением, как и раньше.
                 if include_notification && !message.payload_event_id.is_empty() {
-                    const ALERT_REPEAT_WINDOW_MS: i64 = 10 * 60 * 1000;
+                    const ALERT_REPEAT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
                     let alert_key = format!("alert:{}", message.payload_event_id);
+                    let claimed_at = now_ms();
                     match state
                         .store
                         .try_mark_alert_shown(
                             to_device_id,
                             &alert_key,
-                            now_ms(),
+                            claimed_at,
                             ALERT_REPEAT_WINDOW_MS,
                         )
                         .await
                     {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            alert_claim_key = Some((alert_key.clone(), claimed_at));
+                        }
                         Ok(false) => {
                             include_notification = false;
                             tracing::info!(
@@ -14354,6 +14926,7 @@ async fn build_push_wake_payload(
         badge,
         sound_off: message_sound_off,
         silent_channel_ok: message_silent_channel_ok,
+        alert_claim_key,
     }
 }
 
@@ -14911,6 +15484,23 @@ async fn send_apns_voip_push(
     token: &str,
     payload: &PushWakePayload,
 ) -> bool {
+    // ТЗ звонков этап 1, п. 1.3: итог VoIP-пуша (с запасным окружением) — в счётчики.
+    let delivered = send_apns_voip_push_with_fallback(state, cfg, to_device_id, token, payload).await;
+    call_stats_bump(if delivered {
+        &state.call_stats.voip_ok
+    } else {
+        &state.call_stats.voip_fail
+    });
+    delivered
+}
+
+async fn send_apns_voip_push_with_fallback(
+    state: &AppState,
+    cfg: &ApnsVoipConfig,
+    to_device_id: &str,
+    token: &str,
+    payload: &PushWakePayload,
+) -> bool {
     let primary = send_apns_voip_push_once(state, cfg, to_device_id, token, payload).await;
     if primary.delivered {
         return true;
@@ -15400,6 +15990,11 @@ async fn maybe_send_fcm_data_push(
     let is_call_invite = push_payload_wake_kind(&push_payload) == "call_invite_v1";
     let bypass_interval_throttle = push_wake_bypasses_interval_throttle(&push_payload);
     tracing::info!(device_ref=%device_ref, wake_kind=%push_payload_wake_kind(&push_payload), "push wake payload built");
+    match push_payload_wake_kind(&push_payload) {
+        "call_invite_v1" => call_stats_bump(&state.call_stats.wake_call_invite),
+        "call_signal_wake_v1" => call_stats_bump(&state.call_stats.wake_call_signal),
+        _ => {}
+    }
 
     const PUSH_WAKE_MIN_INTERVAL_MS: i64 = 3500;
     let now = now_ms();
@@ -15416,6 +16011,7 @@ async fn maybe_send_fcm_data_push(
                     since_last_ms=(now - prev),
                     "push wake throttled"
                 );
+                release_alert_claim(&state, &to_device_id, &push_payload).await;
                 return;
             }
         }
@@ -15432,6 +16028,7 @@ async fn maybe_send_fcm_data_push(
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(device_ref=%device_ref, msg_ref=%mid_ref, "push wake skipped: already sent for msg_id");
+                release_alert_claim(&state, &to_device_id, &push_payload).await;
                 return;
             }
             Err(e) => {
@@ -15481,11 +16078,13 @@ async fn maybe_send_fcm_data_push(
         } else if !voip_sent {
             tracing::warn!(device_ref=%device_ref, "call invite push had no usable regular or voip token");
         }
+        release_alert_claim(&state, &to_device_id, &push_payload).await;
         return;
     }
 
     let Some(regular_token) = regular_token.as_ref() else {
         tracing::info!(device_ref=%device_ref, "no regular fcm push token registered; skipping non-call wake");
+        release_alert_claim(&state, &to_device_id, &push_payload).await;
         return;
     };
 
@@ -15548,11 +16147,17 @@ async fn maybe_send_fcm_data_push(
                 announces=%announces,
                 "push wake coalesced; mailbox already covered by a newer wake"
             );
+            release_alert_claim(&state, &to_device_id, &push_payload).await;
             return;
         }
     }
 
     let sent = send_fcm_push_for_token(&state, &to_device_id, regular_token, &push_payload).await;
+    // Баннер не ушёл (сбой отправки или пуш без баннера на этой платформе) —
+    // отметка «показано» снимается (27.11.2026).
+    if !sent || !announces {
+        release_alert_claim(&state, &to_device_id, &push_payload).await;
+    }
 
     if sent {
         // Пробуждения, которые не схлопываются (звонки, лечение сессии), тоже
@@ -15587,6 +16192,31 @@ async fn maybe_send_fcm_data_push(
         }
         if announces && mark.last_announced_at_ms == claim_at {
             mark.last_announced_at_ms = prev.last_announced_at_ms;
+        }
+    }
+}
+
+/// Снять отметку `alert:<payload>`, занятую этим пробуждением, когда баннер
+/// не показан. Ошибка — не беда: худшее, что будет, — повтор не зазвенит, как
+/// было до 27.11.2026.
+async fn release_alert_claim(state: &AppState, to_device_id: &str, payload: &PushWakePayload) {
+    let Some((key, claimed_at)) = payload.alert_claim_key.as_ref() else {
+        return;
+    };
+    match state
+        .store
+        .release_alert_mark(to_device_id, key, *claimed_at)
+        .await
+    {
+        Ok(released) => {
+            tracing::info!(
+                device_ref = %log_fingerprint(to_device_id),
+                released = released,
+                "alert claim released: banner not delivered"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(device_ref = %log_fingerprint(to_device_id), error = %e, "alert claim release failed");
         }
     }
 }
@@ -15643,6 +16273,18 @@ async fn schedule_fcm_if_still_pending(
     // window, leaving the session ended while the pending message survives.
     if let Ok(Some(call_signal)) = parse_call_signal_transport_meta(transport_meta_json.as_deref())
     {
+        // ТЗ звонков этап 1, п. 1.2: на ICE-кандидат не будим (в доле). Конверт
+        // остаётся в ящике и уходит при подключении — пуш его не доставлял и
+        // раньше, а бюджет пушей (iOS) и приоритет (FCM) тратил.
+        if call_signal_wake_skipped_for_ice(
+            &call_signal.action,
+            &to_device_id,
+            state.call_ice_wake_skip_percent,
+        ) {
+            call_stats_bump(&state.call_stats.ice_wake_skipped);
+            tracing::debug!(device_ref=%device_ref, msg_ref=%msg_ref, "push wake skipped: call ice candidate");
+            return;
+        }
         if matches!(
             call_signal.action.as_str(),
             "invite" | "offer" | "answer" | "ice" | "need_offer"
@@ -15664,6 +16306,7 @@ async fn schedule_fcm_if_still_pending(
                         action=%call_signal.action,
                         "suppressing call wake push: call session already ended"
                     );
+                    call_stats_bump(&state.call_stats.wake_suppressed_ended);
                     return;
                 }
                 Ok(None) => {
@@ -15844,10 +16487,10 @@ async fn http_profile_delete(
         .delete_profile_data(&profile_id, &cleanup_device_ids)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // Т0.5: пути уже в очереди удаления (та же транзакция). Удалённое сейчас
+    // снимается из неё; не удалённое повторит фоновый цикл уборки.
     let deleted_blob_count = result.deleted_blob_paths.len();
-    for rel_path in result.deleted_blob_paths {
-        let _ = tokio::fs::remove_file(state.blobs_dir.join(rel_path)).await;
-    }
+    blob_delete_queue_drain(&state, result.deleted_blob_paths).await;
 
     for device_id in &cleanup_device_ids {
         state.identity_cache.remove(device_id);
@@ -16933,6 +17576,16 @@ async fn main() {
     let app_assets_dir = env::var("SECRETLY_RELAY_APP_ASSETS_DIR")
         .unwrap_or_else(|_| "server/relay/app_assets".into());
     let app_assets_dir = PathBuf::from(app_assets_dir);
+    let official_assets_dir = PathBuf::from(
+        env::var("SECRETLY_RELAY_OFFICIAL_ASSETS_DIR")
+            .unwrap_or_else(|_| "server/relay/official_assets".into()),
+    );
+    let official_pubkeys = official::official_pubkeys_from_env();
+    tracing::info!(
+        pubkeys = official_pubkeys.len(),
+        "official feed: server-side signature check {}",
+        if official_pubkeys.is_empty() { "off" } else { "on" }
+    );
 
     let keys_internal_base_url = env::var("SECRETLY_RELAY_KEYS_INTERNAL_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8081".into());
@@ -16990,7 +17643,28 @@ async fn main() {
                 "SECRETLY_RELAY_CALL_SIGNAL_END_RL_REFILL_PER_SEC",
                 CALL_SIGNAL_GATE_END_DEFAULT_REFILL_PER_SEC,
             ),
+        )
+        // Разбор звонков 30.11.2026: 0 в `..._NEGO_RL_CAP` — откат к общему
+        // ведру для invite / offer / answer / need_offer.
+        .with_negotiation_limits(
+            u32_from_env(
+                "SECRETLY_RELAY_CALL_SIGNAL_NEGO_RL_CAP",
+                CALL_SIGNAL_GATE_NEGO_DEFAULT_CAP,
+            ),
+            f64_from_env(
+                "SECRETLY_RELAY_CALL_SIGNAL_NEGO_RL_REFILL_PER_SEC",
+                CALL_SIGNAL_GATE_NEGO_DEFAULT_REFILL_PER_SEC,
+            ),
         ),
+    );
+
+    // ТЗ звонков этап 1: п. 1.3 счётчики, п. 1.2 доля «не будить на ICE».
+    let call_stats = Arc::new(CallStats::default());
+    let call_ice_wake_skip_percent =
+        u32_from_env("SECRETLY_RELAY_CALL_ICE_WAKE_SKIP_PERCENT", 0).min(100) as u8;
+    tracing::info!(
+        percent = call_ice_wake_skip_percent,
+        "call ice wake skip share (calls stage 1, item 1.2)"
     );
 
     // Cap message TTL to keep pending queue bounded.
@@ -17021,10 +17695,14 @@ async fn main() {
         sticker_catalog_dir: Arc::new(sticker_catalog_dir),
         cosmetics_dir: Arc::new(cosmetics_dir),
         app_assets_dir: Arc::new(app_assets_dir),
+        official_assets_dir: Arc::new(official_assets_dir),
+        official_pubkeys: Arc::new(official_pubkeys),
         limiter,
         invite_redeem_slug_limiter,
         invite_redeem_caller_limiter,
         call_signal_gate,
+        call_stats: call_stats.clone(),
+        call_ice_wake_skip_percent,
         max_msg_ttl_seconds,
         own_device_control_ttl_seconds,
         online_only_enabled: env::var("SECRETLY_RELAY_ONLINE_ONLY_ENABLED")
@@ -17083,6 +17761,20 @@ async fn main() {
         livekit_admin: Arc::new(livekit_admin),
     };
 
+    // ТЗ звонков этап 1, п. 1.3: раз в час — одна строка счётчиков звонков.
+    {
+        let stats = call_stats.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            tick.tick().await; // первый тик срабатывает сразу — пропускаем
+            loop {
+                tick.tick().await;
+                let counts = call_stats_hourly_json(&stats.take_hourly());
+                tracing::info!(counts=%counts, "call stats hourly");
+            }
+        });
+    }
+
     // Разовая уборка временных файлов заливки, оставшихся от прошлых запусков.
     //
     // Страж `TmpBlobGuard` закрывает всё, что сломается ВПРЕДЬ, но на дисках
@@ -17098,6 +17790,12 @@ async fn main() {
         tokio::spawn(async move {
             sweep_stale_tmp_blobs(sweep_dir.as_ref()).await;
         });
+    }
+
+    // Аудит 26.11, п. 31–32: просроченные blob-ы и сироты — фоном.
+    {
+        let sweep_state = state.clone();
+        tokio::spawn(blob_expiry_sweep_loop(sweep_state));
     }
 
     // Sprint 2 R4: spawn the periodic inactive-device cleanup loop.
@@ -17261,6 +17959,24 @@ async fn main() {
         // Файлы приложения по хешу содержимого: облегчённая сборка догружает
         // декор, которого нет в пакете.
         .route("/v1/app-assets/{sha256_hex}", get(http_app_asset))
+        // Официальный чат «Secretly» (этап 2): общая подписанная лента.
+        .route("/v1/official/feed", get(official::http_official_feed))
+        .route(
+            "/v1/official/assets/{sha256_hex}",
+            get(official::http_official_asset),
+        )
+        .route(
+            "/v1/official/admin/publish",
+            post(official::http_official_admin_publish),
+        )
+        .route(
+            "/v1/official/admin/asset",
+            post(official::http_official_admin_asset),
+        )
+        .route(
+            "/v1/official/admin/list",
+            get(official::http_official_admin_list),
+        )
         .route("/v1/blob/upload", post(http_blob_upload))
         .route("/v1/blob/upload/session", post(http_blob_session_create))
         .route(
@@ -17729,6 +18445,104 @@ mod tests {
         assert_eq!(transport_day_index(86_400_000 * 3 + 5), 3);
     }
 
+    /// Официальный чат: публикация → лента → повтор → конфликт → надгробие →
+    /// картинка; без внутреннего ключа — отказ; ключ на сервере — подпись.
+    #[tokio::test]
+    async fn official_feed_end_to_end() {
+        use ed25519_dalek::Signer;
+        let (mut state, _dir) = test_app_state().await;
+        state.internal_key = Arc::new("k-test".to_string());
+        let sk = SigningKey::from_bytes(&[3u8; 32]);
+        state.official_pubkeys = Arc::new(vec![sk.verifying_key()]);
+        let sign = |raw: &str| {
+            base64::engine::general_purpose::STANDARD.encode(sk.sign(raw.as_bytes()).to_bytes())
+        };
+        let mut h = HeaderMap::new();
+        h.insert("x-secretly-internal-key", "k-test".parse().unwrap());
+        let raw = r#"{"v":1,"id":"hello","kind":"news","content":{"ru":{"title":"а"},"uk":{"title":"б"},"en":{"title":"c"}}}"#;
+        let publish = |raw: &str, sig: String, h: HeaderMap| {
+            official::http_official_admin_publish(
+                h,
+                State(state.clone()),
+                Json(serde_json::from_value(serde_json::json!({"raw": raw, "sig": sig})).unwrap()),
+            )
+        };
+
+        // Без внутреннего ключа — нет.
+        let err = publish(raw, sign(raw), HeaderMap::new()).await.err().unwrap();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        // Чужая подпись — нет, даже с внутренним ключом.
+        let foreign = SigningKey::from_bytes(&[4u8; 32]);
+        let bad = base64::engine::general_purpose::STANDARD
+            .encode(foreign.sign(raw.as_bytes()).to_bytes());
+        assert_eq!(publish(raw, bad, h.clone()).await.err().unwrap().0, StatusCode::BAD_REQUEST);
+
+        let Json(first) = publish(raw, sign(raw), h.clone()).await.unwrap();
+        let first = serde_json::to_value(&first).unwrap();
+        assert_eq!(first["repeated"], false);
+        // Повтор тех же байтов — тот же seq.
+        let Json(again) = publish(raw, sign(raw), h.clone()).await.unwrap();
+        let again = serde_json::to_value(&again).unwrap();
+        assert_eq!(again["seq"], first["seq"]);
+        assert_eq!(again["repeated"], true);
+        // Тот же id с другим содержимым — конфликт.
+        let changed = raw.replace("\"c\"", "\"d\"");
+        assert_eq!(
+            publish(&changed, sign(&changed), h.clone()).await.err().unwrap().0,
+            StatusCode::CONFLICT
+        );
+        // Надгробие — своей строкой.
+        let tomb = r#"{"v":1,"retract":"hello","at_ms":5}"#;
+        publish(tomb, sign(tomb), h.clone()).await.unwrap();
+
+        let (_, Json(feed)) = official::http_official_feed(
+            Query(serde_json::from_value(serde_json::json!({"after": 0})).unwrap()),
+            State(state.clone()),
+        )
+        .await
+        .unwrap();
+        let feed = serde_json::to_value(&feed).unwrap();
+        assert_eq!(feed["posts"].as_array().unwrap().len(), 2);
+        assert_eq!(feed["posts"][0]["raw"], raw, "байты как есть");
+        assert_eq!(feed["last_seq"], feed["posts"][1]["seq"]);
+        let (_, Json(tail)) = official::http_official_feed(
+            Query(serde_json::from_value(serde_json::json!({"after": feed["last_seq"]})).unwrap()),
+            State(state.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(serde_json::to_value(&tail).unwrap()["posts"].as_array().unwrap().is_empty());
+
+        // Картинка: только изображения, имя = хеш, отдаётся с тем же хешем.
+        let png = [0x89u8, b'P', b'N', b'G', 1, 2, 3];
+        let Json(asset) = official::http_official_admin_asset(
+            h.clone(),
+            State(state.clone()),
+            Json(serde_json::from_value(serde_json::json!({
+                "data_b64": base64::engine::general_purpose::STANDARD.encode(png)
+            })).unwrap()),
+        )
+        .await
+        .unwrap();
+        let asset = serde_json::to_value(&asset).unwrap();
+        let sha = asset["sha256"].as_str().unwrap().to_string();
+        assert_eq!(sha, sha256_hex_lower(&png));
+        let (hdrs, body) = official::http_official_asset(Path(sha), State(state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(body, png);
+        assert_eq!(hdrs[0].1, "image/png");
+        let svg = official::http_official_admin_asset(
+            h.clone(),
+            State(state.clone()),
+            Json(serde_json::from_value(serde_json::json!({
+                "data_b64": base64::engine::general_purpose::STANDARD.encode(b"<svg/>")
+            })).unwrap()),
+        )
+        .await;
+        assert_eq!(svg.err().unwrap().0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
     async fn test_app_state() -> (AppState, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("relay.db");
@@ -17752,6 +18566,8 @@ mod tests {
             sticker_catalog_dir: Arc::new(sticker_catalog_dir),
             cosmetics_dir: Arc::new(cosmetics_dir),
             app_assets_dir: Arc::new(app_assets_dir),
+            official_assets_dir: Arc::new(dir.path().join("official_assets")),
+            official_pubkeys: Arc::new(Vec::new()),
             limiter: Arc::new(IpRateLimiter::new(10_000, 10_000.0)),
             invite_redeem_slug_limiter: Arc::new(StringKeyRateLimiter::new(10_000, 10_000.0)),
             invite_redeem_caller_limiter: Arc::new(StringKeyRateLimiter::new(10_000, 10_000.0)),
@@ -17759,6 +18575,8 @@ mod tests {
                 CALL_SIGNAL_GATE_DEFAULT_CAP,
                 CALL_SIGNAL_GATE_DEFAULT_REFILL_PER_SEC,
             )),
+            call_stats: Arc::new(CallStats::default()),
+            call_ice_wake_skip_percent: 0,
             max_msg_ttl_seconds: 7 * 24 * 3600,
             own_device_control_ttl_seconds: 0,
             online_only_enabled: false,
@@ -19850,6 +20668,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         }
     }
 
@@ -20044,6 +20863,7 @@ mod tests {
                 badge: None,
                 sound_off: false,
                 silent_channel_ok: false,
+                alert_claim_key: None,
             }
         }
 
@@ -20109,6 +20929,7 @@ mod tests {
                 badge: None,
                 sound_off: false,
                 silent_channel_ok: false,
+                alert_claim_key: None,
             }
         }
 
@@ -20318,6 +21139,7 @@ mod tests {
                 badge: None,
                 sound_off,
                 silent_channel_ok,
+                alert_claim_key: None,
             }
         }
         let ios = build_fcm_v1_message_payload("tok", &payload(true), "ios");
@@ -20379,6 +21201,7 @@ mod tests {
             badge: Some(3),
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         };
 
         let built = build_fcm_v1_message_payload("ios-token-1", &payload, "ios");
@@ -20481,6 +21304,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         };
 
         let built = build_fcm_legacy_payload("ios-token-legacy-1", &payload, "ios");
@@ -20527,6 +21351,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         };
 
         let built = build_fcm_v1_message_payload("ios-token-bg-1", &payload, "ios");
@@ -20573,6 +21398,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         };
 
         let built = build_fcm_v1_message_payload("android-token-call-1", &payload, "android");
@@ -20622,6 +21448,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         };
 
         let built = build_fcm_legacy_payload("android-token-call-legacy-1", &payload, "android");
@@ -20677,6 +21504,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         };
 
         let built = build_apns_voip_payload(&payload);
@@ -21944,7 +22772,7 @@ mod tests {
             CallSignalGateVerdict::Drop { dropped_total: 1, log: true }
         );
         assert_eq!(
-            gate.check_at("a", "b", "offer", t0),
+            gate.check_at("a", "b", "ice", t0),
             CallSignalGateVerdict::Drop { dropped_total: 2, log: false },
             "в журнал — не чаще раза в 10 с на пару"
         );
@@ -22055,8 +22883,166 @@ mod tests {
                 allowed += 1;
             }
         }
-        // Проходит остаток ведра после двух звонков (~42) и по одному в секунду.
-        assert!(allowed <= 42 + 60 + 1, "за минуту шторма прошло {allowed} из 1080");
+        // need_offer — в ведре согласования (30.11.2026): оно успевает
+        // наполниться после двух звонков (до 60) и даёт по одному в 2 с.
+        assert!(allowed <= 60 + 30 + 1, "за минуту шторма прошло {allowed} из 1080");
+    }
+
+    // Разбор звонков 30.11.2026: прод 29.11 — ~10 ICE/с от сбойного клиента
+    // выедали общее ведро пары, и offer / answer / need_offer отбрасывались.
+    #[test]
+    fn call_signal_gate_ice_flood_never_starves_negotiation() {
+        let gate = CallSignalGate::new(
+            CALL_SIGNAL_GATE_DEFAULT_CAP,
+            CALL_SIGNAL_GATE_DEFAULT_REFILL_PER_SEC,
+        );
+        let t0 = Instant::now();
+        // Четыре минуты шторма: 10 ICE и 2 offer в секунду с одной стороны,
+        // need_offer каждые 2 с — с другой.
+        let mut offers_allowed = 0;
+        let mut offers_sent = 0;
+        for tick_ms in (0..240_000u64).step_by(100) {
+            let now = t0 + Duration::from_millis(tick_ms);
+            let _ = gate.check_at("a", "b", "ice", now);
+            if tick_ms % 500 == 0 {
+                offers_sent += 1;
+                if gate.check_at("a", "b", "offer", now) == CallSignalGateVerdict::Allow {
+                    offers_allowed += 1;
+                }
+            }
+            if tick_ms % 2000 == 0 {
+                let _ = gate.check_at("b", "a", "need_offer", now);
+            }
+        }
+        // Общее ведро пусто, но согласование идёт: 60 сразу и по одному в 2 с.
+        assert!(
+            offers_allowed >= 60 + 100,
+            "прошло {offers_allowed} offer из {offers_sent}"
+        );
+        assert!(offers_allowed < offers_sent, "шторм offer всё же режется");
+        let after = t0 + Duration::from_secs(240);
+        assert!(matches!(
+            gate.check_at("a", "b", "ice", after),
+            CallSignalGateVerdict::Drop { .. }
+        ));
+        // Ответ другой стороны и новый звонок той же пары проходят.
+        assert_eq!(gate.check_at("b", "a", "answer", after), CallSignalGateVerdict::Allow);
+        assert_eq!(
+            gate.check_at("a", "b", "invite", after + Duration::from_secs(2)),
+            CallSignalGateVerdict::Allow
+        );
+        // Конец звонка — по-прежнему в своём ведре.
+        assert_eq!(gate.check_at("a", "b", "hangup", after), CallSignalGateVerdict::Allow);
+    }
+
+    // ТЗ звонков этап 1, п. 1.2: доля «не будить на ICE» — только ice, стабильно.
+    #[test]
+    fn call_ice_wake_skip_is_ice_only_stable_and_off_by_default() {
+        let devices: Vec<String> = (0..1000).map(|i| format!("dev-{i}")).collect();
+        // 0 % — как до ТЗ: никого не пропускаем.
+        assert!(devices.iter().all(|d| !call_signal_wake_skipped_for_ice("ice", d, 0)));
+        // 100 % — все ICE, но НИКОГДА не прочие действия.
+        // `ringing` не будит никогда, `ice_batch` — как `ice`.
+        assert!(devices.iter().all(|d| call_signal_wake_skipped_for_ice("ringing", d, 0)));
+        assert!(devices.iter().all(|d| !call_signal_wake_skipped_for_ice("ice_batch", d, 0)));
+        assert!(devices.iter().all(|d| call_signal_wake_skipped_for_ice("ice_batch", d, 100)));
+        for action in ["invite", "offer", "answer", "need_offer", "hangup", "decline", "x"] {
+            assert!(
+                devices.iter().all(|d| !call_signal_wake_skipped_for_ice(action, d, 100)),
+                "{action} обязан будить"
+            );
+        }
+        assert!(devices.iter().all(|d| call_signal_wake_skipped_for_ice("ice", d, 100)));
+        // 50 % — примерно половина и одно устройство всегда в одной половине.
+        let skipped = devices
+            .iter()
+            .filter(|d| call_ice_wake_skip_bucket(d, 50))
+            .count();
+        assert!((400..=600).contains(&skipped), "в доле {skipped} из 1000");
+        for d in &devices {
+            assert_eq!(call_ice_wake_skip_bucket(d, 50), call_ice_wake_skip_bucket(d, 50));
+            // Доля растёт вложенно: кто в 25 %, тот и в 50 %.
+            if call_ice_wake_skip_bucket(d, 25) {
+                assert!(call_ice_wake_skip_bucket(d, 50));
+            }
+        }
+    }
+
+    // ТЗ звонков этап 2 (2.4, 2.6): relay пропускает `ringing` и `ice_batch`,
+    // неизвестные действия по-прежнему отвергает.
+    #[test]
+    fn call_signal_transport_meta_accepts_ringing_and_ice_batch_only_new() {
+        let meta = |action: &str| {
+            format!(
+                r#"{{"kind":"call_signal_v1","call":{{"action":"{action}","call_id":"c1","call_attempt_id":"a1","signal_id":"s1","created_at_ms":1}}}}"#
+            )
+        };
+        for action in ["ringing", "ice_batch", "ice", "offer", "invite"] {
+            let parsed = parse_call_signal_transport_meta(Some(&meta(action)))
+                .unwrap_or_else(|e| panic!("{action}: {e}"))
+                .unwrap();
+            assert_eq!(parsed.action, action);
+        }
+        assert!(parse_call_signal_transport_meta(Some(&meta("bogus"))).is_err());
+    }
+
+    // ТЗ звонков этап 1, п. 1.3: счётчики считают и обнуляются раз в час.
+    #[test]
+    fn call_stats_count_by_action_bucket_and_reset_hourly() {
+        let stats = CallStats::default();
+        stats.record_signal("invite", "c1", false, true);
+        stats.record_signal("invite", "c2", false, false);
+        stats.record_signal("answer", "c1", true, false);
+        stats.record_signal("ice", "c1", false, false);
+        stats.record_signal("bogus", "c1", false, false);
+        // Ответ на переподключение того же звонка — не новый отвеченный звонок.
+        stats.record_signal("answer", "c1", true, false);
+        stats.record_signal("ringing", "c2", false, false);
+        stats.record_gate_drop("ice");
+        stats.record_gate_drop("offer");
+        stats.record_gate_drop("hangup");
+        let first = stats.take_hourly();
+        let get = |v: &[(&str, u64)], k: &str| v.iter().find(|(n, _)| *n == k).unwrap().1;
+        assert_eq!(get(&first, "invite"), 2);
+        assert_eq!(get(&first, "invite_to_skip_bucket"), 1);
+        assert_eq!(get(&first, "invite_to_keep_bucket"), 1);
+        assert_eq!(get(&first, "answer"), 2, "сигналы answer — все");
+        assert_eq!(get(&first, "calls_invited"), 2);
+        assert_eq!(get(&first, "calls_answered"), 1, "звонки — уникально");
+        assert_eq!(get(&first, "calls_ringing"), 1);
+        assert_eq!(get(&first, "calls_invited_skip_bucket"), 1);
+        assert_eq!(get(&first, "calls_answered_skip_bucket"), 1);
+        assert_eq!(get(&first, "calls_invited_keep_bucket"), 1);
+        assert_eq!(get(&first, "calls_answered_keep_bucket"), 0);
+        assert_eq!(get(&first, "answer_from_skip_bucket"), 2);
+        assert_eq!(get(&first, "ice"), 1);
+        assert_eq!(get(&first, "gate_drop_main"), 1);
+        assert_eq!(get(&first, "gate_drop_nego"), 1);
+        assert_eq!(get(&first, "gate_drop_end"), 1);
+        let json = call_stats_hourly_json(&first);
+        assert!(json.contains("\"invite\":2"), "{json}");
+        assert!(!json.contains("dev"), "в строке нет идентификаторов");
+        let second = stats.take_hourly();
+        assert!(second.iter().all(|(_, v)| *v == 0), "после снятия — нули");
+    }
+
+    #[test]
+    fn call_signal_gate_negotiation_bucket_can_be_switched_off() {
+        // 0 в пределе согласования — как до 30.11.2026: одно общее ведро.
+        let gate = CallSignalGate::new(3, 0.0).with_negotiation_limits(0, 0.0);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(gate.check_at("a", "b", "ice", t0), CallSignalGateVerdict::Allow);
+        }
+        assert_eq!(
+            gate.check_at("a", "b", "offer", t0),
+            CallSignalGateVerdict::Drop { dropped_total: 1, log: true }
+        );
+        // Свой предел согласования не обходит выключатель всего предела.
+        let off = CallSignalGate::new(0, 0.0).with_negotiation_limits(1, 0.0);
+        for _ in 0..100 {
+            assert_eq!(off.check_at("a", "b", "offer", t0), CallSignalGateVerdict::Allow);
+        }
     }
 
     async fn call_signal_http_send(
@@ -22112,7 +23098,7 @@ mod tests {
         cache_authenticated_device(&state, "dev_gate_a", "profile_gate_a", &a_key);
         cache_authenticated_device(&state, "dev_gate_b", "profile_gate_b", &b_key);
 
-        let r1 = call_signal_http_send(&state, &a_key, "dev_gate_a", "dev_gate_b", 1, "offer").await;
+        let r1 = call_signal_http_send(&state, &a_key, "dev_gate_a", "dev_gate_b", 1, "ice").await;
         let r2 = call_signal_http_send(&state, &a_key, "dev_gate_a", "dev_gate_b", 2, "ice").await;
         assert_eq!((r1.seq, r2.seq), (1, 2));
         assert_eq!(r2.delivery, None);
@@ -22123,8 +23109,12 @@ mod tests {
         let rows = state.store.list_pending_from("dev_gate_b", 1, now_ms(), 10).await.unwrap();
         assert_eq!(rows.len(), 2, "лишний сигнал не лёг в очередь");
 
-        let r4 = call_signal_http_send(&state, &a_key, "dev_gate_a", "dev_gate_b", 4, "hangup").await;
-        assert_eq!((r4.seq, r4.delivery), (3, None), "«положить трубку» проходит всегда");
+        // Разбор 30.11.2026: поток ICE не душит согласование — у него своё ведро.
+        let r4 = call_signal_http_send(&state, &a_key, "dev_gate_a", "dev_gate_b", 4, "offer").await;
+        assert_eq!((r4.seq, r4.delivery), (3, None), "offer проходит мимо пустого ведра ICE");
+
+        let r5 = call_signal_http_send(&state, &a_key, "dev_gate_a", "dev_gate_b", 5, "hangup").await;
+        assert_eq!((r5.seq, r5.delivery), (4, None), "«положить трубку» проходит всегда");
     }
 
     // 🔴 Не на связи — ни строки, ни seq; на связи — короткий срок и живая
@@ -29557,8 +30547,189 @@ mod tests {
         let data = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(data.as_ref(), body.as_slice());
 
-        // Сессии больше нет.
-        assert!(session_put(&state, "dev_up_1", &key, &sid, 300_000, b"x", "p3").await.is_err());
+        // Аудит 26.11, п. 3: повтор после завершения — тот же итог, данные
+        // повтора не принимаются (раньше 404 и заливка всего файла заново).
+        let (st, v) = json_of(session_put(&state, "dev_up_1", &key, &sid, 300_000, b"x", "p3").await.unwrap()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["blob_id"], blob_id.as_str());
+    }
+
+    /// Аудит 26.11, п. 3: ответ на последний кусок потерялся. Клиент 768 без
+    /// правок: статус → смещение = длина → пустой кусок в конце. Реле обязано
+    /// вернуть ТОТ ЖЕ blob, а не 404 (после которого файл заливался заново и
+    /// лишний blob сидел в квоте до истечения срока).
+    #[tokio::test]
+    async fn blob_session_lost_final_response_returns_same_blob() {
+        let (state, _dir) = test_app_state().await;
+        let key = SigningKey::from_bytes(&[31u8; 32]);
+        let other = SigningKey::from_bytes(&[32u8; 32]);
+        cache_authenticated_device(&state, "dev_lost_1", "profile_lost_1", &key);
+        cache_authenticated_device(&state, "dev_lost_2", "profile_lost_2", &other);
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+        let sid = session_create(&state, "dev_lost_1", &key, &body, "l-create").await.unwrap().0.session_id;
+        let (_, v) = json_of(session_put(&state, "dev_lost_1", &key, &sid, 0, &body[..120_000], "l1").await.unwrap()).await;
+        assert_eq!(v["complete"], false);
+        let (_, v) = json_of(session_put(&state, "dev_lost_1", &key, &sid, 120_000, &body[120_000..], "l2").await.unwrap()).await;
+        let blob_id = v["blob_id"].as_str().unwrap().to_string();
+        // …этот ответ до клиента не дошёл.
+
+        let ts = now_ms();
+        let nonce_b64 = b64(b"l-status");
+        let msg = http_blob_session_status_auth_message("dev_lost_1", &sid, ts, &nonce_b64);
+        let h = signed_session_headers("dev_lost_1", &key, msg, &nonce_b64, ts);
+        let status = http_blob_session_status(Path(sid.clone()), State(state.clone()), h).await.unwrap().0;
+        assert_eq!(status.offset, 200_000);
+        assert_eq!(status.upload_length, 200_000);
+
+        let (st, v) = json_of(session_put(&state, "dev_lost_1", &key, &sid, 200_000, b"", "l3").await.unwrap()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["complete"], true);
+        assert_eq!(v["blob_id"], blob_id.as_str());
+        assert_eq!(v["size_bytes"], 200_000);
+        // Статус не отвечал — клиент повторяет последний кусок по старому смещению.
+        let (_, v) = json_of(session_put(&state, "dev_lost_1", &key, &sid, 120_000, &body[120_000..], "l4").await.unwrap()).await;
+        assert_eq!(v["blob_id"], blob_id.as_str());
+        // Ровно один файл и одна строка.
+        assert_eq!(blob_dir_file_count(&state).await, 2, "blob + каталог sessions");
+        assert!(state.store.blob_get(&blob_id, now_ms()).await.unwrap().is_some());
+        // Чужое устройство о законченной сессии ничего не узнаёт.
+        let err = session_put(&state, "dev_lost_2", &other, &sid, 200_000, b"", "l5").await.unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        // Открытой сессии больше нет — квота не держит её объём.
+        let (open, _) = state.store.blob_sessions_open_for_device("dev_lost_1", now_ms()).await.unwrap();
+        assert_eq!(open, 0);
+    }
+
+    /// Аудит 26.11, п. 3/32: всё принято, а завершить не вышло (сбой после
+    /// последнего куска) — пустой кусок в конце заканчивает загрузку.
+    #[tokio::test]
+    async fn blob_session_empty_chunk_at_end_retries_finalize() {
+        let (state, _dir) = test_app_state().await;
+        let key = SigningKey::from_bytes(&[33u8; 32]);
+        cache_authenticated_device(&state, "dev_fin_1", "profile_fin_1", &key);
+        let body: Vec<u8> = (0..50_000u32).map(|i| (i % 233) as u8).collect();
+        let sid = session_create(&state, "dev_fin_1", &key, &body, "f-create").await.unwrap().0.session_id;
+        tokio::fs::write(blob_session_part_path(&state, &sid), &body).await.unwrap();
+        // Пустой кусок НЕ в конце — по-прежнему отказ.
+        let sid2 = session_create(&state, "dev_fin_1", &key, &body, "f-create2").await.unwrap().0.session_id;
+        let err = session_put(&state, "dev_fin_1", &key, &sid2, 0, b"", "f0").await.unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let (st, v) = json_of(session_put(&state, "dev_fin_1", &key, &sid, 50_000, b"", "f1").await.unwrap()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["complete"], true);
+        let blob_id = v["blob_id"].as_str().unwrap().to_string();
+        let access_token_b64 = b64(&[7u8; 32]);
+        let h = signed_blob_get_headers("dev_fin_1", &key, &blob_id, Some(&access_token_b64), "f-get");
+        let resp = http_blob_get(Path(blob_id.clone()), h, State(state.clone())).await.unwrap();
+        let data = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(data.as_ref(), body.as_slice());
+    }
+
+    /// ТЗ остатка аудита, Т0.5: «удалить мои данные» — файлы через очередь.
+    /// Файл, который не удалился сразу, остаётся в очереди и уходит со
+    /// следующим проходом уборки; кусок незаконченной загрузки — тоже.
+    #[tokio::test]
+    async fn profile_delete_queues_files_and_sweep_retries() {
+        let (state, _dir) = test_app_state().await;
+        insert_blob_fixture(&state, "pdq1", "dev_pdq", "prof_pdq", None, b"a", now_ms() + 3_600_000).await;
+        // Второй «файл» — каталог: remove_file по нему падает не NotFound.
+        state
+            .store
+            .blob_insert("pdq2", "pdq2.bin", 1, now_ms() + 3_600_000, now_ms(), "dev_pdq", "prof_pdq", "")
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(state.blobs_dir.join("pdq2.bin")).await.unwrap();
+
+        let result = state.store.delete_profile_data("prof_pdq", &["dev_pdq".to_string()]).await.unwrap();
+        blob_delete_queue_drain(&state, result.deleted_blob_paths).await;
+        assert!(!state.blobs_dir.join("pdq1.bin").exists());
+        assert_eq!(state.store.blob_delete_queue_batch(10).await.unwrap(), vec!["pdq2.bin".to_string()]);
+        assert!(!state.store.blob_rel_path_known("pdq2.bin").await.unwrap());
+
+        // Причина ушла — следующий проход уборки дочищает.
+        tokio::fs::remove_dir(state.blobs_dir.join("pdq2.bin")).await.unwrap();
+        tokio::fs::write(state.blobs_dir.join("pdq2.bin"), b"b").await.unwrap();
+        blob_expiry_sweep_once(&state, now_ms()).await;
+        assert!(!state.blobs_dir.join("pdq2.bin").exists());
+        assert!(state.store.blob_delete_queue_batch(10).await.unwrap().is_empty());
+    }
+
+    /// Т0.5: загрузки частями удаляемого устройства тоже уходят.
+    #[tokio::test]
+    async fn profile_delete_removes_upload_sessions_of_its_devices() {
+        let (state, _dir) = test_app_state().await;
+        let key = SigningKey::from_bytes(&[41u8; 32]);
+        cache_authenticated_device(&state, "dev_pds", "prof_pds", &key);
+        let body: Vec<u8> = (0..20_000u32).map(|i| (i % 7) as u8).collect();
+        let sid = session_create(&state, "dev_pds", &key, &body, "pds-create").await.unwrap().0.session_id;
+        let _ = session_put(&state, "dev_pds", &key, &sid, 0, &body[..5_000], "pds-1").await.unwrap();
+        assert!(blob_session_part_path(&state, &sid).exists());
+
+        let result = state.store.delete_profile_data("prof_pds", &["dev_pds".to_string()]).await.unwrap();
+        assert!(result.deleted_blob_paths.contains(&format!("sessions/{sid}.part")));
+        blob_delete_queue_drain(&state, result.deleted_blob_paths).await;
+        assert!(!blob_session_part_path(&state, &sid).exists());
+        assert!(!state.store.blob_session_known(&sid).await.unwrap());
+        assert!(state.store.blob_delete_queue_batch(10).await.unwrap().is_empty());
+    }
+
+    /// Аудит 26.11, п. 31: просроченные убираются фоном — файл, потом строка;
+    /// живые не трогаются.
+    #[tokio::test]
+    async fn blob_expiry_sweep_removes_expired_file_then_row() {
+        let (state, _dir) = test_app_state().await;
+        insert_blob_fixture(&state, "sweepold1", "d", "p", None, b"old", now_ms() - 10).await;
+        insert_blob_fixture(&state, "sweeplive1", "d", "p", None, b"live", now_ms() + 3_600_000).await;
+        // Файла уже нет — строка всё равно снимается.
+        insert_blob_fixture(&state, "sweepgone1", "d", "p", None, b"x", now_ms() - 10).await;
+        tokio::fs::remove_file(state.blobs_dir.join("sweepgone1.bin")).await.unwrap();
+
+        let removed = blob_expiry_sweep_once(&state, now_ms()).await;
+        assert_eq!(removed, 2);
+        assert!(!state.blobs_dir.join("sweepold1.bin").exists());
+        assert!(state.blobs_dir.join("sweeplive1.bin").exists());
+        assert!(!state.store.blob_rel_path_known("sweepold1.bin").await.unwrap());
+        assert!(!state.store.blob_rel_path_known("sweepgone1.bin").await.unwrap());
+        assert!(state.store.blob_rel_path_known("sweeplive1.bin").await.unwrap());
+    }
+
+    /// Аудит 26.11, п. 32: сверка каталога с базой. По умолчанию только счёт;
+    /// удаление — режимом `Delete`, и тормоз, если сирот подозрительно много.
+    #[tokio::test]
+    async fn blob_reconcile_reports_then_removes_only_orphans_with_brake() {
+        let (state, _dir) = test_app_state().await;
+        insert_blob_fixture(&state, "known1", "d", "p", None, b"keep", now_ms() + 3_600_000).await;
+        tokio::fs::write(state.blobs_dir.join("orphan1.bin"), b"lost").await.unwrap();
+        tokio::fs::create_dir_all(blob_sessions_dir(&state)).await.unwrap();
+        tokio::fs::write(blob_session_part_path(&state, "nosession1"), b"part").await.unwrap();
+        tokio::fs::write(state.blobs_dir.join("notes.txt"), b"not a blob").await.unwrap();
+
+        let r = blob_reconcile_orphans(&state, BlobReconcileMode::Report, Duration::ZERO).await;
+        assert_eq!((r.scanned, r.orphan_files, r.removed), (3, 2, 0));
+        assert!(state.blobs_dir.join("orphan1.bin").exists());
+
+        // Свежие файлы (моложе часа) не считаются сиротами.
+        let r = blob_reconcile_orphans(&state, BlobReconcileMode::Delete, BLOB_ORPHAN_MIN_AGE).await;
+        assert_eq!((r.orphan_files, r.removed), (0, 0));
+
+        let r = blob_reconcile_orphans(&state, BlobReconcileMode::Delete, Duration::ZERO).await;
+        assert_eq!((r.orphan_files, r.removed, r.braked), (2, 2, false));
+        assert!(!state.blobs_dir.join("orphan1.bin").exists());
+        assert!(!blob_session_part_path(&state, "nosession1").exists());
+        assert!(state.blobs_dir.join("known1.bin").exists());
+        assert!(state.blobs_dir.join("notes.txt").exists());
+
+        // Тормоз: почти всё «без строки» — похоже на чужую или пустую базу.
+        for i in 0..60 {
+            tokio::fs::write(state.blobs_dir.join(format!("mass{i}.bin")), b"z").await.unwrap();
+        }
+        let r = blob_reconcile_orphans(&state, BlobReconcileMode::Delete, Duration::ZERO).await;
+        assert!(r.braked);
+        assert_eq!(r.removed, 0);
+        assert!(state.blobs_dir.join("mass0.bin").exists());
+        let r = blob_reconcile_orphans(&state, BlobReconcileMode::Off, Duration::ZERO).await;
+        assert_eq!(r, BlobReconcileReport::default());
     }
 
     #[tokio::test]
@@ -30164,6 +31335,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         }
     }
 
@@ -30228,6 +31400,7 @@ mod tests {
             badge: None,
             sound_off: false,
             silent_channel_ok: false,
+            alert_claim_key: None,
         };
         assert!(push_call_collapse_key(&payload).is_none());
         assert_eq!(

@@ -2128,3 +2128,49 @@ SelfMirrorFolderCommand? parseSelfMirrorFolderCommand(String text) {
 bool isSelfMirrorFolderCommandText(String text) {
   return text.startsWith(kSelfMirrorFolderCommandPrefix);
 }
+
+/// Слово «Вы», которое старые клиенты (до 29.11.2026) вписывали автором,
+/// когда человек пересылал СВОЁ сообщение, — на всех языках приложения.
+/// Получателю это слово ничего не говорит: «Вы» — это тот, кто переслал.
+const Set<String> _legacySelfForwardLabels = <String>{
+  'вы', 'ви', 'you', 'tú', 'tu', 'vous', 'sie', 'você', 'voce',
+};
+
+bool isLegacySelfForwardLabel(String name) =>
+    _legacySelfForwardLabels.contains(name.trim().toLowerCase());
+
+/// Кого показать автором пересланного у ПОЛУЧАТЕЛЯ (29.11.2026, владелец:
+/// «Женя переслал чужое сообщение, а у меня написано "Вы"»).
+///
+/// * автор — я сам (`pid` — мой) → [selfLabel];
+/// * автор известен по `pid` → имя из МОИХ контактов ([knownNameForPid]),
+///   иначе имя, записанное отправителем;
+/// * старая запись без `pid` с «Вы» → автор — тот, кто прислал это
+///   сообщение ([eventSenderName]): он пересылал своё;
+/// * иначе — записанное имя, пустое → [unknownLabel].
+String resolveForwardAuthorName({
+  required String authorName,
+  required String? authorProfileId,
+  required String myProfileId,
+  required String selfLabel,
+  required String eventSenderName,
+  required String unknownLabel,
+  String? knownNameForPid,
+}) {
+  final pid = (authorProfileId ?? '').trim();
+  final mine = myProfileId.trim();
+  final written = authorName.trim();
+  if (pid.isNotEmpty && mine.isNotEmpty && pid == mine) return selfLabel;
+  if (pid.isNotEmpty) {
+    final known = (knownNameForPid ?? '').trim();
+    if (known.isNotEmpty && known != pid) return known;
+    if (written.isNotEmpty && !isLegacySelfForwardLabel(written)) return written;
+    final sender = eventSenderName.trim();
+    return sender.isNotEmpty ? sender : unknownLabel;
+  }
+  if (isLegacySelfForwardLabel(written)) {
+    final sender = eventSenderName.trim();
+    return sender.isNotEmpty ? sender : unknownLabel;
+  }
+  return written.isNotEmpty ? written : unknownLabel;
+}

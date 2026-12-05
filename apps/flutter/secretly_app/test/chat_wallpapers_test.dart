@@ -13,14 +13,9 @@ void main() {
   test(
     'themeStandardChatWallpaperId uses improved light secure2 and dark secure12',
     () {
-      expect(
-        themeStandardChatWallpaperId(darkMode: false),
-        encodeAssetChatWallpaperId(kLightThemeStandardChatWallpaperAssetPath),
-      );
-      expect(
-        themeStandardChatWallpaperId(darkMode: true),
-        encodeAssetChatWallpaperId(kDarkThemeStandardChatWallpaperAssetPath),
-      );
+      // 29.11.2026: стандарт — живые «Океан» в обеих темах.
+      expect(themeStandardChatWallpaperId(darkMode: false), 'anim:ocean');
+      expect(themeStandardChatWallpaperId(darkMode: true), 'anim:ocean');
     },
   );
 

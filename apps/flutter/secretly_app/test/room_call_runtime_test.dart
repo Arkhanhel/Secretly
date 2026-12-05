@@ -12,6 +12,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:secretly_app/app/app_controller.dart';
+import 'package:secretly_app/app/client2_flags.dart';
 import 'package:secretly_app/models/e2e_payload_v1.dart';
 import 'package:secretly_app/rooms/room_call_manager.dart';
 import 'package:secretly_app/rooms/room_call_media_controller.dart';
@@ -956,6 +957,55 @@ void main() {
         }
       },
     );
+
+    // ТЗ остатка аудита, Т1.5 (п. 36): две побудки разом (возврат из фона +
+    // подсказка пробуждения) — один сетевой проход, комнаты обеих учтены.
+    test('wake sync single-flight: две побудки разом — один проход', () async {
+      final controller = AppController();
+      final db = await AppDb.openForTesting();
+      final identityKeyPair = await Ed25519().newKeyPair();
+      final requests = <String>[];
+      final relay = await _buildRelayClient(
+        db: db,
+        httpClient: MockClient((request) async {
+          requests.add('${request.method} ${request.url.path}');
+          return http.Response('not found', 404);
+        }),
+        identityKeyPair: identityKeyPair,
+      );
+      controller.seedRoomRuntimeForTesting(
+        db: db,
+        profileId: 'owner-1',
+        deviceId: 'owner-device',
+      );
+      controller.seedRelayRuntimeForTesting(relay: relay, relayOnline: true);
+      controller.client2FlagsForTesting = const Client2Flags({
+        Client2Feature.wakeSingleFlight: 100,
+      });
+      try {
+        await _seedCachedRoomCall(
+          db: db,
+          roomId: 'group:alpha',
+          callId: 'call-1',
+          stateVersion: 1,
+        );
+        final a = controller.triggerPushWakeSync();
+        final b = controller.triggerPushWakeSync(
+          roomCallRoomIds: const <String>['group:alpha'],
+        );
+        expect(identical(a, b), isTrue);
+        await Future.wait([a, b]);
+        // Комната присоединившегося обновляется сразу, без ожидания прохода.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(
+          requests.where((r) => r == 'GET /v1/pending/owner-device').length,
+          1,
+        );
+        expect(requests, contains('GET /v1/rooms/group%3Aalpha/call'));
+      } finally {
+        await db.close();
+      }
+    });
 
     test('AppDb stores and replaces room-call snapshots', () async {
       final db = await AppDb.openForTesting();

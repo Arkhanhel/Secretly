@@ -3,11 +3,11 @@
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/desktop_file_probe.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../../../app/app_controller.dart';
 import '../../app/contact_rename.dart';
@@ -648,7 +648,7 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
       [
         CtxMenuItem(
           label: l10n.desktopContactCopyId,
-          icon: FluentIcons.copy_24_regular,
+          icon: CupertinoIcons.doc_on_doc,
           onTap: () {
             Clipboard.setData(ClipboardData(text: _peerProfileId));
             _toast(l10n.desktopRoomIdCopied);
@@ -657,35 +657,35 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
         CtxMenuItem(
           label: _muted ? l10n.unmuteNotifications : l10n.desktopRoomMuteOff,
           icon: _muted
-              ? FluentIcons.alert_24_regular
-              : FluentIcons.alert_off_24_regular,
+              ? CupertinoIcons.bell
+              : CupertinoIcons.bell_slash,
           onTap: _toggleMute,
         ),
         if (_disappearVisible)
           CtxMenuItem(
             label: l10n.disappearingTitle,
-            icon: FluentIcons.timer_24_filled,
+            icon: CupertinoIcons.timer_fill,
             onTap: _pickSharedDisappear,
           ),
         CtxMenuItem(
           // Одно название на оба входа: в панели строка называется так же.
           // Два имени у одной настройки человек читает как две разные.
           label: l10n.desktopContactDisappearing,
-          icon: FluentIcons.timer_24_regular,
+          icon: CupertinoIcons.timer,
           onTap: _pickAutoDelete,
         ),
         CtxMenuItem(
           label: _pinned ? l10n.desktopListRemoveFavourite : l10n.desktopListAddFavourite,
           icon: _pinned
-              ? FluentIcons.pin_off_24_regular
-              : FluentIcons.pin_24_regular,
+              ? CupertinoIcons.pin_slash
+              : CupertinoIcons.pin,
           onTap: _togglePinned,
         ),
         CtxMenuItem(
           label: _archived ? l10n.desktopRoomUnarchive : l10n.desktopListArchive,
           icon: _archived
-              ? FluentIcons.archive_arrow_back_24_regular
-              : FluentIcons.archive_24_regular,
+              ? CupertinoIcons.tray_arrow_up
+              : CupertinoIcons.archivebox,
           onTap: _toggleArchived,
         ),
       ],
@@ -693,26 +693,26 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
         CtxMenuItem(
           label: _blocked ? l10n.desktopUnblockAction : l10n.desktopContactBlock,
           icon: _blocked
-              ? FluentIcons.shield_24_regular
-              : FluentIcons.shield_dismiss_24_regular,
+              ? CupertinoIcons.shield
+              : CupertinoIcons.nosign,
           onTap: _toggleBlock,
           isDanger: !_blocked,
         ),
         CtxMenuItem(
           // Подпись из общей локализации — те же слова, что на телефоне.
           label: reportAbuseMenuLabel(context),
-          icon: FluentIcons.warning_24_regular,
+          icon: CupertinoIcons.exclamationmark_triangle,
           onTap: _report,
         ),
         CtxMenuItem(
           label: l10n.clearHistory,
-          icon: FluentIcons.broom_24_regular,
+          icon: CupertinoIcons.clear,
           onTap: _clearHistory,
           isDanger: true,
         ),
         CtxMenuItem(
           label: l10n.desktopContactDeleteChat,
-          icon: FluentIcons.delete_24_regular,
+          icon: CupertinoIcons.trash,
           onTap: _deleteChat,
           isDanger: true,
         ),
@@ -766,6 +766,7 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
                 emojiStatus: convo.emojiStatus,
                 premiumBadge: convo.premiumBadge,
                 verified: _verified,
+                eliteProfileId: _peerProfileId,
                 frameId: convo.frameId,
                 onClose: widget.onClose,
                 onShare: _peerProfileId.isEmpty ? null : _shareId,
@@ -804,27 +805,27 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
               DetailsActionRow(
                 items: [
                   DetailsActionItem(
-                    icon: FluentIcons.call_24_regular,
+                    icon: CupertinoIcons.phone,
                     label: l10n.desktopContactCall,
                     onPressed: () => _startCall(video: false),
                   ),
                   DetailsActionItem(
-                    icon: FluentIcons.video_24_regular,
+                    icon: CupertinoIcons.videocam,
                     label: l10n.desktopChatsVideo,
                     onPressed: () => _startCall(video: true),
                   ),
                   DetailsActionItem(
                     icon: _muted
-                        ? FluentIcons.alert_off_24_regular
-                        : FluentIcons.alert_24_regular,
+                        ? CupertinoIcons.bell_slash
+                        : CupertinoIcons.bell,
                     label: _muted ? l10n.desktopChatsSoundOff : l10n.desktopRoomSound,
                     onPressed: _toggleMute,
                     active: _muted,
                   ),
                   DetailsActionItem(
                     icon: _blocked
-                        ? FluentIcons.shield_24_regular
-                        : FluentIcons.shield_dismiss_24_regular,
+                        ? CupertinoIcons.shield
+                        : CupertinoIcons.nosign,
                     // Без точки: «Блок.» с точкой читается как оборванное
                     // слово, а места в плитке 56 хватает обоим.
                     label: _blocked ? l10n.desktopUnblockAction : l10n.desktopContactBlockShort,
@@ -867,7 +868,7 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
             children: [
               if (_peerProfileId.isNotEmpty)
                 DetailsInfoRow(
-                  icon: FluentIcons.person_24_regular,
+                  icon: CupertinoIcons.person,
                   label: 'Secretly ID',
                   value: _peerProfileId,
                   copyValue: _peerProfileId,
@@ -885,7 +886,7 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
               // разное.
               if (_peerProfileId.isNotEmpty)
                 DetailsInfoRow(
-                  icon: FluentIcons.tag_24_regular,
+                  icon: CupertinoIcons.tag,
                   label: l10n.contactEditNameLabel,
                   value: _titleName.isEmpty ? '—' : _titleName,
                   onTap: () => unawaited(showRenameContactDialog(
@@ -914,7 +915,7 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
               // локальной уборкой и только при открытом флаге сервера.
               if (_disappearVisible)
                 DetailsToggleRow(
-                  icon: FluentIcons.timer_24_filled,
+                  icon: CupertinoIcons.timer_fill,
                   label: l10n.disappearingTitle,
                   subtitle: (_disappearSeconds ?? 0) > 0
                       ? l10n.disappearingSubtitleOn(
@@ -928,7 +929,7 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
                   onTap: _pickSharedDisappear,
                 ),
               DetailsToggleRow(
-                icon: FluentIcons.timer_24_regular,
+                icon: CupertinoIcons.timer,
                 label: l10n.desktopContactDisappearing,
                 subtitle: _autoDeleteLabel(),
                 value: (_autoDeleteSeconds ?? 0) > 0,
@@ -951,7 +952,7 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
               // свою сверку кодов безопасности второй раз нельзя.
               if (_peerProfileId.isNotEmpty)
                 DetailsInfoRow(
-                  icon: FluentIcons.shield_checkmark_24_regular,
+                  icon: CupertinoIcons.checkmark_shield,
                   // Подписи из общей локализации: те же слова, что на
                   // телефоне, и сразу на всех языках.
                   //
@@ -969,14 +970,14 @@ class _ContactDetailsViewState extends State<ContactDetailsView> {
             title: l10n.contactDetailsChat,
             children: [
               DetailsToggleRow(
-                icon: FluentIcons.pin_24_regular,
+                icon: CupertinoIcons.pin,
                 label: l10n.desktopListAddFavourite,
                 subtitle: l10n.desktopRoomFavouriteHint,
                 value: _pinned,
                 onChanged: (_) => _togglePinned(),
               ),
               DetailsToggleRow(
-                icon: FluentIcons.archive_24_regular,
+                icon: CupertinoIcons.archivebox,
                 label: l10n.desktopListArchive,
                 subtitle: l10n.desktopContactArchiveHint,
                 value: _archived,

@@ -304,8 +304,9 @@ void main() {
         'filename: (asMedia || givenName.isEmpty) ? null : givenName,'
             .allMatches(src)
             .length,
-        2,
-        reason: 'и в комнату, и в личную переписку',
+        3,
+        // 01.12.2026: третье место — пересылка файлов очередью.
+        reason: 'в комнату, в личную переписку и в очередь пересылки',
       );
       expect(src.contains('filename: asMedia ? null : name,'), isFalse);
       // Одна таблица типов на весь компьютер.
@@ -489,6 +490,68 @@ void main() {
       expect(r.sendAsFiles, isFalse);
       expect(r.grouped, isTrue);
       expect(_card, findsNothing);
+    });
+
+    // 02.12.2026: порядок — перетаскиванием, как в Telegram Desktop.
+    test('перестановка: файл встаёт на место цели', () {
+      expect(reorderOutgoing(['a', 'b', 'c'], 'a', 'c'), ['b', 'c', 'a']);
+      expect(reorderOutgoing(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b']);
+      final same = ['a', 'b'];
+      expect(identical(reorderOutgoing(same, 'a', 'a'), same), isTrue);
+    });
+
+    Future<void> mouseDrag(WidgetTester t, Finder from, Finder to) async {
+      final g = await t.startGesture(
+        t.getCenter(from),
+        kind: PointerDeviceKind.mouse,
+      );
+      await t.pump();
+      final target = t.getCenter(to);
+      final start = t.getCenter(from);
+      for (var i = 1; i <= 5; i++) {
+        await g.moveTo(Offset.lerp(start, target, i / 5)!);
+        await t.pump();
+      }
+      await g.up();
+      await t.pumpAndSettle();
+    }
+
+    testWidgets('🔴 плитку альбома перетащили — порядок отправки тот же', (
+      t,
+    ) async {
+      final results = await _openDialog(t, [
+        _photo('a.jpg', w: 1000, h: 1000),
+        _photo('b.jpg', w: 1000, h: 1000),
+        _photo('c.jpg', w: 1000, h: 1000),
+      ]);
+      await mouseDrag(
+        t,
+        _tile('/nonexistent/c.jpg'),
+        _tile('/nonexistent/a.jpg'),
+      );
+      expect(_title(t), '3 фото');
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pumpAndSettle();
+      final r = results.single as SendMediaResult;
+      expect(r.files.map((f) => f.name), ['c.jpg', 'a.jpg', 'b.jpg']);
+      expect(r.grouped, isTrue);
+    });
+
+    testWidgets('строки файлов переставляются так же', (t) async {
+      final results = await _openDialog(t, [
+        _photo('a.jpg'),
+        _photo('b.jpg'),
+      ], asFiles: true);
+      await mouseDrag(
+        t,
+        find.byKey(const ValueKey('send-media-file-/nonexistent/b.jpg')),
+        find.byKey(const ValueKey('send-media-file-/nonexistent/a.jpg')),
+      );
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pumpAndSettle();
+      final r = results.single as SendMediaResult;
+      expect(r.files.map((f) => f.name), ['b.jpg', 'a.jpg']);
+      expect(r.sendAsFiles, isTrue);
     });
 
     testWidgets('Shift+Enter не отправляет', (t) async {

@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import '../../../../l10n/app_localizations.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../design/tokens.dart';
 import '../../primitives/context_menu.dart';
@@ -44,7 +44,7 @@ class DetailsHeader extends StatelessWidget {
       child: Row(
         children: [
           DesktopIconButton(
-            icon: FluentIcons.dismiss_24_regular,
+            icon: CupertinoIcons.xmark,
             tooltip: l10n.desktopDetailsHide,
             onPressed: onClose,
           ),
@@ -74,7 +74,7 @@ class DetailsHeader extends StatelessWidget {
             KeyedSubtree(
               key: menuKey,
               child: DesktopIconButton(
-                icon: FluentIcons.more_vertical_24_regular,
+                icon: CupertinoIcons.ellipsis_vertical,
                 tooltip: l10n.desktopDetailsMore,
                 onPressed: () => _openMenu(context, menuKey),
               ),

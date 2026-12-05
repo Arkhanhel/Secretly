@@ -45,6 +45,7 @@ class _MessageDiagnosticsData {
     required this.outboxFailedSummary,
     required this.accountIdentityReadiness,
     required this.fullScreenIntent,
+    this.healLines = const <String>[],
   });
 
   final Map<String, int> outboxCounts;
@@ -64,6 +65,10 @@ class _MessageDiagnosticsData {
 
   /// Может ли уведомление поднять экран звонка само (Android 14+).
   final String fullScreenIntent;
+
+  /// Сбросы сессии за сутки и неделю, отказы `heal1`, нерасшифрованное
+  /// (ТЗ TZ_SESSION_RESET_STORM, 29.11.2026).
+  final List<String> healLines;
 }
 
 class _CallDiagnosticsData {
@@ -317,6 +322,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     final outboxFailedSummary = await controller.outboxFailedSummary();
     final accountIdentityReadiness =
         await controller.accountIdentityReadinessSummary();
+    final healLines = await controller.healDiagnosticsLines();
     final fsi = await CallManager.instance?.canUseFullScreenIntent();
     final fullScreenIntent = fsi == null
         ? 'full_screen_intent: (нет менеджера звонков)'
@@ -349,6 +355,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
       outboxFailedSummary: outboxFailedSummary,
       accountIdentityReadiness: accountIdentityReadiness,
       fullScreenIntent: fullScreenIntent,
+      healLines: healLines,
       outboxCounts: counts,
       pendingReceiptCount: pendingReceiptCount,
       actionableSnapshots: snapshots,
@@ -585,7 +592,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
             ),
             const SizedBox(height: 6),
             Text(
-              '${callRecordResultLabel(entry.result, l10n: context.l10n, isRu: _isRu(context), direction: entry.direction, isVideo: entry.isVideoLike)} · ${_fmtMs(context, entry.endedAtMs)}',
+              '${callRecordResultLabel(entry.result, l10n: context.l10n, isRu: _isRu(context), direction: entry.direction, isVideo: entry.isVideoLike, endReason: entry.endReason)} · ${_fmtMs(context, entry.endedAtMs)}',
             ),
             const SizedBox(height: 4),
             Text(_callEndReasonLabel(entry), style: subtitleStyle),
@@ -890,6 +897,10 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
       // закрывает реальные июльские шрамы, и убирать их вслепую нельзя.
       ..writeln(
         'session_resets: ${_formatResetCauses(controller.sessionResetCauseCounts)}',
+      )
+      // За сутки и неделю — а не за один запуск (iPhone выгружает приложение).
+      ..writeAll(
+        (messageData?.healLines ?? const <String>[]).map((l) => '$l\n'),
       )
       ..writeln('receipt_flush_failures: ${receiptFlush['failure_count'] ?? 0}')
       // 🔴 Одного счётчика мало: «5 отказов» без текста ошибки не отличить от

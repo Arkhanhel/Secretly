@@ -6,7 +6,11 @@ import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
 
+import '../home/home_islands.dart' show HomeTab;
 import '../home/home_top_islands.dart' show HomeSectionIsland;
+import '../motion/capsule_pulse.dart';
+import '../motion/glass_match.dart';
+import '../motion/island_hero.dart';
 import 'frosted_header_island.dart';
 
 /// Seamless "bubble morph" for the top list app-bar islands.
@@ -40,6 +44,9 @@ class MorphingSelectionIslands extends StatelessWidget {
     this.centerLeftNormal = true,
     this.compactLeft = false,
     this.centerTitle,
+    this.centerRowTitles,
+    this.heroTab,
+    this.heroEnabled = false,
   });
 
   final double searchReveal;
@@ -82,6 +89,19 @@ class MorphingSelectionIslands extends StatelessWidget {
   /// Острова v3: название раздела в отдельном островке посередине (только
   /// при [compactLeft]). Гаснет в поиске и выделении.
   final String? centerTitle;
+
+  /// v2: названия ряда [Чаты, Комнаты] — островок одной ширины, надпись
+  /// катится за пальцем (см. `HomeSectionIsland.rowTitles`).
+  final List<String>? centerRowTitles;
+
+  /// 04.12.2026: раздел главной, чьи острова перетекают в острова чата,
+  /// сведений о комнате и соседних разделов ([IslandSlot]: `top.leading` —
+  /// название, `top.center` — раздел, `top.trailing` — «+»/Контакты).
+  /// `null` — без перетекания (Контакты, отдельный экран).
+  final HomeTab? heroTab;
+
+  /// Раздел сейчас открыт: острова спрятанного раздела не взлетают.
+  final bool heroEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -128,18 +148,51 @@ class MorphingSelectionIslands extends StatelessWidget {
               )
             : child;
         final centerFade = ((1 - s) * (1 - selO)).clamp(0.0, 1.0);
+        // Остров, перетекающий между страницами ([heroTab]); без него —
+        // как был.
+        Widget slot({
+          required String id,
+          required EdgeInsetsGeometry padding,
+          required Widget flight,
+          required Widget child,
+        }) {
+          final tab = heroTab;
+          if (tab == null) return child;
+          return IslandSlot(
+            id: id,
+            radius: islandRadius,
+            padding: padding,
+            tab: tab,
+            enabled: heroEnabled,
+            flight: flight,
+            child: child,
+          );
+        }
         return Row(
           children: [
             // LEFT frame — persistent (logo/title ⇄ ✕count).
-            leftFrame(FrostedHeaderIsland(
+            leftFrame(slot(
+              id: 'top.leading',
+              padding: EdgeInsets.symmetric(horizontal: leftPadding),
+              flight: Align(
+                alignment: Alignment.centerLeft,
+                child: selO > 0.5 ? leftSelectionContent : leftNormalContent,
+              ),
+              child: CapsulePulse(
+              trigger: selO > 0.5,
+              child: FrostedHeaderIsland(
                 radius: islandRadius,
                 height: islandHeight,
                 padding: EdgeInsets.symmetric(horizontal: leftPadding),
                 child: Stack(
                   alignment: Alignment.centerLeft,
                   children: [
-                    Opacity(
-                      opacity: ((1 - s) * (1 - selO)).clamp(0.0, 1.0),
+                    // v2: слои уходят в 0,2 с размытием (GlassMatch), как
+                    // пары в капсуле Telegram; иначе — прежняя прозрачность.
+                    GlassMatch(
+                      progress: 1 - selectionReveal,
+                      opacity: 1 - s,
+                      alignment: Alignment.centerLeft,
                       child: IgnorePointer(
                         ignoring: selO > 0.5,
                         // Обычное состояние: надпись сжимается, а не
@@ -155,8 +208,9 @@ class MorphingSelectionIslands extends StatelessWidget {
                                   : leftNormalContent),
                       ),
                     ),
-                    Opacity(
-                      opacity: selO,
+                    GlassMatch(
+                      progress: selectionReveal,
+                      alignment: Alignment.centerLeft,
                       child: IgnorePointer(
                         ignoring: selO < 0.5,
                         child: fit(leftSelectionContent),
@@ -164,7 +218,7 @@ class MorphingSelectionIslands extends StatelessWidget {
                     ),
                   ],
                 ),
-              )),
+              )))),
             if (compactLeft)
               Expanded(
                 child: centerTitle == null || centerFade <= 0.01
@@ -175,13 +229,35 @@ class MorphingSelectionIslands extends StatelessWidget {
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                           child: HomeSectionIsland(
                             title: centerTitle!,
-                            island: (child) => FrostedHeaderIsland(
-                              radius: islandRadius,
-                              height: islandHeight,
+                            rowTitles: centerRowTitles,
+                            island: (child) => slot(
+                              id: 'top.center',
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 12,
                               ),
-                              child: child,
+                              flight: Center(
+                                child: Text(
+                                  centerTitle!,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.2,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurface,
+                                  ),
+                                ),
+                              ),
+                              child: FrostedHeaderIsland(
+                                radius: islandRadius,
+                                height: islandHeight,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: child,
+                              ),
                             ),
                           ),
                         ),
@@ -193,6 +269,20 @@ class MorphingSelectionIslands extends StatelessWidget {
             SizedBox(
               width: rightW,
               height: islandHeight,
+              // v2: капсула вздрагивает при входе и выходе из выделения.
+              child: slot(
+              id: 'top.trailing',
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              // Поле поиска и действия выделения в полёт не берём: поле
+              // нельзя рисовать дважды (фокус).
+              flight: s > 0.5 || selO > 0.5
+                  ? const SizedBox.shrink()
+                  : Align(
+                      alignment: Alignment.centerRight,
+                      child: rightCompactContent,
+                    ),
+              child: CapsulePulse(
+              trigger: selO > 0.5,
               child: FrostedHeaderIsland(
                 radius: islandRadius,
                 height: islandHeight,
@@ -200,8 +290,10 @@ class MorphingSelectionIslands extends StatelessWidget {
                 child: Stack(
                   alignment: Alignment.centerRight,
                   children: [
-                    Opacity(
-                      opacity: ((1 - s) * (1 - selO)).clamp(0.0, 1.0),
+                    GlassMatch(
+                      progress: 1 - selectionReveal,
+                      opacity: 1 - s,
+                      alignment: Alignment.centerRight,
                       child: IgnorePointer(
                         ignoring: s > 0.5 || selO > 0.5,
                         child: rightCompactContent,
@@ -215,8 +307,9 @@ class MorphingSelectionIslands extends StatelessWidget {
                           child: rightSearchContent!,
                         ),
                       ),
-                    Opacity(
-                      opacity: selO,
+                    GlassMatch(
+                      progress: selectionReveal,
+                      alignment: Alignment.centerRight,
                       child: IgnorePointer(
                         ignoring: selO < 0.5,
                         // Пока остров растёт — действия обрезаются, а не
@@ -240,6 +333,8 @@ class MorphingSelectionIslands extends StatelessWidget {
                     ),
                   ],
                 ),
+              ),
+              ),
               ),
             ),
           ],

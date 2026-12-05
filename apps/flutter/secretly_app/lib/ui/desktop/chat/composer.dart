@@ -4,6 +4,7 @@
 import '../../../l10n/app_localizations.dart';
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
@@ -143,6 +144,12 @@ class _ComposerState extends State<Composer> {
   // E7 voice recording (AAC-LC `.m4a` + waveform → a voice note everywhere).
   DesktopVoiceRecorder? _recorder;
   bool _recording = false;
+
+  /// Голосовое, которое не ушло (01.12.2026): запись больше не стирается при
+  /// сбое — над полем полоса «Голосовое не отправлено» с повтором и
+  /// удалением. Живёт, пока открыта переписка (поле ввода — её).
+  ({String path, int durMs, List<int> waveform})? _unsentVoice;
+  bool _voiceRetrying = false;
 
   /// Запись начинается: проверки и запуск ждут систему. Второе нажатие в это
   /// время раньше заводило вторую запись — два таймера и два файла.
@@ -307,6 +314,10 @@ class _ComposerState extends State<Composer> {
     } else if (!_recStarting) {
       unawaited(rec?.dispose());
     }
+    // Неотправленное голосовое уходит вместе с перепиской: файл не
+    // оставляем на диске без хозяина.
+    final unsent = _unsentVoice;
+    if (unsent != null) unawaited(DesktopVoiceFiles.delete(unsent.path));
     _focus.dispose();
     super.dispose();
   }
@@ -402,18 +413,115 @@ class _ComposerState extends State<Composer> {
       await DesktopVoiceFiles.delete(path);
       return;
     }
+    await _sendVoiceFile(path, durMs, waveform);
+  }
+
+  /// Отправить записанное. Ушло — файл больше не нужен (личная переписка
+  /// прочитала байты, комната скопировала их в свой кэш). Не ушло — запись
+  /// ОСТАЁТСЯ и ждёт повтора: раньше она стиралась и при сбое, и голосовое
+  /// пропадало безвозвратно.
+  Future<void> _sendVoiceFile(
+    String path,
+    int durMs,
+    List<int> waveform,
+  ) async {
+    final onSend = widget.onSendVoice;
+    if (onSend == null) {
+      await DesktopVoiceFiles.delete(path);
+      return;
+    }
     try {
       await onSend(path, durMs, waveform);
+      final old = _unsentVoice;
+      if (old != null && old.path == path && mounted) {
+        setState(() => _unsentVoice = null);
+      }
+      await DesktopVoiceFiles.delete(path);
     } catch (e) {
       DiagLog.event('voice', 'send_failed', <String, Object?>{
         'error': e.runtimeType.toString(),
       });
-    } finally {
-      // Отправке файл больше не нужен: личная переписка прочитала байты,
-      // комната скопировала его в свой кэш вложений. Не удалась — запись
-      // тоже не остаётся на диске.
-      await DesktopVoiceFiles.delete(path);
+      final previous = _unsentVoice;
+      if (!mounted) {
+        await DesktopVoiceFiles.delete(path);
+        return;
+      }
+      setState(
+        () => _unsentVoice = (path: path, durMs: durMs, waveform: waveform),
+      );
+      // Новая неудачная запись заменяет прежнюю — прежняя не копится на диске.
+      if (previous != null && previous.path != path) {
+        await DesktopVoiceFiles.delete(previous.path);
+      }
     }
+  }
+
+  Future<void> _retryUnsentVoice() async {
+    final v = _unsentVoice;
+    if (v == null || _voiceRetrying) return;
+    setState(() => _voiceRetrying = true);
+    try {
+      await _sendVoiceFile(v.path, v.durMs, v.waveform);
+    } finally {
+      if (mounted) setState(() => _voiceRetrying = false);
+    }
+  }
+
+  Future<void> _discardUnsentVoice() async {
+    final v = _unsentVoice;
+    if (v == null) return;
+    setState(() => _unsentVoice = null);
+    await DesktopVoiceFiles.delete(v.path);
+  }
+
+  Widget _unsentVoiceBar(DColorSet c) {
+    final l10n = AppLocalizations.of(context)!;
+    Widget action(String label, VoidCallback? onTap, {bool danger = false}) =>
+        HoverListener(
+          onTap: onTap,
+          builder: (ctx, hovered, pressed) => DPressScale(
+            pressed: pressed,
+            scale: 0.94,
+            child: AnimatedContainer(
+              duration: DMotion.fast,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: (danger ? c.danger : c.accentPrimary).withValues(
+                  alpha: hovered ? 0.22 : 0.12,
+                ),
+                borderRadius: BorderRadius.circular(DRadii.pill),
+              ),
+              child: Text(
+                label,
+                style: DType.caption.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: danger ? c.danger : c.accentPrimary,
+                ),
+              ),
+            ),
+          ),
+        );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 8, 8, 2),
+      child: Row(
+        children: [
+          Icon(FluentIcons.mic_off_24_regular, size: 16, color: c.danger),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              l10n.desktopVoiceNotSent,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: DType.caption.copyWith(color: c.textPrimary),
+            ),
+          ),
+          action(l10n.uploadRetry, _voiceRetrying ? null : _retryUnsentVoice),
+          const SizedBox(width: 6),
+          action(l10n.delete, () => unawaited(_discardUnsentVoice()),
+              danger: true),
+        ],
+      ),
+    );
   }
 
   static String _fmtRec(int ms) {
@@ -683,7 +791,11 @@ class _ComposerState extends State<Composer> {
           // общей рамкой, каждая со своей заливкой. Теперь это одно стекло,
           // как у телефона: лента под ним видна размытой. Рамка — только в
           // фокусе, цвета акцента; в покое край задаёт само стекло.
-          _GlassFrame(
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+          Expanded(
+          child: _GlassFrame(
             focused: _focus.hasFocus,
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -695,6 +807,13 @@ class _ComposerState extends State<Composer> {
           // Обе карточки РАСКРЫВАЮТСЯ над полем и сворачиваются обратно
           // (05.10.2026): поле плавно растёт, лента над ним плавно уступает
           // место, а не прыгает на высоту карточки.
+          DExpand(
+            open: _unsentVoice != null,
+            alignment: Alignment.bottomCenter,
+            child: _unsentVoice != null
+                ? _unsentVoiceBar(c)
+                : const SizedBox.shrink(),
+          ),
           DExpand(
             open: _linkBarVisible,
             alignment: Alignment.bottomCenter,
@@ -832,17 +951,8 @@ class _ComposerState extends State<Composer> {
                                   ? () => unawaited(_startRecording())
                                   : widget.onVoice,
                             ),
-                            const SizedBox(width: 4),
-                            // Отправка ВИДНА всегда, но без текста погашена:
-                            // исчезающая кнопка сдвигает соседнюю под курсор,
-                            // а главное действие поля не должно прыгать.
-                            _SendButton(
-                              onTap: _hasText ? _trySend : null,
-                              onScheduleTap: widget.onScheduleSend == null
-                                  ? null
-                                  : _trySendLater,
-                              launches: _sendTick,
-                            ),
+                            // Отправка — отдельным круглым островом справа
+                            // от поля (макет «Desktop Islands», 01.12.2026).
                           ],
                         ),
                       ),
@@ -852,6 +962,25 @@ class _ComposerState extends State<Composer> {
           ),
               ],
             ),
+          ),
+          ),
+          const SizedBox(width: 10),
+          // Отправка ВИДНА всегда, но без текста погашена: исчезающая кнопка
+          // сдвигала бы поле, а главное действие не должно прыгать.
+          Padding(
+            // Середина кнопки — на середине однострочного поля.
+            padding: const EdgeInsets.only(bottom: 2),
+            child: _SendButton(
+              onTap: _hasText ? _trySend : null,
+              onScheduleTap: widget.onScheduleSend == null
+                  ? null
+                  : _trySendLater,
+              launches: _sendTick,
+              size: 52,
+              round: true,
+            ),
+          ),
+            ],
           ),
           // 🔴 СЛУЖЕБНАЯ СТРОКА ПОД ПОЛЕМ — ТОЛЬКО РАДИ ТЕМЫ (28.09.2026).
           //
@@ -979,7 +1108,16 @@ class _SendButton extends StatefulWidget {
     required this.onTap,
     this.onScheduleTap,
     this.launches = 0,
+    this.size = 34,
+    this.round = false,
   });
+
+  /// Сторона кнопки.
+  final double size;
+
+  /// Круглый остров со стрелкой вверх (макет «Desktop Islands»): без текста —
+  /// матовое стекло, с текстом — заливка акцентом.
+  final bool round;
 
   final VoidCallback? onTap;
 
@@ -1036,8 +1174,8 @@ class _SendButtonState extends State<_SendButton> {
           child: AnimatedContainer(
             duration: DMotion.of(ctx, DMotion.base),
             curve: DMotion.standard,
-            width: 34,
-            height: 34,
+            width: widget.size,
+            height: widget.size,
             alignment: Alignment.center,
             clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(
@@ -1046,11 +1184,24 @@ class _SendButtonState extends State<_SendButton> {
                 end: Alignment.bottomRight,
                 colors: enabled
                     ? [c.accentPrimary, c.accentPrimaryAlt]
+                    : widget.round
+                    ? [
+                        c.elevated.withValues(alpha: 0.78),
+                        c.elevated.withValues(alpha: 0.62),
+                      ]
                     : [c.elevated, c.elevated],
               ),
-              borderRadius: BorderRadius.circular(11),
+              borderRadius: BorderRadius.circular(
+                widget.round ? widget.size / 2 : 11,
+              ),
               border: Border.all(
-                color: enabled ? Colors.transparent : c.borderSubtle,
+                color: enabled
+                    ? Colors.transparent
+                    : (widget.round
+                          ? Colors.white.withValues(
+                              alpha: c.isDark ? 0.10 : 0.6,
+                            )
+                          : c.borderSubtle),
               ),
               boxShadow: enabled
                   ? [
@@ -1086,8 +1237,10 @@ class _SendButtonState extends State<_SendButton> {
               child: KeyedSubtree(
                 key: current,
                 child: DMorphIcon(
-                  FluentIcons.send_24_filled,
-                  size: 19,
+                  widget.round
+                      ? CupertinoIcons.arrow_up
+                      : FluentIcons.send_24_filled,
+                  size: widget.round ? 22 : 19,
                   color: enabled ? Colors.white : c.textDisabled,
                 ),
               ),

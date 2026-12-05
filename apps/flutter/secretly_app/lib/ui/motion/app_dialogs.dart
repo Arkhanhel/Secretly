@@ -30,6 +30,16 @@ bool get _tgDialogs =>
 /// Длительности нижних листов. `null` — прежние Material (компьютер).
 AnimationStyle? get appSheetAnimationStyle {
   if (!_tgDialogs) return null;
+  // Движение v2 на iPhone: лист выезжает как модальное окно Telegram —
+  // `.spring` 0,5 с (кривая 0.38/0.70/0.125/1, без отскока: это
+  // содержимое, а не стекло).
+  if (motionV2Active && defaultTargetPlatform == TargetPlatform.iOS) {
+    return AnimationStyle(
+      duration: const Duration(milliseconds: 500),
+      curve: TgCurves.ios,
+      reverseDuration: const Duration(milliseconds: 250),
+    );
+  }
   return defaultTargetPlatform == TargetPlatform.iOS
       ? const AnimationStyle(
           duration: Duration(milliseconds: 400),

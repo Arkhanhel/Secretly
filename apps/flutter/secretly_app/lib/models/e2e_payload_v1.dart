@@ -67,11 +67,15 @@ class E2ePayloadV1 {
   static List<String> get ownCaps => <String>[
     capRoomKeyV2,
     'rc1',
-    // Только телефоны: ПК спойлер и одноразовое пока не рисует — объявив
-    // `msx1`, он показал бы такое медиа открыто (разбор 24.11.2026).
+    // Телефоны и ПК: с 01.12.2026 ПК рисует спойлер под обложкой, а
+    // одноразовое — плашкой, открываемой один раз (`media_spoiler_once`).
+    // Сборки ПК старше этого `msx1` не объявляют — телефон им такое не шлёт.
     if (!kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.iOS ||
-            defaultTargetPlatform == TargetPlatform.android))
+            defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux))
       capMediaSpoilerOnce,
   ];
 

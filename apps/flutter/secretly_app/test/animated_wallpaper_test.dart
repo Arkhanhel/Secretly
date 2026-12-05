@@ -37,10 +37,14 @@ void main() {
   });
 
   group('premium gating', () {
-    test('animated wallpapers are premium (never free)', () {
+    test('animated wallpapers are premium, except the standard «Ocean»', () {
       for (final style in WallpaperStyles.all) {
         final id = encodeAnimatedChatWallpaperId(style.key);
-        expect(isCosmeticFree(CosmeticKind.wallpaper, id), isFalse);
+        expect(
+          isCosmeticFree(CosmeticKind.wallpaper, id),
+          style == WallpaperStyles.standard,
+          reason: style.key,
+        );
       }
     });
 

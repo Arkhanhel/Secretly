@@ -340,10 +340,13 @@ class _DesktopOnboardingScreenState extends State<DesktopOnboardingScreen> {
 
   Widget _qrCard(WelcomeStyle s) {
     final payload = _qrPayload;
-    const size = 200.0;
+    // 02.12.2026: 260 вместо 200 — код стал ссылкой (на ~45 знаков
+    // длиннее), а на Windows при 100 % масштабе модуль в 2,5 пикселя камера
+    // телефона брала не всегда.
+    const size = 260.0;
     return Container(
-      width: 236,
-      height: 236,
+      width: 296,
+      height: 296,
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
         color: Colors.white,

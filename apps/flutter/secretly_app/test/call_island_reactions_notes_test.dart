@@ -53,11 +53,12 @@ void main() {
       expect(sharedTopIslandsHeight(const []), 0);
       expect(
         sharedTopIslandsHeight(const ['call']),
-        8 + kPinnedCallIslandRowHeight + 6,
+        // Сверху: v2 — 0 (зазор 4 pt даёт шапка / лента папок), иначе 8.
+        sharedTopIslandsTopGap + kPinnedCallIslandRowHeight + 6,
       );
       expect(
         sharedTopIslandsHeight(const ['music', 'call', 'room_call']),
-        8 +
+        sharedTopIslandsTopGap +
             kSharedAudioIslandRowHeight +
             2 * kSharedAudioCallRowHeight +
             2 * 0.5 +

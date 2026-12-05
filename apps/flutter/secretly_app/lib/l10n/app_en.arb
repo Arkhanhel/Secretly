@@ -141,6 +141,7 @@
   "callRemoteVideoNoFrames": "Remote video attached, but no frames are rendering",
   "callMinimize": "Minimize",
   "callStatusCalling": "Calling...",
+  "callStatusRingingRemote": "Ringing…",
   "callStatusIncoming": "Incoming...",
   "callStatusConnecting": "Connecting...",
   "callStatusReconnecting": "Reconnecting...",
@@ -652,6 +653,7 @@
   "callRecordBusy": "Busy",
   "callRecordFailed": "Call failed",
   "callRecordCanceled": "Call canceled",
+  "callRecordNoAnswer": "No answer",
   "callRecordOngoing": "Ongoing call",
   "safeBackupInvalidBackup": "Invalid Secretly backup",
   "recoveryKitPrepareFailed": "Failed to prepare a Recovery Kit on this device.",
@@ -2739,6 +2741,96 @@
     }
   },
   "desktopMediaCancelSend": "Cancel the send",
+  "desktopMenuRetrySend": "Retry sending",
+  "desktopVoiceNotSent": "Voice message not sent",
+  "desktopContactsGlobalSearch": "Global search",
+  "@desktopContactsGlobalSearch": {
+    "description": "Contacts search: section with people found on the server by username (like the phone)."
+  },
+  "desktopSettingsNetworkSubtitle": "Proxy, Tor and backup routes to servers",
+  "@desktopSettingsNetworkSubtitle": {
+    "description": "Settings sidebar: subtitle of the Network section."
+  },
+  "desktopSettingsNetworkKeywords": "network, proxy, socks, tor, orbot, vpn, censorship, mirror, offline, connection",
+  "@desktopSettingsNetworkKeywords": {
+    "description": "Settings search keywords for the Network section, comma-separated."
+  },
+  "desktopNetworkOpen": "Network settings…",
+  "@desktopNetworkOpen": {
+    "description": "Button in the Network settings pane: opens the full network screen (same as on the phone)."
+  },
+  "desktopProxyLinkTitle": "Use this proxy?",
+  "@desktopProxyLinkTitle": {
+    "description": "Dialog title when a secretly://proxy link is opened."
+  },
+  "desktopProxyLinkBody": "When the Secretly servers are unreachable directly, the app will go through {host}. The proxy owner cannot read your traffic, but can see that you use Secretly.",
+  "@desktopProxyLinkBody": {
+    "description": "Body of the proxy-link dialog.",
+    "placeholders": {
+      "host": {"type": "String"}
+    }
+  },
+  "desktopProxyLinkUse": "Use",
+  "@desktopProxyLinkUse": {
+    "description": "Confirm button of the proxy-link dialog."
+  },
+  "desktopCallsFilterMissed": "Missed",
+  "@desktopCallsFilterMissed": {
+    "description": "Call journal filter: only missed calls."
+  },
+  "desktopChatsMissedCalls": "{count, plural, one{{count} missed call} other{{count} missed calls}}",
+  "@desktopChatsMissedCalls": {
+    "description": "Screen-reader label of the red missed-calls counter in a chat-list row.",
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
+  "desktopOwnDeviceRemoved": "This device was disconnected from your account. New messages no longer arrive here. Chats on this device are kept.",
+  "desktopThreadMessageGone": "Message not found — it may have been deleted",
+  "desktopThreadPinnedOf": "Pinned {index} of {total}",
+  "@desktopThreadPinnedOf": {
+    "description": "Pinned-messages bar title when a chat has several pins.",
+    "placeholders": {
+      "index": {"type": "int"},
+      "total": {"type": "int"}
+    }
+  },
+  "desktopSendSpoilerOn": "Hide with spoiler",
+  "@desktopSendSpoilerOn": {
+    "description": "Send-media menu: blur the photos until the recipient taps them."
+  },
+  "desktopSendSpoilerOff": "Remove spoiler",
+  "@desktopSendSpoilerOff": {
+    "description": "Send-media menu: undo the spoiler option."
+  },
+  "desktopSendViewOnceOn": "View once",
+  "@desktopSendViewOnceOn": {
+    "description": "Send-media menu: the recipient can open each photo or video only once."
+  },
+  "desktopSendViewOnceOff": "Regular view",
+  "@desktopSendViewOnceOff": {
+    "description": "Send-media menu: undo the view-once option."
+  },
+  "desktopSendCaptionAbove": "Caption above media",
+  "@desktopSendCaptionAbove": {
+    "description": "Send-media menu: show the caption above the photos."
+  },
+  "desktopSendCaptionBelow": "Caption below media",
+  "@desktopSendCaptionBelow": {
+    "description": "Send-media menu: show the caption below the photos (default)."
+  },
+  "@desktopThreadMessageGone": {
+    "description": "Toast when jumping to a replied/pinned message that is not on this device any more."
+  },
+  "@desktopOwnDeviceRemoved": {
+    "description": "Warning above the chat list footer when the server says this device was removed from the account."
+  },
+  "@desktopVoiceNotSent": {
+    "description": "Bar above the composer when a recorded voice message failed to send; offers Retry and Delete."
+  },
+  "@desktopMenuRetrySend": {
+    "description": "Context menu item on an outgoing message that failed to send: send it again."
+  },
   "desktopMediaSending": "Sending…",
   "desktopMediaSendingOf": "Sending… · {total}",
   "desktopMediaRetryDownload": "Retry the download",
@@ -2932,6 +3024,15 @@
   "desktopUnitTb": "TB",
   "desktopSyncDone": "Synced",
   "desktopSyncSyncing": "Syncing…",
+  "desktopSyncLoadingMessages": "Loading messages · {count}",
+  "@desktopSyncLoadingMessages": {
+    "description": "Desktop chat list footer pill while a large backlog of messages is being processed after the app was offline; count = messages still waiting.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "desktopSyncReconnecting": "Reconnecting…",
   "desktopDetailsShare": "Share",
   "desktopDetailsHide": "Hide",
@@ -6143,5 +6244,23 @@
   "stickerPackKids": "Kids",
   "@stickerPackKids": {"description": "Free built-in sticker pack title."},
   "meToolArrow": "Arrow",
-  "@meToolArrow": {"description": "Media editor draw tool (SendFlow 24.11.2026)."}
+  "@meToolArrow": {"description": "Media editor draw tool (SendFlow 24.11.2026)."},
+  "desktopMenuCopyImage": "Copy image",
+  "@desktopMenuCopyImage": {"description": "Desktop message context menu: copy the photo to the clipboard as an image."},
+  "desktopMenuCopyFile": "Copy file",
+  "@desktopMenuCopyFile": {"description": "Desktop message context menu: copy the attachment to the clipboard as a file (paste into Finder/Explorer)."},
+  "desktopImageCopied": "Image copied",
+  "@desktopImageCopied": {"description": "Desktop toast after a photo was copied to the clipboard."},
+  "desktopFilesCopied": "{count, plural, =1{File copied} other{{count} files copied}}",
+  "@desktopFilesCopied": {"description": "Desktop toast after attachments were copied to the clipboard as files.", "placeholders": {"count": {"type": "int"}}},
+  "desktopCopyMediaFailed": "Could not copy",
+  "@desktopCopyMediaFailed": {"description": "Desktop toast when copying an attachment to the clipboard failed."},
+  "desktopDropFilesTitle": "Send without compression",
+  "@desktopDropFilesTitle": {"description": "Desktop drop overlay over a chat: top zone, send dropped files without compression (as files)."},
+  "desktopDropFilesHint": "As files, in original quality",
+  "@desktopDropFilesHint": {"description": "Desktop drop overlay: hint under «Send without compression»."},
+  "desktopDropQuickTitle": "Send quickly",
+  "@desktopDropQuickTitle": {"description": "Desktop drop overlay over a chat: bottom zone, send dropped photos/videos the quick way (compressed, as an album)."},
+  "desktopDropQuickHint": "Photos and videos, compressed",
+  "@desktopDropQuickHint": {"description": "Desktop drop overlay: hint under «Send quickly»."}
 }

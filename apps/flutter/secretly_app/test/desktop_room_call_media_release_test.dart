@@ -20,6 +20,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:secretly_app/app/app_controller.dart';
+import 'package:secretly_app/app/calls2_flags.dart';
 import 'package:secretly_app/rooms/room_call_manager.dart';
 import 'package:secretly_app/rooms/room_call_media_controller.dart';
 import 'package:secretly_app/rooms/room_call_media_state.dart';
@@ -213,8 +214,12 @@ Future<
     _FakeMediaFactory media,
   })
 >
-_joinedManager() async {
+_joinedManager({
+  Calls2Flags? calls2,
+  List<Map<String, dynamic>>? joinBodies,
+}) async {
   final controller = AppController();
+  if (calls2 != null) controller.calls2FlagsForTesting = calls2;
   final db = await AppDb.openForTesting();
   final identityKeyPair = await Ed25519().newKeyPair();
   final relay = RelayClient(
@@ -228,6 +233,7 @@ _joinedManager() async {
       if (request.method == 'POST' &&
           request.url.path ==
               '/v1/rooms/group%3Aalpha/call/call-1/media/join') {
+        joinBodies?.add(jsonDecode(request.body) as Map<String, dynamic>);
         return http.Response(_mediaJoinJson(), 200);
       }
       return http.Response('not found', 404);
@@ -259,6 +265,45 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   tearDown(DesktopRoomCallMediaGuard.debugReset);
+
+  // ТЗ звонков п. 3.1 (30.11.2026): после холодного старта созвон
+  // восстанавливается с выключенными микрофоном и камерой — под флагом.
+  group('холодное восстановление созвона (п. 3.1)', () {
+    test('флаг выключен — как в 817: микрофон по снимку реле', () async {
+      final bodies = <Map<String, dynamic>>[];
+      final s = await _joinedManager(joinBodies: bodies);
+      try {
+        expect(bodies, isNotEmpty);
+        expect(bodies.first['publish_audio'], isTrue);
+      } finally {
+        await s.manager.dispose();
+        await s.db.close();
+      }
+    });
+
+    test('флаг включён — вход без микрофона и камеры', () async {
+      final bodies = <Map<String, dynamic>>[];
+      final s = await _joinedManager(
+        calls2: const Calls2Flags(<Calls2Feature, int>{
+          Calls2Feature.groupNoAutoRejoin: 100,
+        }),
+        joinBodies: bodies,
+      );
+      try {
+        expect(bodies, isNotEmpty);
+        expect(bodies.first['publish_audio'], isFalse);
+        expect(bodies.first['publish_video'], isFalse);
+        expect(
+          s.controller.roomCallCaptureIntent('group:alpha')?.audio,
+          isFalse,
+          reason: 'желание «микрофон выключен» не даст снимку реле включить его',
+        );
+      } finally {
+        await s.manager.dispose();
+        await s.db.close();
+      }
+    });
+  });
 
   group('RoomCallManager.releaseMediaIfIdle', () {
     // 04.10.2026 владелец велел закрыть дыру и в общем коде (телефон):

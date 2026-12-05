@@ -14,10 +14,13 @@
 /// человек, без отладочных надстроек.
 library;
 
+import 'dart:io';
+
 import 'dart:ui' show FramePhase, FrameTiming, PlatformDispatcher;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:path_provider/path_provider.dart';
 
 const bool kFrameStats = bool.fromEnvironment('SECRETLY_FRAME_STATS');
 
@@ -33,8 +36,35 @@ abstract final class FrameStats {
     SchedulerBinding.instance.addTimingsCallback(_onTimings);
   }
 
+  /// Замер этапов (29.11.2026, владелец: «переход к закреплённому тормозит,
+  /// пузырь после отправки появляется с задержкой»): строка с меткой времени
+  /// в тот же файл, что и кадры, — по ним видно, какой этап совпал с каким
+  /// тяжёлым кадром. Только сборки с флагом [kFrameStats]; в остальных — ни
+  /// строки кода.
+  static void mark(String what) {
+    if (!kFrameStats) return;
+    final now = DateTime.now();
+    debugPrint('[Perf] $what');
+    _appendToFile('${now.toIso8601String()} MARK $what');
+  }
+
+  /// Тяжёлые кадры поштучно (больше двух бюджетов), не больше 40 за окно.
+  static int _jankInWindow = 0;
+
   static void _onTimings(List<FrameTiming> timings) {
     _window.addAll(timings);
+    for (final t in timings) {
+      if (_jankInWindow >= 40) break;
+      final span = t.totalSpan.inMicroseconds;
+      if (span < 33000) continue;
+      _jankInWindow++;
+      String ms(Duration d) => (d.inMicroseconds / 1000).toStringAsFixed(1);
+      _appendToFile(
+        '${DateTime.now().toIso8601String()} JANK span=${ms(t.totalSpan)} '
+        'build=${ms(t.buildDuration)} raster=${ms(t.rasterDuration)} '
+        'vsync_wait=${ms(t.vsyncOverhead)}',
+      );
+    }
     final now = DateTime.now();
     if (now.difference(_windowStart) < const Duration(seconds: 5)) return;
     _windowStart = now;
@@ -47,7 +77,27 @@ abstract final class FrameStats {
       refreshRate: measuredRefreshRate(_window) ?? _refreshRate(),
     );
     _window.clear();
+    _jankInWindow = 0;
     debugPrint('[FrameStats] $report');
+    _appendToFile('${now.toIso8601String()} $report');
+  }
+
+  /// 29.11.2026: на iPhone вывод `debugPrint` из выпускной сборки по кабелю
+  /// не достать — отчёт ещё и в файл приложения (`Documents/frame_stats.log`,
+  /// до 2 МБ), его забирает `devicectl device copy from`. Только сборки с
+  /// флагом [kFrameStats].
+  static Future<void> _fileTail = Future<void>.value();
+  static void _appendToFile(String line) {
+    _fileTail = _fileTail.then((_) async {
+      try {
+        final dir = await getApplicationDocumentsDirectory();
+        final f = File('${dir.path}/frame_stats.log');
+        if (await f.exists() && await f.length() > 2 * 1024 * 1024) {
+          await f.writeAsString('');
+        }
+        await f.writeAsString('$line\n', mode: FileMode.append, flush: true);
+      } catch (_) {}
+    });
   }
 
   static double _refreshRate() {

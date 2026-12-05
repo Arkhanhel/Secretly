@@ -101,9 +101,45 @@ class DesktopSelectorHub {
       ticksObserved++;
       // На паузе копить нечего: снятие паузы и так перечитает всё разом.
       if (_paused) return;
+      final throttle = _burstThrottle;
+      if (throttle != null) {
+        // Догрузка: следующий проход уже назначен — не сдвигать его, иначе
+        // непрерывный поток тиков отодвигал бы перерисовку бесконечно.
+        if (_debounceTimer?.isActive ?? false) return;
+        final sinceLast =
+            DateTime.now().millisecondsSinceEpoch - _lastRefreshAtMs;
+        final waitMs = throttle.inMilliseconds - sinceLast;
+        _debounceTimer = Timer(
+          waitMs > debounce.inMilliseconds
+              ? Duration(milliseconds: waitMs)
+              : debounce,
+          _refreshAll,
+        );
+        return;
+      }
       _debounceTimer?.cancel();
       _debounceTimer = Timer(debounce, _refreshAll);
     });
+  }
+
+  /// 🔴 ДОГРУЗКА ПОСЛЕ ПЕРЕРЫВА (01.12.2026). Пока разбираются сотни писем,
+  /// тики идут непрерывно, и каждые 150 мс список чатов и открытая переписка
+  /// перечитывали базу — ту же, в которую пишет разбор. На это время
+  /// перерисовка не чаще раза в [throttle]; `null` — обычный режим и сразу
+  /// один догоняющий проход.
+  Duration? _burstThrottle;
+  int _lastRefreshAtMs = 0;
+
+  Duration? get burstThrottle => _burstThrottle;
+
+  set burstThrottle(Duration? throttle) {
+    if (_disposed || throttle == _burstThrottle) return;
+    final wasThrottled = _burstThrottle != null;
+    _burstThrottle = throttle;
+    if (wasThrottled && throttle == null && !_paused) {
+      _debounceTimer?.cancel();
+      _debounceTimer = Timer(debounce, _refreshAll);
+    }
   }
 
   /// Creates a selector fed by this hub.
@@ -143,6 +179,7 @@ class DesktopSelectorHub {
   void _refreshAll() {
     if (_disposed || _paused) return;
     refreshesRun++;
+    _lastRefreshAtMs = DateTime.now().millisecondsSinceEpoch;
     _ticks.value++;
     for (final selector in List<DesktopSelector<dynamic>>.of(_selectors)) {
       unawaited(selector.refresh());

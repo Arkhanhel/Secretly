@@ -121,6 +121,8 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), GetHandle());
   screen_privacy_ = std::make_unique<ScreenPrivacyChannel>(
       flutter_controller_->engine()->messenger(), GetHandle());
+  drag_out_ = std::make_unique<DragOutChannel>(
+      flutter_controller_->engine()->messenger());
   // 🔴 Сторож буфера (01.10.2026): набор восстановления стирается из буфера,
   // если он там ещё лежит. «Ещё лежит» — это «номер буфера не сменился с
   // нашего копирования»; содержимое для этого читать не нужно.
@@ -175,6 +177,7 @@ void FlutterWindow::OnDestroy() {
     clipboard_guard_ = nullptr;
   }
   screen_privacy_ = nullptr;
+  drag_out_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

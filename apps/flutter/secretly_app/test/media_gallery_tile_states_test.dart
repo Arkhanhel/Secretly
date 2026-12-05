@@ -113,7 +113,8 @@ void main() {
 
     test('на компьютере', () {
       expect(desktop.contains('_TilePhase.gone'), isTrue);
-      expect(desktop.contains('image_off_24_regular'), isTrue);
+      // 01.12.2026: значки правой панели — набор телефона (Cupertino).
+      expect(desktop.contains("CupertinoIcons.exclamationmark_triangle"), isTrue);
     });
 
     test('🔴 отказ больше не немой: в журнал уходит код причины', () {

@@ -30,9 +30,18 @@ import 'apple_glass.dart' show AppleGlassPanel;
 import 'settings_group.dart' show SettingsPanel, SettingsRowTint, settingsRowsGroup;
 
 class DevicesAuthScreen extends StatefulWidget {
-  const DevicesAuthScreen({super.key, required this.controller});
+  const DevicesAuthScreen({
+    super.key,
+    required this.controller,
+    this.initialDesktopQr,
+  });
 
   final AppController controller;
+
+  /// QR привязки ПК, уже прочитанный в другом месте (камера телефона по
+  /// ссылке, сканер «Контактов»): экран сразу спрашивает подтверждение, как
+  /// после своего сканера (02.12.2026).
+  final String? initialDesktopQr;
 
   @override
   State<DevicesAuthScreen> createState() => _DevicesAuthScreenState();
@@ -227,6 +236,12 @@ class _DevicesAuthScreenState extends State<DevicesAuthScreen> {
       // PR-C: only the mobile path renders the device list — desktop builds
       // own list inside DesktopProductionApp → Settings → Devices.
       unawaited(_loadMobileDevices());
+      final raw = widget.initialDesktopQr;
+      if (raw != null && raw.trim().isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_handleDesktopQrRaw(raw));
+        });
+      }
     }
   }
 
@@ -700,7 +715,13 @@ class _DevicesAuthScreenState extends State<DevicesAuthScreen> {
       'mounted': mounted,
     });
     if (raw == null || raw.trim().isEmpty || !mounted) return;
+    await _handleDesktopQrRaw(raw);
+  }
 
+  /// Подтверждение привязки по прочитанному QR — общий путь для своего
+  /// сканера и для QR, пришедшего ссылкой или из сканера «Контактов».
+  Future<void> _handleDesktopQrRaw(String raw) async {
+    if (_busy || !mounted) return;
     final payload = DesktopLinkQrPayload.tryParse(raw);
     DiagLog.event('qr_pair', 'parse', {
       'ok': payload != null,

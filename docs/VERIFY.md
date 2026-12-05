@@ -108,6 +108,18 @@ Google, with the git tag of the source each was built from.
 
 | Release | Platform | File | Date | SHA-256 | Source |
 |---|---|---|---|---|---|
+| 1.9.2 (830) | macOS | `Secretly-1.9.2-830.dmg` | 2026-12-02 | `0f0316119f998db245b5860c6140f61ab935e742ef44780943c6a8e2dfcb3008` | — |
+| 1.9.2 (830) | Windows installer | `Secretly-Setup-1.9.2-830-x64.exe` | 2026-12-02 | `4ceb82ea65edc395082e1ce710bf47abcd1ce48665a1f91422254bb9bc1fa61c` | — |
+| 1.9.2 (830) | Windows | `Secretly-1.9.2-830-windows-x64.zip` | 2026-12-02 | `1e91e80f3c8035b36d8b709881262568d918e434d9a5ffdf25dd40788907740b` | — |
+| 1.9.2 (828) | macOS | `Secretly-1.9.2-828.dmg` | 2026-12-02 | `aa4c7fb8b71c8b48fb9c93e0d5e434b198fe6c1b0cf0f25a5874160585a610fd` | — |
+| 1.9.2 (828) | Windows installer | `Secretly-Setup-1.9.2-828-x64.exe` | 2026-12-02 | `dee59039c071fb47fee931220f882b290eb683d7d7cea5d1da859c23978ecb12` | — |
+| 1.9.2 (828) | Windows | `Secretly-1.9.2-828-windows-x64.zip` | 2026-12-02 | `b3271e1533097cd8e578c14ecd59dd4dbc209b637d61c94513d7c40576001b58` | — |
+| 1.9.2 (825) | Android | `secretly-production-1.9.2-825-store825.aab` | 2026-12-01 | `030e7a5d8d682242c105db43c91e61eed08ceda6ccfec37f24dc91f853d24dae` | — |
+| 1.9.2 (825) | iOS | `secretly-production-1.9.2-825-store825.ipa` | 2026-12-01 | `9e98d8b8a45ef44132964805db7138aa600b2a3265e4d187708750aa1c62f86a` | — |
+| 1.8.68 (690) | macOS | `Secretly-1.8.68-690.dmg` | 2026-11-18 | `b285079b3c22e918cc5c927202a2ad07b7359d071e3ed7a054b0f663510d8a3f` | `v1.8.68-690` |
+| 1.8.68 (690) | Windows installer | `Secretly-Setup-1.8.68-690-x64.exe` | 2026-11-18 | `388e91315389901366b0f56119a430ea2ac03050a1ba84735dc91049fbf50c4b` | `v1.8.68-690` |
+| 1.8.68 (690) | Windows | `Secretly-1.8.68-690-windows-x64.zip` | 2026-11-18 | `a27855b5ebb78e72e667adae57d15b7c2f636de41cdef021e315f17f0d9385b9` | `v1.8.68-690` |
+| 1.8.68 (690) | Android | `secretly-production-1.8.68-690-store690.aab` | 2026-11-18 | `97a0533eea81ca79080639842e2605c579638ec05d57926ec46c6b0c5291c0ad` | `v1.8.68-690` |
 | 1.8.64 (645) | macOS | `Secretly-1.8.64-645.dmg` | 2026-10-04 | `818274387146b50e47d9818c961be39b4eeacc6b9cfef5f075c01bb8691df8fe` | `v1.8.64-645` |
 | 1.8.64 (645) | Windows installer | `Secretly-Setup-1.8.64-645-x64.exe` | 2026-10-04 | `13dd96562cf79331cbf2a397789e5945568dcbc62a3b76cfd4bf0cf955e0b23b` | `v1.8.64-645` |
 | 1.8.64 (645) | Windows | `Secretly-1.8.64-645-windows-x64.zip` | 2026-10-04 | `6ade4b96e6b39ad3bb79598271d8ec8613f7859e7efee8d617103a846ed9cd65` | `v1.8.64-645` |
@@ -130,12 +142,15 @@ Google, with the git tag of the source each was built from.
 | 1.8.39 (588) | Android | `secretly-production-1.8.39-588-store588.aab` | 2026-09-05 | `0441577c7ee0161acfcba4d4c40d90b5eedbf96395a7f05c8de0eff8dd57e31a` | — |
 | 1.8.39 (588) | iOS | `secretly-production-1.8.39-588-store588.ipa` | 2026-09-05 | `049d83a97a81090d5b983f4e45a2884bfaf91b875e4eea8bd96de412de146f15` | — |
 
-What is where on 8 October 2026: the desktop apps update themselves to
-1.8.64 (645) — on Windows through the installer, which the app checks against
+What is where on 5 December 2026: the desktop apps update themselves to
+1.9.2 (830) — on Windows through the installer, which the app checks against
 our Ed25519 update signature before running it (the installer itself is not
-code-signed, see below). The phone packages for 1.8.63 (644) and 1.8.64 (645)
-were handed to Apple and Google on the dates above; what each store serves
-right now is shown in its own listing.
+code-signed, see below). The phone packages for 1.9.2 (825) were handed to
+Apple and Google on 1 December 2026; what each store serves right now is shown
+in its own listing. The 1.9.2 rows have no public source tag yet: they will get
+`v1.9.2-825` and `v1.9.2-830` when the source of those exact builds is published.
+Phone builds made between 1.8.68 and 1.9.2 for testing (TestFlight and
+internal APKs) are not listed.
 
 **Desktop files come straight from us**, from `updates.secretlyapp.com`, so the
 file you download is byte-for-byte the file listed above. Compute its SHA-256 —

@@ -171,14 +171,68 @@ class SecureSecrets {
   /// delete a glitching key — either would sever the main app from its own
   /// encrypted DB. Any read problem simply means "not available right now" and
   /// the background work is skipped.
-  Future<String?> readDbPassphraseIfExists() async {
+  Future<String?> readDbPassphraseIfExists() async =>
+      (await readDbPassphraseWithReason()).value;
+
+  /// Э2 (28.11.2026, замер iPhone): фон на заблокированном iPhone получал
+  /// `null`, и было не понять — записи нет или Связка ключей её не отдаёт.
+  /// То же чтение, но с причиной отказа для журнала: `absent` или код ошибки
+  /// ОС (`os_-25308`). Значение в причину не попадает никогда.
+  Future<({String? value, String? reason})> readDbPassphraseWithReason() async {
     try {
       final existing = await _secureStorage.read(key: _dbPassKey);
-      if (existing == null || existing.isEmpty) return null;
-      return existing;
-    } catch (_) {
-      return null;
+      if (existing == null || existing.isEmpty) {
+        return (value: null, reason: 'absent');
+      }
+      return (value: existing, reason: null);
+    } on PlatformException catch (e) {
+      return (value: null, reason: keychainErrorReason(e));
+    } catch (e) {
+      return (value: null, reason: 'err_${e.runtimeType}');
     }
+  }
+
+  /// Короткая причина отказа хранилища: код ОС, если он есть в тексте
+  /// ошибки, иначе код исключения. Только буквы, цифры, `_` и `-`.
+  @visibleForTesting
+  static String keychainErrorReason(PlatformException e) {
+    final raw = '${e.code} ${e.message ?? ''}';
+    final os = RegExp(r'-\d{4,6}').firstMatch(raw);
+    if (os != null) return 'os_${os.group(0)}';
+    final code = e.code.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    return 'pe_${code.length > 32 ? code.substring(0, 32) : code}';
+  }
+
+  /// Классы доступа Связки ключей в порядке проверки (Э2).
+  static const List<(String, KeychainAccessibility)> _iosAccessClasses = [
+    ('first_unlock_this_device', KeychainAccessibility.first_unlock_this_device),
+    ('first_unlock', KeychainAccessibility.first_unlock),
+    ('unlocked', KeychainAccessibility.unlocked),
+    ('unlocked_this_device', KeychainAccessibility.unlocked_this_device),
+    ('passcode', KeychainAccessibility.passcode),
+  ];
+
+  /// Э2: каким классом доступа записан пароль базы на iOS — только имя
+  /// класса. Чтение по ключу класс не учитывает, а перечисление фильтрует по
+  /// нему, поэтому ищем ключ в перечислении каждого класса. `unlocked*` или
+  /// `passcode` значат: на заблокированном iPhone пароль не прочитать, и фон
+  /// не откроет базу.
+  static Future<String> dbPassphraseAccessClassIos() async {
+    final key = SerializedSecureStorage.scopedKey(_dbPassKey);
+    for (final (name, acc) in _iosAccessClasses) {
+      try {
+        final all = await FlutterSecureStorage(
+          aOptions: kSecretlyAndroidStorageOptions,
+          iOptions: IOSOptions(accessibility: acc),
+        ).readAll();
+        if (all.containsKey(key)) return name;
+      } on PlatformException catch (e) {
+        return 'probe_${keychainErrorReason(e)}';
+      } catch (_) {
+        return 'probe_failed';
+      }
+    }
+    return 'none';
   }
 
   /// True when the error means the keystore blob is PERMANENTLY unusable (the

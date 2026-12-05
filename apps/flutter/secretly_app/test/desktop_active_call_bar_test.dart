@@ -94,8 +94,13 @@ void main() {
       'lib/ui/desktop/shell/desktop_shell.dart',
     ).readAsStringSync();
     expect(shell.contains('final Widget? activeCallBar;'), isTrue);
+    // 01.12.2026: при левой панели островами тот же звонок показывается
+    // островом над нижними (`activeCallIslandBuilder`), полоса над окном —
+    // только без него.
+    expect(shell.contains('if (widget.activeCallBar != null &&'), isTrue);
+    expect(shell.contains('widget.activeCallBar!,'), isTrue);
     expect(
-      shell.contains('if (widget.activeCallBar != null) widget.activeCallBar!,'),
+      shell.contains('callIsland: widget.activeCallIslandBuilder?.call('),
       isTrue,
     );
     final app = File(

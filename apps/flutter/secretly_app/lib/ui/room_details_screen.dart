@@ -30,6 +30,7 @@ import 'fullscreen_image_viewer.dart';
 import 'icons/app_icons.dart';
 import 'l10n.dart';
 import 'motion/app_dialogs.dart';
+import 'motion/island_hero.dart';
 import 'motion/press_feedback.dart';
 import 'paywall_screen.dart' show PaywallTrigger;
 import 'premium/cosmetic_animation_scope.dart';
@@ -52,6 +53,7 @@ import 'widgets/app_background.dart';
 import 'widgets/conversation_media_gallery.dart';
 import 'widgets/frosted_header_island.dart';
 import 'widgets/frosted_top_bar.dart';
+import 'widgets/puffy_island.dart';
 import 'widgets/secretly_glass_sheet.dart';
 import 'widgets/broken_media_box.dart';
 import 'disappearing_messages_ui.dart';
@@ -406,7 +408,12 @@ class RoomDetailsScreen extends StatefulWidget {
     required this.initialTitle,
     this.initialAvatarPath,
     this.heroTag,
+    this.chatRouteBuilder,
   });
+
+  /// 29.11.2026: экран открыт из списка (не поверх чата комнаты) — «Чат»
+  /// открывает комнату, а не возвращает в список.
+  final Widget Function()? chatRouteBuilder;
 
   final AppController controller;
   final String groupId;
@@ -527,6 +534,9 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
   // `changed` — не чаще раза в [_vmReloadThrottleMs], последнее не теряется.
   Future<_RoomVm>? _vmFuture;
   _RoomVm? _lastVm;
+
+  /// Последняя загруженная комната по id — на время работы приложения.
+  static final Map<String, _RoomVm> _vmByRoom = <String, _RoomVm>{};
   StreamSubscription<void>? _changedSub;
   Timer? _vmReloadTimer;
   int _vmReloadAtMs = 0;
@@ -563,6 +573,11 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
   /// чтобы Hero нашёл пару. Права — «ничего нельзя», пока не загрузится.
   _RoomVm? _seedVm() {
     if (!kAvatarBridgeTransition) return null;
+    // Повторный вход — прошлая загруженная комната: колокольчик, участники и
+    // права с первого кадра, без «0 участников» → «4 участника» (04.12.2026).
+    final remembered = _vmByRoom[widget.groupId];
+    if (remembered != null) return remembered;
+    final known = widget.controller.cachedConversation(widget.groupId);
     final title = widget.initialTitle.trim();
     final path = widget.initialAvatarPath?.trim() ?? '';
     final settings = RoomSettings.defaults(ownerProfileId: '').copyWith(
@@ -573,8 +588,9 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
       title: title.isEmpty
           ? _roomText(context, ru: 'Комната', en: 'Room')
           : title,
-      muted: false,
-      autoDeleteSeconds: null,
+      // Звук и исчезающие — из списка чатов, а не «включено» на кадр.
+      muted: known?.muted ?? false,
+      autoDeleteSeconds: known?.autoDeleteSeconds,
       settings: settings,
       members: const <RoomMember>[],
       inviteLinks: const <RoomInviteLink>[],
@@ -620,12 +636,24 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
 
   /// Остров шапки. Пока страница въезжает «мостом» (Android) — сплошная
   /// плашка без размытия.
-  Widget _bridgeIsland({required Widget child}) => AvatarBridgeEntrance(
+  Widget _bridgeIsland({required Widget child, String? heroTag}) =>
+      heroTag != null
+      // 04.12.2026: остров перетекает из такого же острова чата комнаты.
+      ? IslandHero(
+          tag: heroTag,
+          radius: kTopIslandRadius,
+          plate: (content) => _bridgeIsland(child: content),
+          child: child,
+        )
+      : AvatarBridgeEntrance(
     child: child,
     builder: (context, settled, child) => FrostedHeaderIsland(
-      radius: 24,
-      height: 48,
-      frosted: settled ? null : false,
+      // v2: 44, как все верхние острова (kTopIslandHeight); центр прежний.
+      radius: kTopIslandRadius,
+      height: kTopIslandHeight,
+      // 04.12.2026: Android с перетеканием островов — мат с первого кадра
+      // (сплошная плашка до конца раскрытия «моргала» в мат).
+      frosted: settled || islandHeroActive ? null : false,
       child: child!,
     ),
   );
@@ -2526,7 +2554,10 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
           initialData: _lastVm,
           builder: (context, snapshot) {
             final vm = snapshot.data ?? _lastVm;
-            if (vm != null) _lastVm = vm;
+            if (vm != null) {
+              _lastVm = vm;
+              if (!vm.isSeed) _vmByRoom[widget.groupId] = vm;
+            }
             final canEditRoomProfile =
                 vm != null &&
                 vm.policy.isMember &&
@@ -2591,7 +2622,7 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
               _pullExpand,
             )!;
 
-            final collapsedHeroBottom = collapsedButtonsTop + 66 + 20;
+            final collapsedHeroBottom = collapsedButtonsTop + kProfileActionRowReserve + 20;
             final expandedHeroBottom = expandedAvatarTop + avatarHeight + 18;
             final heroHeight = lerpDouble(
               collapsedHeroBottom,
@@ -2632,7 +2663,7 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
             _snap
               ..dockAt = kProfileScrollCollapse // магнит: аватар целиком в острове
               ..headerBottom = safeTop;
-            final roomCoverH = collapsedButtonsTop + 66;
+            final roomCoverH = collapsedButtonsTop + kProfileActionRowReserve;
             final roomFrame = vm == null
                 ? null
                 : frameById(vm.settings.frameId);
@@ -2646,15 +2677,20 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
                 // more live in floating islands so the cover/photo shows through.
                 flexibleSpace: const SizedBox.shrink(),
                 automaticallyImplyLeading: false,
-                leadingWidth: 64,
+                leadingWidth: 16 + kTopIslandHeight,
                 leading: Opacity(
                   opacity: (1.0 - _pullExpand * 2.0).clamp(0.0, 1.0),
                   child: Padding(
-                    padding: const EdgeInsets.only(left: 8, top: 4, bottom: 4),
+                    padding: EdgeInsets.only(
+                      left: 8,
+                      top: 4 + kTopIslandInset,
+                      bottom: 4 + kTopIslandInset,
+                    ),
                     child: _bridgeIsland(
+                      heroTag: 'top.leading',
                       child: SizedBox(
-                        width: 48,
-                        height: 48,
+                        width: kTopIslandHeight,
+                        height: kTopIslandHeight,
                         child: PressFeedback(child: IconButton(
                           padding: EdgeInsets.zero,
                           tooltip: MaterialLocalizations.of(
@@ -2671,11 +2707,14 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
                   Opacity(
                     opacity: (1.0 - _pullExpand * 2.0).clamp(0.0, 1.0),
                     child: Padding(
-                      padding: const EdgeInsets.only(top: 4, bottom: 4),
+                      padding: EdgeInsets.only(
+                        top: 4 + kTopIslandInset,
+                        bottom: 4 + kTopIslandInset,
+                      ),
                       child: _bridgeIsland(
                         child: SizedBox(
-                          width: 48,
-                          height: 48,
+                          width: kTopIslandHeight,
+                          height: kTopIslandHeight,
                           child: PressFeedback(child: IconButton(
                             padding: EdgeInsets.zero,
                             tooltip: _roomText(
@@ -2697,15 +2736,16 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
                   Opacity(
                     opacity: (1.0 - _pullExpand * 2.0).clamp(0.0, 1.0),
                     child: Padding(
-                      padding: const EdgeInsets.only(
+                      padding: EdgeInsets.only(
                         right: 8,
-                        top: 4,
-                        bottom: 4,
+                        top: 4 + kTopIslandInset,
+                        bottom: 4 + kTopIslandInset,
                       ),
                       child: _bridgeIsland(
+                        heroTag: 'top.trailing',
                         child: SizedBox(
-                          width: 48,
-                          height: 48,
+                          width: kTopIslandHeight,
+                          height: kTopIslandHeight,
                           child: PressFeedback(child: IconButton(
                             padding: EdgeInsets.zero,
                             tooltip: _roomText(context, ru: 'Меню', en: 'Menu'),
@@ -2782,7 +2822,7 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
                                       top: 0,
                                       left: 0,
                                       right: 0,
-                                      height: collapsedButtonsTop + 66,
+                                      height: collapsedButtonsTop + kProfileActionRowReserve,
                                       child: ProfileCoverParallax(driver: _hero, child: IgnorePointer(
                                         child: Opacity(
                                           opacity: (1.0 - _pullExpand * 2.0)
@@ -3080,9 +3120,10 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
                                     // before, now animating with the hero. Tighter
                                     // horizontal padding (12) + gap (8) so four
                                     // chips fit a row without overflow.
-                                    left: 12,
-                                    right: 12,
-                                    child: ProfileFadeUnderHeader(driver: _hero, restTop: collapsedButtonsTop, line: safeTop - kToolbarHeight + 52, child: Row(
+                                    // 04.12.2026: чуть уже — поле шире.
+                                    left: kPeerProfileActionInset,
+                                    right: kPeerProfileActionInset,
+                                    child: ProfileFadeUnderHeader(driver: _hero, restTop: collapsedButtonsTop, line: safeTop - kToolbarHeight + 4 + kTopIslandInset + kTopIslandHeight, child: Row(
                                       children: [
                                         Expanded(
                                           child: _ActionChip(
@@ -3092,9 +3133,21 @@ class _RoomDetailsScreenState extends State<RoomDetailsScreen>
                                               ru: 'Чат',
                                               en: 'Chat',
                                             ),
-                                            onTap: () => Navigator.of(
-                                              context,
-                                            ).pop(false),
+                                            onTap: () {
+                                              final chatRoute =
+                                                  widget.chatRouteBuilder;
+                                              if (chatRoute != null) {
+                                                Navigator.of(context)
+                                                    .pushReplacement(
+                                                  SecretlyPageRoute(
+                                                    builder: (_) =>
+                                                        chatRoute(),
+                                                  ),
+                                                );
+                                                return;
+                                              }
+                                              Navigator.of(context).pop(false);
+                                            },
                                           ),
                                         ),
                                         const SizedBox(width: 8),
@@ -3463,7 +3516,7 @@ _RoomTabs(
                           // padding.top уже только статус-бар (у собеседника
                           // это тело, отсюда «− шапка»). С вычитанием плашка
                           // островка уходила за верх экрана.
-                          top: MediaQuery.paddingOf(context).top + (kToolbarHeight - 48) / 2,
+                          top: MediaQuery.paddingOf(context).top + (kToolbarHeight - kTopIslandHeight) / 2,
                           left: kProfileMiniIslandLeft,
                           right: 112,
                           child: Align(
@@ -5048,10 +5101,10 @@ class _RoomInviteLinksScreenState extends State<RoomInviteLinksScreen> {
   Color _inviteDropdownFieldFill(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final tint = cs.primary.withValues(
-      alpha: theme.brightness == Brightness.dark ? 0.10 : 0.04,
-    );
-    return Color.alphaBlend(tint, cs.surfaceContainerHigh);
+    // Нейтральный серый, без оттенка акцента (29.11.2026).
+    final shade = (theme.brightness == Brightness.dark ? Colors.white : Colors.black)
+        .withValues(alpha: theme.brightness == Brightness.dark ? 0.075 : 0.045);
+    return Color.alphaBlend(shade, cs.surface);
   }
 
   InputDecoration _inviteDropdownDecoration(
@@ -6802,18 +6855,19 @@ class _ActionChip extends StatelessWidget {
     // Horizontal padding kept at 8 so four chips fit a row without overflow;
     // other metrics (radius 18, icon 22, w600) match contacts. iconColor /
     // labelColor stay overridable so the Leave chip keeps its error tint.
-    return PressFeedback(child: FrostedHeaderIsland(
-      radius: 18,
+    // 04.12.2026: «вздутый» остров, на 4 pt ниже (puffy_island.dart).
+    return PressFeedback(child: ProfileActionIsland(
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(18),
         child: InkWell(
-          borderRadius: BorderRadius.circular(18),
+          customBorder: profileActionShape,
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+            padding: EdgeInsets.symmetric(vertical: kProfileActionVPad, horizontal: puffySquareActionsActive ? 4 : 8),
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              // Квадратная кнопка — значок с подписью посередине.
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Icon(icon, size: 22, color: effectiveIconColor),
                 const SizedBox(height: 3),

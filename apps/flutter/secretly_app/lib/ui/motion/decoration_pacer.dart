@@ -30,6 +30,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
+import '../../perf/perf_switches.dart';
+
 /// Выключатель. `false` — украшения снова просят кадр на каждое обновление.
 const bool kDecorationPacer = true;
 
@@ -121,6 +123,37 @@ abstract final class DecorationActivity {
   }
 }
 
+/// Выключатель покоя содержимого ленты (03.12.2026). `false` — живые
+/// стикеры, эмодзи и видео-кружки снова играют без остановки.
+const bool kContentRest = true;
+
+/// Содержимое ленты в покое замирает вместе с украшениями (03.12.2026).
+///
+/// 🔴 ЗАМЕР (Xiaomi 23116PN5BC, сборка 847). Чат в покое без живого
+/// содержимого: отрисовка 0 %, видеочип спит. Тот же чат, когда на экране
+/// видео-кружок без звука или живой стикер: приложение 60–98 % ядра,
+/// отрисовка 28–43 %, видеочип 70–80 % — каждый кадр кружка или стикера
+/// заново рисует всё стекло экрана. Через [DecorationActivity.restAfter] без
+/// касаний анимация останавливается на текущем кадре, первое касание
+/// продолжает с того же места. Только телефон: на ПК
+/// [DecorationActivity.resting] не включается.
+class RestingContent extends StatelessWidget {
+  const RestingContent({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!kContentRest) return child;
+    return ValueListenableBuilder<bool>(
+      valueListenable: DecorationActivity.resting,
+      child: child,
+      builder: (context, resting, child) =>
+          TickerMode(enabled: !resting, child: child!),
+    );
+  }
+}
+
 /// Вернулись в приложение — украшения снова живые.
 class _ResumeObserver with WidgetsBindingObserver {
   @override
@@ -200,8 +233,9 @@ abstract final class DecorationPacer {
     required int frameUs,
     required int periodUs,
     bool calm = false,
+    int every = 1,
   }) {
-    final k = stepFor(periodUs) * (calm ? 2 : 1);
+    final k = stepFor(periodUs) * (calm ? 2 : 1) * (every < 1 ? 1 : every);
     final i = (frameUs / periodUs).round();
     final j = (i ~/ k + 1) * k;
     final us = ((j - i) * periodUs - periodUs * 0.6).round();
@@ -209,11 +243,12 @@ abstract final class DecorationPacer {
   }
 
   /// Пауза до заказа кадра — по сетке, от кадра, который идёт сейчас.
-  static Duration gap({bool calm = false}) => delayFor(
+  static Duration gap({bool calm = false, int every = 1}) => delayFor(
     frameUs: SchedulerBinding.instance.currentSystemFrameTimeStamp
         .inMicroseconds,
     periodUs: _periodUs,
     calm: calm,
+    every: every,
   );
 
   @visibleForTesting
@@ -258,6 +293,20 @@ class PacedTicker extends Ticker {
 
   /// Украшение: без касаний реже, потом замирает ([DecorationActivity]).
   final bool restsWhenIdle;
+
+  /// Частота самой анимации (кадров в секунду), если она известна: Lottie
+  /// с 30 к/с за секунду показывает ровно 30 разных кадров, и заказывать
+  /// экран 60 раз — половина кадров впустую (ТЗ PERF Э3а, 05.12.2026).
+  /// Только делители 60 (30, 20, 15, 12, 10…): тогда шаг ложится на ту же
+  /// сетку обновлений и ни один кадр анимации не пропадает. Иначе — 60.
+  int contentFps = 0;
+
+  /// Во сколько раз реже 60 к/с просить кадр.
+  int get every {
+    final f = contentFps;
+    if (!perfContentFps || f <= 0 || f >= 60 || 60 % f != 0) return 1;
+    return 60 ~/ f;
+  }
 
   final _SleepShift _shift;
   bool _waiting = false;
@@ -366,19 +415,28 @@ abstract final class _RestingDecorations {
 abstract final class _PacerClock {
   static final Set<PacedTicker> _waiting = <PacedTicker>{};
   static Timer? _timer;
-  static bool _calmTimer = false;
+
+  /// Шаг текущего таймера в долях 60 к/с: 1 — 60, 2 — 30 (украшения без
+  /// касаний, Lottie 30 к/с), 5 — 12 («Pixel»).
+  static int _every = 1;
+
+  static int _everyOf(PacedTicker t) {
+    final calm = t.restsWhenIdle && DecorationActivity.calm ? 2 : 1;
+    final own = t.every;
+    return own > calm ? own : calm;
+  }
 
   static void wait(PacedTicker t) {
     _waiting.add(t);
-    final calm = t.restsWhenIdle && DecorationActivity.calm;
+    final every = _everyOf(t);
     if (_timer == null) {
-      _calmTimer = calm;
-      _timer = Timer(DecorationPacer.gap(calm: calm), _fire);
-    } else if (_calmTimer && !calm) {
-      // Есть и содержимое на 60 — украшения идут с ним, отдельных кадров нет.
+      _every = every;
+      _timer = Timer(DecorationPacer.gap(every: every), _fire);
+    } else if (every < _every) {
+      // Есть кто-то чаще — остальные идут с ним, отдельных кадров нет.
       _timer!.cancel();
-      _calmTimer = false;
-      _timer = Timer(DecorationPacer.gap(), _fire);
+      _every = every;
+      _timer = Timer(DecorationPacer.gap(every: every), _fire);
     }
   }
 
@@ -409,6 +467,10 @@ mixin PacedTickerProviderStateMixin<T extends StatefulWidget> on State<T>
     implements TickerProvider {
   PacedTicker? _pacedTicker;
   ValueListenable<TickerModeData>? _pacedTickerMode;
+
+  /// Тикер этого виджета — чтобы сказать ему частоту анимации
+  /// ([PacedTicker.contentFps]).
+  PacedTicker? get pacedTicker => _pacedTicker;
 
   /// Украшение, а не содержимое: без касаний замирает ([DecorationActivity]).
   bool get restsWhenIdle => false;

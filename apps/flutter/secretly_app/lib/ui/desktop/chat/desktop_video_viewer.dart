@@ -11,15 +11,19 @@ import '../../../l10n/app_localizations.dart';
 import 'dart:async';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:path/path.dart' as p;
 import 'package:video_player/video_player.dart';
 
 import '../design/tokens.dart';
 import '../primitives/motion_widgets.dart';
+import '../primitives/desktop_snackbar.dart' show desktopErrorText;
+import 'attachment_risk_dialog.dart' show mayOpenReceivedFile;
+import 'attachment_save.dart';
+import 'desktop_media_handoff.dart';
 import 'desktop_media_window.dart';
 
 class DesktopVideoViewer extends StatefulWidget {
@@ -29,6 +33,9 @@ class DesktopVideoViewer extends StatefulWidget {
     this.authorName = '',
     this.timeLabel = '',
     this.filename,
+    this.mime,
+    this.blobId,
+    this.onForward,
   });
 
   final File file;
@@ -36,12 +43,23 @@ class DesktopVideoViewer extends StatefulWidget {
   final String timeLabel;
   final String? filename;
 
+  /// Тип и идентификатор вложения — для имени по умолчанию, если настоящего
+  /// имени нет.
+  final String? mime;
+  final String? blobId;
+
+  /// «Переслать» — общий выбор переписки хозяина окна; `null` — кнопки нет.
+  final VoidCallback? onForward;
+
   static Future<void> show({
     required BuildContext context,
     required File file,
     String authorName = '',
     String timeLabel = '',
     String? filename,
+    String? mime,
+    String? blobId,
+    VoidCallback? onForward,
   }) async {
     // Сперва — своё окно ОС, как у Telegram (05.10.2026).
     final inWindow = await DesktopMediaWindow.open(
@@ -52,6 +70,9 @@ class DesktopVideoViewer extends StatefulWidget {
         authorName: authorName,
         timeLabel: timeLabel,
         filename: filename,
+        mime: mime,
+        blobId: blobId,
+        onForward: onForward,
       ),
     );
     if (inWindow || !context.mounted) return;
@@ -68,6 +89,9 @@ class DesktopVideoViewer extends StatefulWidget {
         authorName: authorName,
         timeLabel: timeLabel,
         filename: filename,
+        mime: mime,
+        blobId: blobId,
+        onForward: onForward,
       ),
       transitionBuilder: (ctx, a, b, child) =>
           DZoomFromPoint(animation: a, origin: origin, child: child),
@@ -161,6 +185,18 @@ class _DesktopVideoViewerState extends State<DesktopVideoViewer> {
       DesktopViewerScope.close(context);
       return KeyEventResult.handled;
     }
+    // ⌘C / Ctrl+C — ролик в буфер файлом, ⌘S / Ctrl+S — «Сохранить как…»
+    // (02.12.2026).
+    switch (desktopViewerShortcut(e)) {
+      case DesktopViewerShortcut.copy:
+        unawaited(_copy());
+        return KeyEventResult.handled;
+      case DesktopViewerShortcut.save:
+        unawaited(_save());
+        return KeyEventResult.handled;
+      case null:
+        break;
+    }
     if (k == LogicalKeyboardKey.space) {
       _togglePlay();
       return KeyEventResult.handled;
@@ -188,27 +224,118 @@ class _DesktopVideoViewerState extends State<DesktopVideoViewer> {
     return KeyEventResult.ignored;
   }
 
-  Future<void> _save() async {
-    try {
-      final name = widget.filename?.trim().isNotEmpty == true
-          ? widget.filename!.trim()
-          : 'video-${widget.file.path.split(Platform.pathSeparator).last}';
-      final dest = await FilePicker.platform.saveFile(fileName: name);
-      if (dest == null) return;
-      await widget.file.copy(dest);
-    } catch (_) {}
+  /// Настоящее имя ролика; придуманное — только если имени нет вовсе.
+  String get _name => suggestedAttachmentFileName(
+    fileName: widget.filename,
+    mime: widget.mime ?? 'video/mp4',
+    blobId: widget.blobId ?? p.basenameWithoutExtension(widget.file.path),
+  );
+
+  String? _toast;
+  Timer? _toastTimer;
+
+  void _showToast(String message) {
+    if (!mounted) return;
+    setState(() => _toast = message);
+    _toastTimer?.cancel();
+    _toastTimer = Timer(const Duration(milliseconds: 1600), () {
+      if (mounted) setState(() => _toast = null);
+    });
   }
 
+  /// «Сохранить как…» — общая `saveAttachmentAs`, как у снимка и в ленте.
+  Future<void> _save() async {
+    final l10n = AppLocalizations.of(context)!;
+    final outcome = await saveAttachmentAs(
+      file: widget.file,
+      suggestedName: _name,
+      dialogTitle: l10n.desktopChatsSaveAttachment,
+    );
+    switch (outcome.result) {
+      case AttachmentSaveResult.saved:
+        _showToast(l10n.desktopPhotoSaved);
+      case AttachmentSaveResult.unavailable:
+        _showToast(l10n.desktopChatsFileUnavailable);
+      case AttachmentSaveResult.failed:
+        _showToast(l10n.desktopChatsSaveFailed('${outcome.error}'));
+      case AttachmentSaveResult.cancelled:
+        break;
+    }
+  }
+
+  /// Ролик в буфер обмена ФАЙЛОМ — вставка в Finder или Проводник.
+  Future<void> _copy() async {
+    final l10n = AppLocalizations.of(context)!;
+    var ok = false;
+    try {
+      final out = await exportAttachmentsForHandOff([
+        (file: widget.file, name: _name),
+      ]);
+      ok = await DesktopMediaClipboard.copyFiles(out);
+    } catch (_) {
+      ok = false;
+    }
+    _showToast(ok ? l10n.desktopFilesCopied(1) : l10n.desktopCopyMediaFailed);
+  }
+
+  /// 🔴 «Показать в Finder» ВЫДЕЛЯЕТ ФАЙЛ (02.12.2026). Раньше открывалась
+  /// папка нашего кэша с файлом `<идентификатор>.bin`; теперь — копия в
+  /// «Загрузки/Secretly» под настоящим именем, как у файла в ленте.
   Future<void> _reveal() async {
     try {
-      final dir = widget.file.parent.path;
-      await launchUrl(Uri.file(dir), mode: LaunchMode.externalApplication);
-    } catch (_) {}
+      final copy = await exportAttachmentToDownloads(widget.file, _name);
+      await revealInFileManager(copy.path);
+    } catch (e) {
+      if (!mounted) return;
+      _showToast(
+        AppLocalizations.of(context)!.desktopPhotoRevealFailed(
+          desktopErrorText(e),
+        ),
+      );
+    }
+  }
+
+  /// «Открыть в программе» — временной копией под настоящим именем, с
+  /// предупреждением об опасном файле, как у документа из ленты.
+  Future<void> _openExternally() async {
+    final l10n = AppLocalizations.of(context)!;
+    try {
+      final allowed = await mayOpenReceivedFile(
+        context,
+        file: widget.file,
+        fileName: widget.filename,
+        mime: widget.mime,
+        blobId: widget.blobId ?? '',
+      );
+      if (!allowed || !mounted) return;
+      if (_ctl.value.isPlaying) await _ctl.pause();
+      final opening = await attachmentOpenCopy(
+        file: widget.file,
+        suggestedName: _name,
+        blobId: widget.blobId ?? p.basenameWithoutExtension(widget.file.path),
+      );
+      final ok = await launchUrl(
+        Uri.file(opening.path),
+        mode: LaunchMode.externalApplication,
+      );
+      if (!ok) _showToast(l10n.desktopChatsOpenFailed);
+    } catch (e) {
+      _showToast(l10n.desktopChatsOpenFailedShort(desktopErrorText(e)));
+    }
+  }
+
+  /// «Переслать»: просмотр закрывается, выбор переписки — в главном окне.
+  void _forward() {
+    final forward = widget.onForward;
+    if (forward == null) return;
+    DesktopViewerScope.close(context);
+    forward();
   }
 
   @override
   void dispose() {
     _hideTimer?.cancel();
+    _toastTimer?.cancel();
     _ctl.removeListener(_onTick);
     _ctl.dispose();
     _focus.dispose();
@@ -239,6 +366,34 @@ class _DesktopVideoViewerState extends State<DesktopVideoViewer> {
             Center(child: _videoArea()),
             _header(),
             _bottomBar(),
+            if (_toast != null)
+              Positioned(
+                bottom: 90,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.78),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        _toast!,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontFamily: DType.family,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -331,8 +486,32 @@ class _DesktopVideoViewerState extends State<DesktopVideoViewer> {
                   ],
                 ),
               ),
-              _GlyphButton(icon: FluentIcons.save_24_regular, tooltip: l10n.saveAction, onTap: _save),
-              _GlyphButton(icon: FluentIcons.folder_24_regular, tooltip: l10n.desktopGalleryRevealFinder, onTap: _reveal),
+              if (widget.onForward != null)
+                _GlyphButton(
+                  key: const ValueKey('video-viewer-forward'),
+                  icon: FluentIcons.share_24_regular,
+                  tooltip: l10n.chatMenuForward,
+                  onTap: _forward,
+                ),
+              _GlyphButton(
+                icon: FluentIcons.save_24_regular,
+                tooltip:
+                    '${l10n.desktopViewerSaveAs} (${desktopShortcutLabel('S')})',
+                onTap: _save,
+              ),
+              _GlyphButton(
+                key: const ValueKey('video-viewer-open-external'),
+                icon: FluentIcons.open_24_regular,
+                tooltip: l10n.desktopViewerOpenExternally,
+                onTap: _openExternally,
+              ),
+              _GlyphButton(
+                icon: FluentIcons.folder_24_regular,
+                tooltip: Platform.isWindows
+                    ? l10n.desktopGalleryRevealExplorer
+                    : l10n.desktopGalleryRevealFinder,
+                onTap: _reveal,
+              ),
               _GlyphButton(
                   icon: FluentIcons.dismiss_24_regular,
                   tooltip: l10n.desktopViewerCloseEsc,
@@ -435,8 +614,12 @@ class _DesktopVideoViewerState extends State<DesktopVideoViewer> {
 }
 
 class _GlyphButton extends StatelessWidget {
-  const _GlyphButton(
-      {required this.icon, required this.tooltip, required this.onTap});
+  const _GlyphButton({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+  });
   final IconData icon;
   final String tooltip;
   final VoidCallback onTap;

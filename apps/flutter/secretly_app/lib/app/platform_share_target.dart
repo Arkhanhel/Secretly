@@ -3,6 +3,7 @@
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import '../attachments/attachment_naming.dart';
 
@@ -35,10 +36,15 @@ class PlatformSharePayload {
   const PlatformSharePayload({
     this.files = const <PlatformSharedFile>[],
     this.text,
+    this.failedCount = 0,
   });
 
   final List<PlatformSharedFile> files;
   final String? text;
+
+  /// Сколько присланных файлов система не дала скопировать (аудит
+  /// 27.11.2026, п. 13). Раньше они выпадали молча.
+  final int failedCount;
 
   bool get isEmpty => files.isEmpty && (text ?? '').trim().isEmpty;
 
@@ -100,7 +106,7 @@ class PlatformShareTarget {
     return _channel
         .receiveBroadcastStream()
         .map(_decodePayload)
-        .where((payload) => !payload.isEmpty);
+        .where((payload) => !payload.isEmpty || payload.failedCount > 0);
   }
 
   static PlatformSharePayload _decodePayload(Object? raw) {
@@ -124,11 +130,16 @@ class PlatformShareTarget {
       }
     }
     final text = (map['text'] as String?)?.trim();
+    final failed = map['failed'];
     return PlatformSharePayload(
       files: List<PlatformSharedFile>.unmodifiable(files),
       text: text == null || text.isEmpty ? null : text,
+      failedCount: failed is int && failed > 0 ? failed : 0,
     );
   }
+
+  @visibleForTesting
+  static PlatformSharePayload decodeForTest(Object? raw) => _decodePayload(raw);
 }
 
 String? _guessMime(String pathOrName) =>

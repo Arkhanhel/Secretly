@@ -3934,6 +3934,28 @@ class RelayClient {
           // Same horizon for the rescue ledger: a seq the cursor has passed can
           // never come back through this path, so remembering it is pure growth.
           _handshakeRescuedSeqs.removeWhere((s) => s < _nextSeq);
+          _httpKnownAbsentSeqs.removeWhere((s) => s < _nextSeq);
+          // ТЗ звонков п. 2.5: дыру, которой нет в полном ответе HTTP,
+          // перешагиваем сразу — без «800 мс + WS + HTTP».
+          if (_reorderBuffer.isNotEmpty &&
+              _httpKnownAbsentSeqs.contains(_nextSeq) &&
+              fastGapSkipEnabled?.call() == true) {
+            final minBuf = _reorderBuffer.keys.reduce(min);
+            final from = _nextSeq;
+            while (_nextSeq < minBuf && _httpKnownAbsentSeqs.remove(_nextSeq)) {
+              _nextSeq++;
+            }
+            if (_nextSeq > from) {
+              DiagLog.event('inbox', 'gap_skipped', {
+                'from': from,
+                'to': _nextSeq,
+                'src': 'http_known_absent',
+              });
+              await saveNextSeq(_nextSeq);
+              _lastGapSeqRequested = null;
+              continue;
+            }
+          }
           if (_reorderBuffer.isNotEmpty) {
             final minBufferedSeq = _reorderBuffer.keys.reduce(min);
             // DIAG (offline-drain): the cursor slot is empty but the buffer
@@ -3949,7 +3971,12 @@ class RelayClient {
               // The reorder buffer holds messages whose seq is ABOVE the cursor,
               // but `_nextSeq` itself is missing. First we gap-fetch the hole
               // over the realtime WS and wait.
-              if (_lastGapSeqRequested == _nextSeq) {
+              //
+              // ПК (01.12.2026): сразу полный ответ HTTP, без «800 мс + WS».
+              // Он один называет ВСЕ дыры ящика ([_httpKnownAbsentSeqs]), и
+              // дальше они перешагиваются без сети; ожидание через сокет на
+              // каждой дыре и было «2–4 письма в секунду».
+              if (_lastGapSeqRequested == _nextSeq || desktopCatchUp) {
                 // DEEP-SLEEP LOSS FIX (2026-07-14): the WS gap-fetch already ran
                 // for this exact seq and it is STILL missing. The OLD code
                 // concluded "the seq no longer exists" and SKIPPED it
@@ -4093,6 +4120,7 @@ class RelayClient {
             _nextSeq = seq + 1;
             await _saveNextSeqThrottled(_nextSeq);
             _lastGapSeqRequested = null;
+            _reportCatchUp();
             continue;
           }
         }
@@ -4110,11 +4138,13 @@ class RelayClient {
         _nextSeq = seq + 1;
         await _saveNextSeqThrottled(_nextSeq);
         _lastGapSeqRequested = null;
+        _reportCatchUp();
       }
     } finally {
       // Отложенный курсор дописывается ПЕРВЫМ делом: дальше идут уведомления
       // экрану и диагностика, а до них слив может не дойти при исключении.
       await _flushPendingCursorSave();
+      _reportCatchUp(force: true);
       // Only release the lock if a watchdog hasn't already handed it to a newer
       // drain (generation guard) — prevents a resumed stranded drain from
       // clearing a healthy successor's lock.
@@ -4240,6 +4270,22 @@ class RelayClient {
       DiagLog.event('inbox', 'ack_ws', {'seq': seq});
       ch.sink.add(ClientMsg.ack(deviceId: deviceId, seq: seq, msgId: msgId));
       return;
+    }
+    if (desktopCatchUp) {
+      // ПК: разбор не ждёт HTTP-подтверждения каждого письма — отложить и
+      // отправить пачкой после прохода (см. [desktopCatchUp]).
+      try {
+        await db.pendingAckUpsert(
+          msgId: msgId,
+          seq: seq,
+          nowMs: DateTime.now().millisecondsSinceEpoch,
+        );
+        DiagLog.event('inbox', 'ack_parked', {'seq': seq});
+        _scheduleParkedAckFlush();
+        return;
+      } catch (_) {
+        // Отложить не удалось — подтвердить сразу, как раньше.
+      }
     }
     final ok = await _ackOverHttp(seq: seq, msgId: msgId);
     // DIAG (offline-drain): HTTP ack outcome. ok=false means the relay did not
@@ -4394,10 +4440,27 @@ class RelayClient {
     // дверь значит продлевать блокировку выборки, из-за которой стоит звонок.
     if (_isRateLimited) return;
     _drainPendingAcksInFlight = true;
+    var moreParked = false;
     try {
       final rows = await db.pendingAckList(limit: 500);
       if (rows.isEmpty) return;
       var recovered = 0;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final batch = <(int, String)>[];
+      Future<int> flushBatch() async {
+        final take = List<(int, String)>.of(batch);
+        batch.clear();
+        final ok = await Future.wait(
+          take.map((e) => _ackOverHttp(seq: e.$1, msgId: e.$2)),
+        );
+        var n = 0;
+        for (var i = 0; i < take.length; i++) {
+          if (!ok[i]) continue;
+          await db.pendingAckDelete(take[i].$2);
+          n++;
+        }
+        return n;
+      }
       for (final row in rows) {
         final mId = (row['msg_id'] as String?)?.trim() ?? '';
         final s = (row['seq'] as num?)?.toInt() ?? -1;
@@ -4407,20 +4470,51 @@ class RelayClient {
           }
           continue;
         }
+        // 🔴 Аудит 27.11.2026, п. 34: пауза проверялась один раз до цикла, и
+        // после 429 на первом ACK уходили ещё до 499 запросов — каждый
+        // продлевал закрытый бакет IP (ящик, сигналы звонка). Остальные
+        // остаются в очереди до следующего прохода (переподключение, насос).
+        if (_isRateLimited) break;
+        // ПК: при живом сокете свежее подтверждение почти наверняка дошло по
+        // нему — не дублировать по HTTP; если relay его всё же держит, оно
+        // постареет и уйдёт следующим проходом, а если нет — снимется по
+        // ответу `/v1/pending` (см. [_pruneParkedAcksBelow]).
+        if (desktopCatchUp && _wsReady) {
+          final at = (row['created_at_ms'] as num?)?.toInt() ?? 0;
+          if (nowMs - at < _parkedAckWsGraceMs) continue;
+        }
+        if (desktopCatchUp) {
+          // ПК: по несколько запросов сразу — порядок подтверждений relay не
+          // важен (каждое удаляет свой номер).
+          batch.add((s, mId));
+          if (batch.length >= _parkedAckConcurrency) {
+            recovered += await flushBatch();
+          }
+          continue;
+        }
         if (await _ackOverHttp(seq: s, msgId: mId)) {
           await db.pendingAckDelete(mId);
           recovered++;
         }
       }
+      if (batch.isNotEmpty && !_isRateLimited) recovered += await flushBatch();
       if (recovered > 0) {
         DiagLog.event('relay', 'pending_acks_drained', {'count': recovered});
+      }
+      // ПК: пока шёл проход, разбор мог отложить новые — следующий заход.
+      if (desktopCatchUp && recovered > 0 && !_isRateLimited && !_wsReady) {
+        moreParked = true;
       }
     } catch (_) {
       // best-effort
     } finally {
       _drainPendingAcksInFlight = false;
     }
+    if (moreParked) _scheduleParkedAckFlush();
   }
+
+  static const int _parkedAckConcurrency = 6;
+  static const int _parkedAckWsGraceMs = 20000;
 
   Future<SimpleKeyPair> _loadIdentityKeyPair() async {
     final cached = _identityKeyPair;
@@ -4489,6 +4583,8 @@ class RelayClient {
   }
 
   Future<void> close() async {
+    _outboxRateLimitTimer?.cancel();
+    _outboxRateLimitTimer = null;
     await disconnect();
     if (_ownsHttpClient) {
       _http.close();
@@ -4772,6 +4868,8 @@ class RelayClient {
     if (base == null) return false;
 
     final due = await _outgoingScheduler.leaseDue(limit: _outboxBatchLimit);
+    // Аудит 27.11.2026, п. 33: реле сказало «слишком много».
+    var rateLimited = false;
     for (final row in due) {
       final msgId = row['msg_id'] as String;
       try {
@@ -4835,6 +4933,14 @@ class RelayClient {
             errorCode: MessageFailureReason.retryExhausted,
             errorMessageRedacted: 'max relay send attempts reached',
           );
+          continue;
+        }
+
+        // 🔴 Аудит 27.11.2026, п. 33: в паузе лимита строку не трогаем —
+        // попытка не засчитывается, аренда снимается в `finally`, а насос
+        // вернётся к ней, когда пауза кончится (`_scheduleOutboxAfterRateLimit`).
+        if (_isRateLimited) {
+          rateLimited = true;
           continue;
         }
 
@@ -4923,6 +5029,28 @@ class RelayClient {
               'http_status': resp.statusCode,
               'latency_ms': DateTime.now().millisecondsSinceEpoch - startedAtMs,
             });
+          } else if (resp.statusCode == 429) {
+            // 🔴 Аудит 27.11.2026, п. 33: 429 шёл в общую ветку «временная
+            // ошибка» и засчитывал попытку. Шесть отказов подряд (≈25 с
+            // шторма лимита по IP) — и сообщение становилось «не
+            // отправлено». Отказ лимита — не попытка: строка остаётся как
+            // была, насос ждёт паузу (как ACK и выборка ящика).
+            _noteRateLimited('outbox_http');
+            rateLimited = true;
+            await db.messageAttemptLogAppend(
+              correlationId: correlationId,
+              localEventId: localEventId,
+              msgId: msgId,
+              toDeviceId: toDeviceId,
+              startedAtMs: startedAtMs,
+              finishedAtMs: DateTime.now().millisecondsSinceEpoch,
+              attemptIndex: attemptCount,
+              transport: 'http',
+              result: 'rate_limited',
+              errorCode: 'http_429',
+              errorMessageRedacted: 'relay rate limit (HTTP 429)',
+              latencyMs: DateTime.now().millisecondsSinceEpoch - startedAtMs,
+            );
           } else if (resp.statusCode == 400 ||
               resp.statusCode == 401 ||
               resp.statusCode == 403 ||
@@ -5004,7 +5132,30 @@ class RelayClient {
       }
     }
 
+    if (rateLimited) {
+      _scheduleOutboxAfterRateLimit();
+      return false;
+    }
     return due.length >= _outboxBatchLimit;
+  }
+
+  /// Аудит 27.11.2026, п. 33: строки, отложенные из-за лимита, остаются
+  /// «к отправке»; без отдельного будильника они ждали бы следующего повода
+  /// (новое сообщение, переподключение). Один таймер на конец паузы.
+  Timer? _outboxRateLimitTimer;
+  void _scheduleOutboxAfterRateLimit() {
+    if (_outboxRateLimitTimer != null) return;
+    final waitMs = _rateLimitedUntilMs - DateTime.now().millisecondsSinceEpoch;
+    _outboxRateLimitTimer = Timer(
+      Duration(
+        milliseconds:
+            waitMs.clamp(500, _rateLimitBackoffMaxMs) + _rng.nextInt(250),
+      ),
+      () {
+        _outboxRateLimitTimer = null;
+        unawaited(pumpOutbox());
+      },
+    );
   }
 
   /// PR4 (SPRINT2_AUDIT §16, 2026-05-19): the optional [force] flag bypasses
@@ -5021,7 +5172,145 @@ class RelayClient {
   /// `controller.changed` listener can re-render. Mobile callers continue
   /// to pass `force=false` (default), so this is additive — the running
   /// mobile build keeps its exact existing behaviour.
-  Future<void> pumpInbox({bool force = false}) async {
+  /// ТЗ остатка аудита, Т1.5 (остаток; та же доля client2
+  /// `wake_single_flight_share`, ставит контроллер). Два принудительных
+  /// насоса разом (побудка, возврат из фона, вход в чат на ПК) шли каждый
+  /// своим `/v1/pending` с одного места, а `_forceDrainInFlight` снимал
+  /// первый закончившийся — за обоих. Теперь второй присоединяется к идущему
+  /// и ставит ровно один хвостовой проход (не больше двух подряд).
+  bool forceInboxSingleFlight = false;
+
+  /// ТЗ звонков этап 2, п. 2.5 `signal_priority` (30.11.2026).
+  ///
+  /// Ответ HTTP `/v1/pending` — полная картина ящика от `from_seq`: номер на
+  /// relay выдаётся в той же транзакции, что и строка, поэтому номер ВНУТРИ
+  /// диапазона ответа, которого в ответе нет, на relay отсутствует (истёк или
+  /// подтверждён). До правки код перешагивал так только первую дыру у курсора,
+  /// а каждую следующую — через «800 мс + WS + HTTP» (~1,1 с на дыру; прод
+  /// 30.11: шесть дыр перед сигналами звонка). Под флагом такие номера
+  /// запоминаются и перешагиваются сразу. Отложенное письмо, если всё же
+  /// появится, ниже курсора применяется прежним путём (inbox_seen).
+  bool Function()? fastGapSkipEnabled;
+  final Set<int> _httpKnownAbsentSeqs = <int>{};
+
+  /// 🔴 ПК: ДОГРУЗКА ПОСЛЕ ДОЛГОГО ПЕРЕРЫВА (01.12.2026). Включает контроллер
+  /// только на компьютере — телефон ведёт себя как раньше.
+  ///
+  /// Прод 30.11, Mac владельца: ~370 писем разбирались ~80 с (≈5/с). Разбор
+  /// одного письма на стенде — 7–8 мс; время уходило вокруг него:
+  /// - каждое подтверждение через сокет откладывалось в `pending_acks` и раз в
+  ///   ~8 с ПОВТОРЯЛОСЬ отдельным подписанным HTTP-запросом (на relay
+  ///   `ws ack` ≈ `http ack` у всех устройств);
+  /// - пока сокет не готов, разбор ждал HTTP-подтверждения каждого письма.
+  ///
+  /// Под признаком: (1) ответ `/v1/pending` начинается с самого старого
+  /// неподтверждённого письма (relay опускает `from_seq` до MIN), значит всё,
+  /// что ниже, relay уже удалил — такие отложенные подтверждения снимаются
+  /// без сети; (2) без сокета подтверждение не ждётся в цикле разбора, а
+  /// откладывается и уходит пачкой после него. Потерь нет: неподтверждённое
+  /// письмо relay просто предложит снова, и оно пройдёт «уже видено».
+  bool desktopCatchUp = false;
+
+  /// Сколько писем ящика ещё ждут разбора (очередь по порядку номеров). Для
+  /// плашки «Загрузка сообщений» и редких перерисовок экрана ПК во время
+  /// догрузки. Не чаще раза в 250 мс; ноль — сразу.
+  void Function(int remaining)? onCatchUpProgress;
+  int _lastCatchUpReportMs = 0;
+  int _lastCatchUpReported = 0;
+
+  void _reportCatchUp({bool force = false}) {
+    final cb = onCatchUpProgress;
+    if (cb == null) return;
+    final n = _reorderBuffer.length;
+    if (n == _lastCatchUpReported) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force && n != 0 && now - _lastCatchUpReportMs < 250) return;
+    _lastCatchUpReportMs = now;
+    _lastCatchUpReported = n;
+    try {
+      cb(n);
+    } catch (_) {}
+  }
+  Timer? _parkedAckFlushTimer;
+
+  void _scheduleParkedAckFlush() {
+    if (_parkedAckFlushTimer != null) return;
+    _parkedAckFlushTimer = Timer(const Duration(milliseconds: 400), () {
+      _parkedAckFlushTimer = null;
+      unawaited(_drainPendingAcks());
+    });
+  }
+
+  /// Снять отложенные подтверждения, которых relay уже не держит. [returned] —
+  /// номера полного ответа `/v1/pending` от [fromSeq].
+  Future<void> _pruneParkedAcksBelow({
+    required int fromSeq,
+    required Set<int> returned,
+  }) async {
+    final floor = returned.isEmpty ? fromSeq : returned.reduce(min);
+    try {
+      final removed = await db.pendingAckDeleteBelowSeq(floor);
+      if (removed > 0) {
+        DiagLog.event('relay', 'parked_acks_pruned', {
+          'count': removed,
+          'floor': floor,
+        });
+      }
+    } catch (_) {
+      // Не вышло — отложенные уйдут по HTTP, как раньше.
+    }
+  }
+
+  /// Запомнить номера, отсутствующие внутри диапазона ответа HTTP.
+  void _rememberHttpKnownAbsent({
+    required int fromSeq,
+    required Set<int> returned,
+  }) {
+    if (returned.isEmpty) return;
+    final maxSeq = returned.reduce(max);
+    final lo = max(fromSeq, _nextSeq);
+    if (maxSeq - lo > 5000) return; // защита от аномального ответа
+    for (var s = lo; s < maxSeq; s++) {
+      if (!returned.contains(s)) _httpKnownAbsentSeqs.add(s);
+    }
+  }
+  Future<void>? _forceInboxPump;
+  bool _forceInboxAgain = false;
+  // Хвост нужен, только если присоединившийся пришёл ПОСЛЕ того, как запрос
+  // ушёл в сеть: до этого идущий проход и так заберёт всё новое.
+  bool _forceInboxNetworkStarted = false;
+
+  Future<void> pumpInbox({bool force = false}) {
+    if (!force || !forceInboxSingleFlight) {
+      return _pumpInboxOnce(force: force);
+    }
+    final running = _forceInboxPump;
+    if (running != null) {
+      if (_forceInboxNetworkStarted) _forceInboxAgain = true;
+      return running;
+    }
+    final pass = () async {
+      try {
+        var passes = 0;
+        do {
+          _forceInboxAgain = false;
+          _forceInboxNetworkStarted = false;
+          await _pumpInboxOnce(force: true);
+          passes++;
+        } while (_forceInboxAgain && passes < 2);
+      } finally {
+        _forceInboxPump = null;
+        _forceInboxAgain = false;
+        _forceInboxNetworkStarted = false;
+      }
+    }();
+    _forceInboxPump = pass;
+    return pass;
+  }
+
+  Future<void> _pumpInboxOnce({bool force = false}) async {
+    // ПК: отложенные подтверждения — после ответа (см. [desktopCatchUp]).
+    var deferParkedAckDrain = false;
     // WebSocket delivers in realtime; skip HTTP poll when WS is fresh.
     // If the WS has been silent for > _wsStaleThresholdMs the connection is
     // likely half-open (OS killed the TCP silently) — fall through to HTTP so
@@ -5085,7 +5374,13 @@ class RelayClient {
       // them, so the relay cursor never converged and stranded rows were
       // re-offered forever. Drain them on the force-pump cadence too
       // (idempotent; single-flight guarded inside _drainPendingAcks).
-      unawaited(_drainPendingAcks());
+      // ПК (01.12.2026): ПОСЛЕ ответа — сперва снять то, чего relay уже не
+      // держит (см. [desktopCatchUp]), иначе всё отложенное уйдёт повторно.
+      if (desktopCatchUp) {
+        deferParkedAckDrain = true;
+      } else {
+        unawaited(_drainPendingAcks());
+      }
     }
     final base = httpBaseUrl;
     if (base == null) {
@@ -5130,6 +5425,7 @@ class RelayClient {
         message: msg,
       );
       final signedAtMs = DateTime.now().millisecondsSinceEpoch;
+      if (force) _forceInboxNetworkStarted = true;
       final resp = await _http
           .get(
             uri,
@@ -5191,8 +5487,10 @@ class RelayClient {
         });
       }
 
+      final returnedSeqs = <int>{};
       for (final it in items) {
         final seq = (it['seq'] as num).toInt();
+        returnedSeqs.add(seq);
         final msgId = it['msg_id'] as String?;
         final ciphertextB64 = it['ciphertext_b64'] as String?;
         if (msgId == null || ciphertextB64 == null) continue;
@@ -5274,6 +5572,10 @@ class RelayClient {
         );
       }
 
+      if (desktopCatchUp) {
+        await _pruneParkedAcksBelow(fromSeq: fromSeq, returned: returnedSeqs);
+      }
+
       // DELIVERY DEADLOCK FIX (2026-06-19): the HTTP /v1/pending response is the
       // relay's complete view from `from_seq` (the relay MIN-clamps from_seq up
       // to its lowest available seq). So if the lowest seq it actually returned
@@ -5306,6 +5608,9 @@ class RelayClient {
           _lastGapSeqRequested = null;
         }
       }
+      if (fastGapSkipEnabled?.call() == true) {
+        _rememberHttpKnownAbsent(fromSeq: fromSeq, returned: returnedSeqs);
+      }
 
       await _drainReorderBuffer();
     } catch (e) {
@@ -5328,6 +5633,7 @@ class RelayClient {
       // ходить в сеть вечно — то есть ровно тот дефект, что мы чиним, только
       // навсегда. Поэтому в finally, а не в успешной ветке.
       if (force) _forceDrainInFlight = false;
+      if (deferParkedAckDrain) unawaited(_drainPendingAcks());
     }
   }
 }

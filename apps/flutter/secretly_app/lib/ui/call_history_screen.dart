@@ -26,6 +26,7 @@ import 'motion/press_feedback.dart';
 import 'widgets/avatar_initials.dart';
 import 'widgets/frosted_top_bar.dart';
 import 'package:secretly_app/ui/icons/adaptive_icons.dart';
+import 'widgets/coalesced_reload_builder.dart';
 
 class CallHistoryScreen extends StatefulWidget {
   const CallHistoryScreen({
@@ -340,6 +341,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
               l10n: context.l10n,
               isRu: _isRu,
               direction: entry.direction,
+              endReason: entry.endReason,
               isVideo: entry.isVideoLike,
             ),
           ),
@@ -388,6 +390,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
                               l10n: context.l10n,
                               isRu: _isRu,
                               direction: entry.direction,
+                              endReason: entry.endReason,
                               isVideo: entry.isVideoLike,
                             ),
                             style: Theme.of(context).textTheme.bodySmall
@@ -499,6 +502,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
       isRu: _isRu,
       result: entry.result,
       direction: entry.direction,
+      endReason: entry.endReason,
       isVideo: entry.isVideoLike,
       durationMs: entry.durationMs,
     );
@@ -675,15 +679,15 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
     return Scaffold(
       extendBodyBehindAppBar: true,
       appBar: frostedAppBar(title: Text(_screenTitle())),
-      body: StreamBuilder<void>(
-        stream: widget.controller.changed,
-        builder: (context, _) {
-          return FutureBuilder<List<CallJournalEntry>>(
-            future: widget.controller.listCallJournalEntries(
-              convoId: widget.convoId,
-              limit: 200,
-            ),
-            builder: (context, snapshot) {
+      // Т3.2: журнал перечитывается по событиям слитно, а не на каждое.
+      body: CoalescedReloadBuilder<List<CallJournalEntry>>(
+        changes: widget.controller.changed,
+        load: () => widget.controller.listCallJournalEntries(
+          convoId: widget.convoId,
+          limit: 200,
+        ),
+        builder: (context, snapshot) {
+          {
               if (snapshot.connectionState == ConnectionState.waiting &&
                   snapshot.data == null) {
                 return const ShimmerSettingsList(itemCount: 8);
@@ -811,6 +815,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
                                               l10n: context.l10n,
                                               isRu: _isRu,
                                               direction: entry.direction,
+                                              endReason: entry.endReason,
                                               isVideo: entry.isVideoLike,
                                             )
                                           : _displayPeerName(entry),
@@ -898,8 +903,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
               }
 
               return ListView(children: children);
-            },
-          );
+          }
         },
       ),
     );

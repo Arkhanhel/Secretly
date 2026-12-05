@@ -19,7 +19,10 @@
 /// подменяют тесты (`TargetPlatformVariant`).
 library;
 
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/widgets.dart';
 
 /// Выключатель всего «движения как в Telegram». `false` — каждая кривая
@@ -185,6 +188,136 @@ abstract final class MotionDurations {
 
   /// Перестройка списков и вкладок (Telegram iOS — 0,4 с).
   static const Duration list = Duration(milliseconds: 400);
+}
+
+// ── Движение v2: стекло пружинит, содержимое — нет (docs/TZ_MOTION_
+// TELEGRAM_2026-12.md, раздел 3) ──────────────────────────────────────────
+
+/// Выключатель движения v2 (токены стекла, замена значков, нажатие на
+/// стекле, пружинные капсулы). `false` — каждое место ведёт себя как до
+/// 02.12.2026. Откат одной строкой.
+const bool kMotionV2 = true;
+
+/// Движение v2 действует здесь и сейчас: выключатели включены и это
+/// телефон (iPhone, Android). Компьютер — всегда прежнее движение.
+bool get motionV2Active {
+  if (!kMotionV2 || !kTelegramMotion) return false;
+  return defaultTargetPlatform == TargetPlatform.iOS ||
+      defaultTargetPlatform == TargetPlatform.android;
+}
+
+/// Пружина на «языке Apple»: отклик [response] (секунды, период колебания
+/// без демпфирования) и отскок [bounce] (0 — без отскока, 0,25 — лёгкий,
+/// как у стекла iOS 26). Так задаёт пружины SwiftUI и Telegram
+/// (`Spring(duration:bounce:)`); пересчёт при массе 1:
+/// `k = (2π/d)²`, `c = 4π(1 − b)/d`, `ζ = 1 − b`.
+@immutable
+class MotionSpring {
+  const MotionSpring(this.response, this.bounce)
+    : assert(response > 0),
+      assert(bounce >= 0 && bounce < 1);
+
+  final double response;
+  final double bounce;
+
+  /// Соотношение демпфирования ζ.
+  double get dampingRatio => 1 - bounce;
+
+  /// Пружина Flutter (масса 1).
+  SpringDescription get description {
+    final w = 2 * math.pi / response;
+    return SpringDescription(
+      mass: 1,
+      stiffness: w * w,
+      damping: 2 * dampingRatio * w,
+    );
+  }
+
+  /// Сколько пружина идёт от 0 до 1 до покоя (огибающая < 0,1 %).
+  Duration get settle {
+    final w = 2 * math.pi / response;
+    final z = dampingRatio;
+    final seconds = z < 1 ? -math.log(0.001) / (z * w) : 9.2 / w;
+    return Duration(microseconds: (seconds * 1e6).round());
+  }
+
+  /// Пружина как кривая на отрезке [settle] — для мест, где нужен `Curve`
+  /// (`TweenAnimationBuilder`, `AnimatedFoo`). Перелёт сохраняется.
+  Curve get curve => _SpringCurve(this);
+
+  @override
+  String toString() => 'MotionSpring(${response}s, bounce $bounce)';
+}
+
+class _SpringCurve extends Curve {
+  _SpringCurve(this.spring)
+    : _sim = SpringSimulation(spring.description, 0, 1, 0),
+      _seconds = spring.settle.inMicroseconds / 1e6;
+
+  final MotionSpring spring;
+  final SpringSimulation _sim;
+  final double _seconds;
+
+  @override
+  double transformInternal(double t) => _sim.x(t * _seconds);
+}
+
+/// Пружины v2. Имя говорит, ЧТО двигается. Числа — из открытого кода
+/// Telegram (большая часть снята им с UIKit/SwiftUI iOS 26–27).
+///
+/// Потолок отскока для положения — [pop] (перелёт ≈ 6,5 %): больше читается
+/// как «резинка». [glassPress] — исключение, им двигается только масштаб на
+/// 1–4 %.
+abstract final class Springs {
+  /// Доводка содержимого: iOS 26, критическая (отклик 0,267 с).
+  static const MotionSpring content = MotionSpring(0.2667, 0);
+
+  /// Форма стеклянной капсулы, слияние и разделение: 0,416 с, отскок 0,25
+  /// (`NavigationBarGlassAnimation.transition`), перелёт ≈ 2,8 %.
+  static const MotionSpring glassMorph = MotionSpring(0.416, 0.25);
+
+  /// Нижние острова главной и чата (форма, выделение, уход поля вниз):
+  /// отклик стекла 0,416 с, отскок 0,39 — слово владельца 04.12.2026
+  /// («чуть больше, чем сейчас»). Перелёт ≈ 9 % — выше общего потолка
+  /// 6,5 % сознательно.
+  static const MotionSpring island = MotionSpring(0.416, 0.39);
+
+  /// Появление и уход капсулы (`materialize`): без отскока.
+  static const MotionSpring glassMaterialize = MotionSpring(0.416, 0);
+
+  /// «Пульс» капсулы при смене режима — вверх.
+  static const MotionSpring pulseUp = MotionSpring(0.292, 0.5);
+
+  /// «Пульс» — обратно (высота, через 0,113 с).
+  static const MotionSpring pulseDown = MotionSpring(0.416, 0.416);
+
+  /// «Пульс» — обратно по ширине (через 0,142 с).
+  static const MotionSpring pulseDownWidth = MotionSpring(0.416, 0.5);
+
+  /// Подъём капли/линзы под пальцем.
+  static const MotionSpring lensLift = MotionSpring(0.25, 0);
+
+  /// Опускание линзы.
+  static const MotionSpring lensDrop = MotionSpring(0.4, 0);
+
+  /// Отпускание кнопки на стекле — «желе» (нативное стекло iOS, ζ 0,375).
+  /// Только для масштаба в пределах нескольких процентов.
+  static const MotionSpring glassPress = MotionSpring(0.4, 0.625);
+
+  /// Открытие контекстного меню (Telegram: масса 5, жёсткость 900,
+  /// демпфирование 104 → ζ 0,775, отклик 0,468 с).
+  static const MotionSpring menu = MotionSpring(0.468, 0.225);
+
+  /// Раскрытие из ячейки (аватар → профиль).
+  static const MotionSpring expand = MotionSpring(0.44, 0.28);
+
+  /// Значки, бейджи, реакции: `animateSpring` Telegram (ζ 0,656) —
+  /// верхний предел отскока.
+  static const MotionSpring pop = MotionSpring(0.468, 0.344);
+
+  /// Приход значка при замене (`GlyphSwap`): быстро, как 0,2 с у Telegram,
+  /// с лёгким отскоком ≈ 4,6 %.
+  static const MotionSpring glyph = MotionSpring(0.3, 0.3);
 }
 
 /// Человек просил меньше движения (системная настройка «Уменьшить

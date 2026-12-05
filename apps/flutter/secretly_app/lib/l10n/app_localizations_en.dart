@@ -345,6 +345,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get callStatusCalling => 'Calling...';
 
   @override
+  String get callStatusRingingRemote => 'Ringing…';
+
+  @override
   String get callStatusIncoming => 'Incoming...';
 
   @override
@@ -1439,6 +1442,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get callRecordCanceled => 'Call canceled';
+
+  @override
+  String get callRecordNoAnswer => 'No answer';
 
   @override
   String get callRecordOngoing => 'Ongoing call';
@@ -5549,6 +5555,78 @@ class AppLocalizationsEn extends AppLocalizations {
   String get desktopMediaCancelSend => 'Cancel the send';
 
   @override
+  String get desktopMenuRetrySend => 'Retry sending';
+
+  @override
+  String get desktopVoiceNotSent => 'Voice message not sent';
+
+  @override
+  String get desktopContactsGlobalSearch => 'Global search';
+
+  @override
+  String get desktopSettingsNetworkSubtitle => 'Proxy, Tor and backup routes to servers';
+
+  @override
+  String get desktopSettingsNetworkKeywords => 'network, proxy, socks, tor, orbot, vpn, censorship, mirror, offline, connection';
+
+  @override
+  String get desktopNetworkOpen => 'Network settings…';
+
+  @override
+  String get desktopProxyLinkTitle => 'Use this proxy?';
+
+  @override
+  String desktopProxyLinkBody(String host) {
+    return 'When the Secretly servers are unreachable directly, the app will go through $host. The proxy owner cannot read your traffic, but can see that you use Secretly.';
+  }
+
+  @override
+  String get desktopProxyLinkUse => 'Use';
+
+  @override
+  String get desktopCallsFilterMissed => 'Missed';
+
+  @override
+  String desktopChatsMissedCalls(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count missed calls',
+      one: '$count missed call',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopOwnDeviceRemoved => 'This device was disconnected from your account. New messages no longer arrive here. Chats on this device are kept.';
+
+  @override
+  String get desktopThreadMessageGone => 'Message not found — it may have been deleted';
+
+  @override
+  String desktopThreadPinnedOf(int index, int total) {
+    return 'Pinned $index of $total';
+  }
+
+  @override
+  String get desktopSendSpoilerOn => 'Hide with spoiler';
+
+  @override
+  String get desktopSendSpoilerOff => 'Remove spoiler';
+
+  @override
+  String get desktopSendViewOnceOn => 'View once';
+
+  @override
+  String get desktopSendViewOnceOff => 'Regular view';
+
+  @override
+  String get desktopSendCaptionAbove => 'Caption above media';
+
+  @override
+  String get desktopSendCaptionBelow => 'Caption below media';
+
+  @override
   String get desktopMediaSending => 'Sending…';
 
   @override
@@ -5941,6 +6019,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get desktopSyncSyncing => 'Syncing…';
+
+  @override
+  String desktopSyncLoadingMessages(int count) {
+    return 'Loading messages · $count';
+  }
 
   @override
   String get desktopSyncReconnecting => 'Reconnecting…';
@@ -9684,4 +9767,39 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get meToolArrow => 'Arrow';
+
+  @override
+  String get desktopMenuCopyImage => 'Copy image';
+
+  @override
+  String get desktopMenuCopyFile => 'Copy file';
+
+  @override
+  String get desktopImageCopied => 'Image copied';
+
+  @override
+  String desktopFilesCopied(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count files copied',
+      one: 'File copied',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopCopyMediaFailed => 'Could not copy';
+
+  @override
+  String get desktopDropFilesTitle => 'Send without compression';
+
+  @override
+  String get desktopDropFilesHint => 'As files, in original quality';
+
+  @override
+  String get desktopDropQuickTitle => 'Send quickly';
+
+  @override
+  String get desktopDropQuickHint => 'Photos and videos, compressed';
 }

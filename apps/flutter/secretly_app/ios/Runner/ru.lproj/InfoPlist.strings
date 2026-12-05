@@ -5,3 +5,4 @@
 "NSFaceIDUsageDescription" = "Используйте Face ID для разблокировки Secretly и защищённых личных чатов.";
 "NSMicrophoneUsageDescription" = "Используйте микрофон для защищённых голосовых и видеозвонков.";
 "NSLocalNetworkUsageDescription" = "Secretly может использовать локальную сеть для улучшения голосовых и видеозвонков, когда это доступно.";
+"NSSpeechRecognitionUsageDescription" = "Голосовые сообщения превращаются в текст прямо на телефоне. Звук никуда не отправляется.";

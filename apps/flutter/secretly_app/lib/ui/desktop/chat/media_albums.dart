@@ -14,6 +14,9 @@ AlbumShelf? albumShelfOf(MessageData m) {
   final a = m.attachment;
   if (a == null || m.sticker != null || m.callEvent != null) return null;
   if (a.videoNote || a.kind == MessageAttachmentKind.voice) return null;
+  // Одноразовое — всегда отдельной плашкой, в альбом не склеивается (как у
+  // телефона).
+  if (a.viewOnce) return null;
   if (!a.sentAsFile &&
       (a.kind == MessageAttachmentKind.image ||
           a.kind == MessageAttachmentKind.video)) {

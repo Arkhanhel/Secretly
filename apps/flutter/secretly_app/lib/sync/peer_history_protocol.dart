@@ -618,3 +618,25 @@ int? _positiveIntOrNull(Object? raw) {
       : null;
   return (v != null && v > 0) ? v : null;
 }
+
+/// Курсор ответчика истории (аудит 27.11.2026, п. 27): `ms` (как раньше и
+/// как шлёт ПК при «загрузить старее») или `ms:event_id`. `null` — нет
+/// курсора или он не разобран.
+({int ms, String? eventId})? parsePeerHistoryCursor(String? cursor) {
+  final c = cursor?.trim() ?? '';
+  if (c.isEmpty) return null;
+  final colon = c.indexOf(':');
+  if (colon < 0) {
+    final ms = int.tryParse(c);
+    return ms == null ? null : (ms: ms, eventId: null);
+  }
+  final ms = int.tryParse(c.substring(0, colon));
+  if (ms == null) return null;
+  final id = c.substring(colon + 1).trim();
+  return (ms: ms, eventId: id.isEmpty ? null : id);
+}
+
+String formatPeerHistoryCursor(int ms, String? eventId) {
+  final id = eventId?.trim() ?? '';
+  return id.isEmpty ? '$ms' : '$ms:$id';
+}

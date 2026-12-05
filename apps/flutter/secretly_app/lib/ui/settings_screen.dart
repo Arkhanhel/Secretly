@@ -28,6 +28,9 @@ import '../storage/cache_manager.dart';
 import 'motion/app_dialogs.dart';
 import 'motion/press_feedback.dart';
 import 'voice/voice_transcription.dart';
+import 'voice/voice_transcript_polish.dart' show kWhisperLanguages;
+import 'voice/voice_transcription_prefs.dart';
+import '../entitlements/feature_gate.dart';
 import '../cosmetics/cosmetics_catalog_service.dart';
 import '../entitlements/cosmetic_catalog.dart';
 import 'widgets/animated_wallpaper_preview.dart';
@@ -137,6 +140,10 @@ String _settingsLabel(
 /// 01.06.2026), пока пожертвования не идут через покупку Apple. Один ответ на
 /// «Настройки» и меню «Secretly».
 bool get donateEntryAvailable => !Platform.isIOS;
+
+/// Сама страница «Поддержать Secretly» — для ПК, который показывает её
+/// своим окном (01.12.2026). Телефон её не зовёт.
+Widget donateSupportLandingScreen() => const _DonateSupportLandingScreen();
 
 /// Страница «Поддержать Secretly».
 Future<void> openDonateSection(BuildContext context) async {
@@ -1890,7 +1897,11 @@ class _SettingsScreenState extends State<SettingsScreen>
     if (appleSettingsLayoutEnabled) return _buildAppleRoot(context);
     final l10n = context.l10n;
     final cs = Theme.of(context).colorScheme;
-    final topInset = MediaQuery.of(context).padding.top + kToolbarHeight + 12;
+    // v2: острова 44 — содержимое на kTopIslandInset выше, зазор прежний.
+    final topInset = MediaQuery.of(context).padding.top +
+        kToolbarHeight +
+        12 -
+        kTopIslandInset;
     final noDividerTheme = Theme.of(context).copyWith(
       dividerTheme: const DividerThemeData(
         color: Colors.transparent,
@@ -1918,7 +1929,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             SafeArea(
               bottom: false,
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+                padding: EdgeInsets.fromLTRB(8, 4 + kTopIslandInset, 8, 0),
                 child: Row(
                   children: [
                     Expanded(
@@ -1934,8 +1945,8 @@ class _SettingsScreenState extends State<SettingsScreen>
                               ? c.myNickname
                               : l10n.mySecretlyId;
                           return FrostedHeaderIsland(
-                            radius: 24,
-                            height: 48,
+                            radius: kTopIslandRadius,
+                            height: kTopIslandHeight,
                             // Symmetric avatar inset: left gap == top/bottom
                             // gap ((48 - 40) / 2 = 4), same rule as the
                             // in-chat header island.
@@ -1943,18 +1954,22 @@ class _SettingsScreenState extends State<SettingsScreen>
                             child: Material(
                               color: Colors.transparent,
                               child: InkWell(
-                                borderRadius: BorderRadius.circular(24),
+                                borderRadius: BorderRadius.circular(
+                                  kTopIslandRadius,
+                                ),
                                 onTap: () => _openProfile(context, c),
                                 child: Row(
                                   children: [
                                     CircleAvatar(
-                                      radius: 20,
+                                      // Отступ 4 со всех сторон: 40 при 48,
+                                      // 36 при 44 (v2).
+                                      radius: kTopIslandHeight / 2 - 4,
                                       backgroundColor: cs.primaryContainer,
                                       foregroundColor: cs.onPrimaryContainer,
                                       child: ClipOval(
                                         child: SizedBox(
-                                          width: 40,
-                                          height: 40,
+                                          width: kTopIslandHeight - 8,
+                                          height: kTopIslandHeight - 8,
                                           child: avatarPath == null
                                               ? const Icon(
                                                   AppIcons.personSolid,
@@ -1998,8 +2013,8 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const SizedBox(width: 8),
                     FrostedHeaderIsland(
-                      radius: 24,
-                      height: 48,
+                      radius: kTopIslandRadius,
+                      height: kTopIslandHeight,
                       padding: const EdgeInsets.symmetric(horizontal: 2),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -4471,7 +4486,194 @@ class _SettingsScreenState extends State<SettingsScreen>
             onTap: () => pickTranslateLang(isSource: false),
           ),
         ]),
+        // Голосовые в текст (29.11.2026): язык, автоматически, мат,
+        // точность. Только где расшифровка вообще есть.
+        if (kVoiceTranscriptionAvailable)
+          _buildVoiceTranscriptionGroup(
+            context: context,
+            cs: cs,
+            langs: [
+              for (final l in translateLangs)
+                if (kWhisperLanguages.contains(l[0].split(RegExp('[-_]')).first))
+                  l,
+            ],
+            langLabel: translateLangLabel,
+            autoLabel: autoLabel,
+          ),
       ],
+    );
+  }
+
+  Widget _buildVoiceTranscriptionGroup({
+    required BuildContext context,
+    required ColorScheme cs,
+    required List<List<String>> langs,
+    required String Function(String code) langLabel,
+    required String autoLabel,
+  }) {
+    final prefs = VoiceTranscriptionPrefs.instance;
+    unawaited(prefs.load());
+    String t({
+      required String ru,
+      required String en,
+      required String uk,
+      required String es,
+      required String pt,
+      required String fr,
+      required String de,
+    }) =>
+        wave1Text(context,
+            ru: ru, en: en, uk: uk, es: es, pt: pt, ptBr: pt, fr: fr, de: de);
+
+    Future<String?> pick(List<(String, String)> options, String current) =>
+        showModalBottomSheet<String>(
+          sheetAnimationStyle: appSheetAnimationStyle,
+          context: context,
+          showDragHandle: true,
+          isScrollControlled: true,
+          builder: (sheetCtx) => SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(sheetCtx).size.height * 0.7,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final o in options)
+                      ListTile(
+                        title: Text(o.$2),
+                        trailing: current == o.$1
+                            ? Icon(AppIcons.checkCircleSolid, color: cs.primary)
+                            : null,
+                        onTap: () => Navigator.of(sheetCtx).pop(o.$1),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+    return ListenableBuilder(
+      listenable: prefs,
+      builder: (context, _) {
+        final premium = FeatureGate.isUnlocked(
+          widget.controller.entitlementStateNow,
+          GatedFeature.voiceToText,
+        );
+        final autoNames = <VoiceAutoTranscribe, String>{
+          VoiceAutoTranscribe.off: t(ru: 'Выключено', en: 'Off', uk: 'Вимкнено', es: 'Desactivado', pt: 'Desativado', fr: 'Désactivé', de: 'Aus'),
+          VoiceAutoTranscribe.wifi: t(ru: 'Только по Wi-Fi', en: 'Wi-Fi only', uk: 'Лише через Wi-Fi', es: 'Solo con Wi-Fi', pt: 'Só com Wi-Fi', fr: 'Wi-Fi uniquement', de: 'Nur über WLAN'),
+          VoiceAutoTranscribe.always: t(ru: 'Всегда', en: 'Always', uk: 'Завжди', es: 'Siempre', pt: 'Sempre', fr: 'Toujours', de: 'Immer'),
+        };
+        final freeLeft = prefs.freeLeft();
+        return Column(
+          children: [
+            SettingsGroupHeader(t(ru: 'Голосовые в текст', en: 'Voice to text', uk: 'Голосові в текст', es: 'Voz a texto', pt: 'Voz para texto', fr: 'Voix en texte', de: 'Sprache zu Text')),
+            _card([
+              _tile(
+                context: context,
+                iconAsset: _iconLanguage,
+                iconTint: _iconBlue,
+                iconBg: Colors.transparent,
+                iconFg: cs.onSurface,
+                fallbackIcon: AdaptiveIcons.voice_transcribe,
+                title: t(ru: 'Язык голосовых', en: 'Voice message language', uk: 'Мова голосових', es: 'Idioma de los audios', pt: 'Idioma dos áudios', fr: 'Langue des vocaux', de: 'Sprache der Sprachnachrichten'),
+                subtitle: prefs.language == 'auto' ? autoLabel : langLabel(prefs.language),
+                onTap: () async {
+                  final v = await pick([
+                    ('auto', autoLabel),
+                    for (final l in langs) (l[0], '${l[2]}  ${l[1]}'),
+                  ], prefs.language);
+                  if (v != null) await prefs.setLanguage(v);
+                },
+              ),
+              const Divider(height: 1),
+              _tile(
+                context: context,
+                iconAsset: _iconLanguage,
+                iconTint: _iconPurple,
+                iconBg: Colors.transparent,
+                iconFg: cs.onSurface,
+                fallbackIcon: AdaptiveIcons.voice_transcribe,
+                title: t(ru: 'Расшифровывать входящие сами', en: 'Transcribe incoming automatically', uk: 'Розшифровувати вхідні самі', es: 'Transcribir los recibidos automáticamente', pt: 'Transcrever recebidos automaticamente', fr: 'Transcrire les reçus automatiquement', de: 'Eingehende automatisch transkribieren'),
+                subtitle: premium
+                    ? autoNames[prefs.auto]
+                    : t(ru: 'Premium', en: 'Premium', uk: 'Premium', es: 'Premium', pt: 'Premium', fr: 'Premium', de: 'Premium'),
+                onTap: () async {
+                  if (!premium) {
+                    await showPaywall(context, PaywallTrigger.general);
+                    return;
+                  }
+                  final v = await pick([
+                    for (final e in autoNames.entries) (e.key.name, e.value),
+                  ], prefs.auto.name);
+                  if (v == null) return;
+                  await prefs.setAuto(VoiceAutoTranscribe.values.byName(v));
+                },
+              ),
+              const Divider(height: 1),
+              _tile(
+                context: context,
+                iconAsset: _iconPrivacy,
+                iconTint: _iconGreen,
+                iconBg: Colors.transparent,
+                iconFg: cs.onSurface,
+                fallbackIcon: AdaptiveIcons.visibility_off_outlined,
+                title: t(ru: 'Скрывать нецензурные слова', en: 'Hide profanity', uk: 'Приховувати лайку', es: 'Ocultar palabrotas', pt: 'Ocultar palavrões', fr: 'Masquer les grossièretés', de: 'Schimpfwörter ausblenden'),
+                subtitle: t(ru: 'Звёздочками: «б***»', en: 'With asterisks: “f***”', uk: 'Зірочками: «б***»', es: 'Con asteriscos', pt: 'Com asteriscos', fr: 'Avec des astérisques', de: 'Mit Sternchen'),
+                trailing: SecretlySwitch(
+                  value: prefs.hideProfanity,
+                  onChanged: (v) => prefs.setHideProfanity(v),
+                ),
+                onTap: () => prefs.setHideProfanity(!prefs.hideProfanity),
+              ),
+              const Divider(height: 1),
+              _tile(
+                context: context,
+                iconAsset: _iconSystem,
+                iconTint: _iconBlue,
+                iconBg: Colors.transparent,
+                iconFg: cs.onSurface,
+                fallbackIcon: AdaptiveIcons.voice_transcribe,
+                title: t(ru: 'Повышенная точность', en: 'Higher accuracy', uk: 'Підвищена точність', es: 'Mayor precisión', pt: 'Maior precisão', fr: 'Précision accrue', de: 'Höhere Genauigkeit'),
+                subtitle: (Platform.isIOS
+                        ? t(ru: 'На iPhone сначала распознаёт сама система. ', en: 'On iPhone the system recognizer goes first. ', uk: 'На iPhone спершу розпізнає сама система. ', es: 'En iPhone primero reconoce el sistema. ', pt: 'No iPhone, o sistema reconhece primeiro. ', fr: 'Sur iPhone, le système reconnaît d’abord. ', de: 'Auf dem iPhone erkennt zuerst das System. ')
+                        : '') +
+                    (prefs.accurate
+                        ? t(ru: 'Модель 190 МБ, медленнее', en: '190 MB model, slower', uk: 'Модель 190 МБ, повільніше', es: 'Modelo de 190 MB, más lento', pt: 'Modelo de 190 MB, mais lento', fr: 'Modèle de 190 Mo, plus lent', de: '190-MB-Modell, langsamer')
+                        : t(ru: 'Модель 148 МБ, быстрее', en: '148 MB model, faster', uk: 'Модель 148 МБ, швидше', es: 'Modelo de 148 MB, más rápido', pt: 'Modelo de 148 MB, mais rápido', fr: 'Modèle de 148 Mo, plus rapide', de: '148-MB-Modell, schneller')),
+                trailing: SecretlySwitch(
+                  value: prefs.accurate,
+                  onChanged: (v) async {
+                    await prefs.setAccurate(v);
+                    await VoiceTranscriptionService.instance.deleteOtherModels();
+                  },
+                ),
+                onTap: () async {
+                  await prefs.setAccurate(!prefs.accurate);
+                  await VoiceTranscriptionService.instance.deleteOtherModels();
+                },
+              ),
+              if (!premium && kVoiceTxFreePerWeek > 0) ...[
+                const Divider(height: 1),
+                _tile(
+                  context: context,
+                  iconAsset: _iconInfo,
+                  iconTint: _iconPurple,
+                  iconBg: Colors.transparent,
+                  iconFg: cs.onSurface,
+                  fallbackIcon: AdaptiveIcons.info_rounded,
+                  title: t(ru: 'Пробные на этой неделе', en: 'Free tries this week', uk: 'Пробні цього тижня', es: 'Pruebas esta semana', pt: 'Testes nesta semana', fr: 'Essais cette semaine', de: 'Testversuche diese Woche'),
+                  subtitle: '$freeLeft / $kVoiceTxFreePerWeek · Premium — ${t(ru: 'без ограничений', en: 'unlimited', uk: 'без обмежень', es: 'sin límite', pt: 'sem limite', fr: 'illimité', de: 'unbegrenzt')}',
+                  onTap: () => showPaywall(context, PaywallTrigger.general),
+                ),
+              ],
+            ]),
+          ],
+        );
+      },
     );
   }
 

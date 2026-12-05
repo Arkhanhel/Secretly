@@ -754,6 +754,12 @@ abstract class AppLocalizations {
   /// **'Calling...'**
   String get callStatusCalling;
 
+  /// No description provided for @callStatusRingingRemote.
+  ///
+  /// In en, this message translates to:
+  /// **'Ringing…'**
+  String get callStatusRingingRemote;
+
   /// No description provided for @callStatusIncoming.
   ///
   /// In en, this message translates to:
@@ -2829,6 +2835,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Call canceled'**
   String get callRecordCanceled;
+
+  /// No description provided for @callRecordNoAnswer.
+  ///
+  /// In en, this message translates to:
+  /// **'No answer'**
+  String get callRecordNoAnswer;
 
   /// No description provided for @callRecordOngoing.
   ///
@@ -10258,6 +10270,126 @@ abstract class AppLocalizations {
   /// **'Cancel the send'**
   String get desktopMediaCancelSend;
 
+  /// Context menu item on an outgoing message that failed to send: send it again.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry sending'**
+  String get desktopMenuRetrySend;
+
+  /// Bar above the composer when a recorded voice message failed to send; offers Retry and Delete.
+  ///
+  /// In en, this message translates to:
+  /// **'Voice message not sent'**
+  String get desktopVoiceNotSent;
+
+  /// Contacts search: section with people found on the server by username (like the phone).
+  ///
+  /// In en, this message translates to:
+  /// **'Global search'**
+  String get desktopContactsGlobalSearch;
+
+  /// Settings sidebar: subtitle of the Network section.
+  ///
+  /// In en, this message translates to:
+  /// **'Proxy, Tor and backup routes to servers'**
+  String get desktopSettingsNetworkSubtitle;
+
+  /// Settings search keywords for the Network section, comma-separated.
+  ///
+  /// In en, this message translates to:
+  /// **'network, proxy, socks, tor, orbot, vpn, censorship, mirror, offline, connection'**
+  String get desktopSettingsNetworkKeywords;
+
+  /// Button in the Network settings pane: opens the full network screen (same as on the phone).
+  ///
+  /// In en, this message translates to:
+  /// **'Network settings…'**
+  String get desktopNetworkOpen;
+
+  /// Dialog title when a secretly://proxy link is opened.
+  ///
+  /// In en, this message translates to:
+  /// **'Use this proxy?'**
+  String get desktopProxyLinkTitle;
+
+  /// Body of the proxy-link dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'When the Secretly servers are unreachable directly, the app will go through {host}. The proxy owner cannot read your traffic, but can see that you use Secretly.'**
+  String desktopProxyLinkBody(String host);
+
+  /// Confirm button of the proxy-link dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Use'**
+  String get desktopProxyLinkUse;
+
+  /// Call journal filter: only missed calls.
+  ///
+  /// In en, this message translates to:
+  /// **'Missed'**
+  String get desktopCallsFilterMissed;
+
+  /// Screen-reader label of the red missed-calls counter in a chat-list row.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, one{{count} missed call} other{{count} missed calls}}'**
+  String desktopChatsMissedCalls(int count);
+
+  /// Warning above the chat list footer when the server says this device was removed from the account.
+  ///
+  /// In en, this message translates to:
+  /// **'This device was disconnected from your account. New messages no longer arrive here. Chats on this device are kept.'**
+  String get desktopOwnDeviceRemoved;
+
+  /// Toast when jumping to a replied/pinned message that is not on this device any more.
+  ///
+  /// In en, this message translates to:
+  /// **'Message not found — it may have been deleted'**
+  String get desktopThreadMessageGone;
+
+  /// Pinned-messages bar title when a chat has several pins.
+  ///
+  /// In en, this message translates to:
+  /// **'Pinned {index} of {total}'**
+  String desktopThreadPinnedOf(int index, int total);
+
+  /// Send-media menu: blur the photos until the recipient taps them.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide with spoiler'**
+  String get desktopSendSpoilerOn;
+
+  /// Send-media menu: undo the spoiler option.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove spoiler'**
+  String get desktopSendSpoilerOff;
+
+  /// Send-media menu: the recipient can open each photo or video only once.
+  ///
+  /// In en, this message translates to:
+  /// **'View once'**
+  String get desktopSendViewOnceOn;
+
+  /// Send-media menu: undo the view-once option.
+  ///
+  /// In en, this message translates to:
+  /// **'Regular view'**
+  String get desktopSendViewOnceOff;
+
+  /// Send-media menu: show the caption above the photos.
+  ///
+  /// In en, this message translates to:
+  /// **'Caption above media'**
+  String get desktopSendCaptionAbove;
+
+  /// Send-media menu: show the caption below the photos (default).
+  ///
+  /// In en, this message translates to:
+  /// **'Caption below media'**
+  String get desktopSendCaptionBelow;
+
   /// No description provided for @desktopMediaSending.
   ///
   /// In en, this message translates to:
@@ -10977,6 +11109,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Syncing…'**
   String get desktopSyncSyncing;
+
+  /// Desktop chat list footer pill while a large backlog of messages is being processed after the app was offline; count = messages still waiting.
+  ///
+  /// In en, this message translates to:
+  /// **'Loading messages · {count}'**
+  String desktopSyncLoadingMessages(int count);
 
   /// No description provided for @desktopSyncReconnecting.
   ///
@@ -18099,6 +18237,60 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Arrow'**
   String get meToolArrow;
+
+  /// Desktop message context menu: copy the photo to the clipboard as an image.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy image'**
+  String get desktopMenuCopyImage;
+
+  /// Desktop message context menu: copy the attachment to the clipboard as a file (paste into Finder/Explorer).
+  ///
+  /// In en, this message translates to:
+  /// **'Copy file'**
+  String get desktopMenuCopyFile;
+
+  /// Desktop toast after a photo was copied to the clipboard.
+  ///
+  /// In en, this message translates to:
+  /// **'Image copied'**
+  String get desktopImageCopied;
+
+  /// Desktop toast after attachments were copied to the clipboard as files.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{File copied} other{{count} files copied}}'**
+  String desktopFilesCopied(int count);
+
+  /// Desktop toast when copying an attachment to the clipboard failed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not copy'**
+  String get desktopCopyMediaFailed;
+
+  /// Desktop drop overlay over a chat: top zone, send dropped files without compression (as files).
+  ///
+  /// In en, this message translates to:
+  /// **'Send without compression'**
+  String get desktopDropFilesTitle;
+
+  /// Desktop drop overlay: hint under «Send without compression».
+  ///
+  /// In en, this message translates to:
+  /// **'As files, in original quality'**
+  String get desktopDropFilesHint;
+
+  /// Desktop drop overlay over a chat: bottom zone, send dropped photos/videos the quick way (compressed, as an album).
+  ///
+  /// In en, this message translates to:
+  /// **'Send quickly'**
+  String get desktopDropQuickTitle;
+
+  /// Desktop drop overlay: hint under «Send quickly».
+  ///
+  /// In en, this message translates to:
+  /// **'Photos and videos, compressed'**
+  String get desktopDropQuickHint;
 }
 
 class _AppLocalizationsDelegate extends LocalizationsDelegate<AppLocalizations> {

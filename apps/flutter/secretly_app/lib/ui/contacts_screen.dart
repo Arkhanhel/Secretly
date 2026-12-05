@@ -40,6 +40,7 @@ import 'widgets/morphing_selection_islands.dart';
 import 'widgets/secretly_glass_fab.dart';
 import 'package:secretly_app/ui/apple_controls.dart';
 import 'home/home_back_guard.dart';
+import 'widgets/coalesced_reload_builder.dart';
 
 enum _AddContactDialogAction { add, invite }
 
@@ -56,16 +57,21 @@ class _ContactsScreenState extends State<ContactsScreen>
     with TickerProviderStateMixin {
   static const bool _allowSearchSwipe = false;
   // Top-bar matte islands (chat-header style).
-  static const double _kIslandH = 48;
-  static const double _kIslandR = 24;
+  // v2: 44 и капсула 22 — как у Telegram (frosted_header_island.dart).
+  static double get _kIslandH => kTopIslandHeight;
+  static double get _kIslandR => kTopIslandRadius;
+
+  /// Зазор между рядом названия и рядом быстрых действий (v2 — плотнее).
+  static double get _kRowGap => motionV2Active ? 6 : 8;
   static const double _kActionsIslandW = 152; // search + qr + more
   // Title row + quick-action row (Contacts/Requests tab island removed).
-  static const double _kHeaderToolbarH = 4 + _kIslandH + 8 + _kIslandH; // 108
+  static double get _kHeaderToolbarH =>
+      4 + kTopIslandInset + _kIslandH + _kRowGap + _kIslandH; // 108 / 102
   // Selection mode keeps only the single morphing island row (no quick-actions).
-  static const double _kSelToolbarH = 4 + _kIslandH; // 52
+  static double get _kSelToolbarH => 4 + kTopIslandInset + _kIslandH; // 52
   // The "quick actions" row + its gap that collapse away in selection mode.
-  static const double _kQuickRowCollapse =
-      _kHeaderToolbarH - _kSelToolbarH; // 56
+  static double get _kQuickRowCollapse =>
+      _kHeaderToolbarH - _kSelToolbarH; // 56 / 50
   static const double _searchPullMax = 84;
   static const double _pullOpenDamping = 0.76;
   static const double _pullCloseDamping = 0.48;
@@ -702,7 +708,7 @@ class _ContactsScreenState extends State<ContactsScreen>
               flexibleSpace: SafeArea(
                 bottom: false,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+                  padding: EdgeInsets.fromLTRB(8, 4 + kTopIslandInset, 8, 0),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -861,7 +867,7 @@ class _ContactsScreenState extends State<ContactsScreen>
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  const SizedBox(height: 8),
+                                  SizedBox(height: _kRowGap),
                                   SizedBox(
                                     height: _kIslandH,
                                     child: Row(
@@ -1272,13 +1278,24 @@ class _ContactsTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<void>(
-      stream: controller.changed,
-      builder: (context, _) {
-        return FutureBuilder<List<Contact>>(
-          future: controller.listContacts(),
-          builder: (context, snapshot) {
+    // Т3.2: перечитывание по событиям — слитое, а не на каждое.
+    return CoalescedReloadBuilder<List<Contact>>(
+      changes: controller.changed,
+      load: controller.listContacts,
+      builder: (context, snapshot) {
+        {
             final bottomInset = MediaQuery.viewPaddingOf(context).bottom + 120;
+            // Первая загрузка — индикатор, а не «Пока нет контактов» на миг.
+            if (!snapshot.hasData &&
+                snapshot.connectionState != ConnectionState.done) {
+              return const Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: SecretlySpinner(strokeWidth: 2),
+                ),
+              );
+            }
             final contacts = (snapshot.data ?? const [])
                 .where((c) => !controller.isSavedMessagesConvo(c.profileId))
                 .toList(growable: false);
@@ -1350,12 +1367,16 @@ class _ContactsTab extends StatelessWidget {
                 );
               },
             );
-          },
-        );
+        }
       },
     );
   }
 }
+
+typedef _RequestsWithPreviews = ({
+  List<RequestItem> requests,
+  Map<String, String?> previews,
+});
 
 class _RequestsTab extends StatelessWidget {
   const _RequestsTab({required this.controller, required this.topInset});
@@ -1389,12 +1410,27 @@ class _RequestsTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<void>(
-      stream: controller.changed,
-      builder: (context, _) {
-        return FutureBuilder<List<RequestItem>>(
-          future: controller.listRequests(),
-          builder: (context, snapshot) {
+    // Т3.2: запросы и их превью — одним слитым перечитыванием, а не
+    // заново на каждое событие и по запросу на строку.
+    return CoalescedReloadBuilder<_RequestsWithPreviews>(
+      changes: controller.changed,
+      load: () async {
+        final reqs = await controller.listRequests();
+        final previews = await Future.wait([
+          for (final r in reqs)
+            controller.lastMessagePreview(r.convoId).catchError((Object _) {
+              return null;
+            }),
+        ]);
+        return (
+          requests: reqs,
+          previews: <String, String?>{
+            for (var i = 0; i < reqs.length; i++) reqs[i].convoId: previews[i],
+          },
+        );
+      },
+      builder: (context, snapshot) {
+        {
             // Первая загрузка — индикатор, а не «Нет заявок» на миг.
             if (!snapshot.hasData &&
                 snapshot.connectionState != ConnectionState.done) {
@@ -1406,7 +1442,9 @@ class _RequestsTab extends StatelessWidget {
                 ),
               );
             }
-            final reqs = snapshot.data ?? const [];
+            final reqs = snapshot.data?.requests ?? const <RequestItem>[];
+            final previews =
+                snapshot.data?.previews ?? const <String, String?>{};
             if (reqs.isEmpty) {
               return Center(child: Text(context.l10n.noRequests));
             }
@@ -1430,10 +1468,9 @@ class _RequestsTab extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  subtitle: FutureBuilder<String?>(
-                    future: controller.lastMessagePreview(r.convoId),
-                    builder: (context, snap) {
-                      final preview = snap.data;
+                  subtitle: Builder(
+                    builder: (context) {
+                      final preview = previews[r.convoId];
                       if (preview == null || preview.isEmpty) {
                         return const SizedBox.shrink();
                       }
@@ -1505,8 +1542,7 @@ class _RequestsTab extends StatelessWidget {
                 );
               },
             );
-          },
-        );
+        }
       },
     );
   }
@@ -1533,8 +1569,11 @@ class _UserLookupPane extends StatelessWidget {
   Widget build(BuildContext context) {
     // Telegram-style two-tier search: existing contacts that match the query
     // are shown first (instant, local), the global directory results below.
-    return FutureBuilder<List<Contact>>(
-      future: controller.listContacts(),
+    // Т3.2: список контактов не перечитывается на каждую букву запроса —
+    // фильтр местный; перечитывание — только по событиям, слитое.
+    return CoalescedReloadBuilder<List<Contact>>(
+      changes: controller.changed,
+      load: controller.listContacts,
       builder: (context, snapshot) {
         final ql = query.toLowerCase();
         final localMatches = (snapshot.data ?? const <Contact>[])

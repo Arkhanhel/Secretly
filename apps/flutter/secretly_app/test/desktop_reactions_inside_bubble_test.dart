@@ -219,7 +219,7 @@ void main() {
       final body = src.substring(i, src.indexOf('\n  }\n', i));
       expect(body.contains('child: _reactionsSlot(c, isSelf)),'), isTrue);
       expect(
-        body.contains('else\n            _reactionsSlot(c, isSelf, inset: true),'),
+        body.contains('else\n              _reactionsSlot(c, isSelf, inset: true),'),
         isTrue,
       );
     });

@@ -43,9 +43,12 @@ double reversedListOffsetForRowTop({
   required double rowTop,
   required double desiredTop,
   required double maxExtent,
+  // Лента из двух кусков (окно вокруг давнего сообщения, 29.11.2026): низ —
+  // ниже нуля.
+  double minExtent = 0,
 }) {
   final target = offset - (rowTop - desiredTop);
-  if (target < 0) return 0;
+  if (target < minExtent) return minExtent;
   if (target > maxExtent) return maxExtent;
   return target;
 }

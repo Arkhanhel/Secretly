@@ -2,11 +2,15 @@
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:io' show Platform;
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, visibleForTesting;
 import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart' show PredictiveBackEvent, SwipeEdge;
 
+import '../motion/android_jelly.dart';
 import '../motion/motion.dart';
 import '../widgets/app_background.dart';
 import '../widgets/covered_route_media_freeze.dart';
@@ -40,7 +44,16 @@ class SecretlyPageRoute<T> extends PageRoute<T>
 
   final WidgetBuilder builder;
 
-  static final bool _useCupertino = Platform.isIOS || Platform.isMacOS;
+  static final bool _hostIsApple = Platform.isIOS || Platform.isMacOS;
+
+  /// Только для тестов: `Platform` — это машина, на которой идёт
+  /// `flutter test`. На маке проверки шли по ветке iPhone, на Linux-CI — по
+  /// ветке Android, и одни и те же тесты там падали (05.12.2026). Тест
+  /// задаёт ветку сам; в приложении всегда null.
+  @visibleForTesting
+  static bool? debugUseCupertinoOverride;
+
+  static bool get _useCupertino => debugUseCupertinoOverride ?? _hostIsApple;
 
   /// М4: переход экрана iPhone — пружина Telegram (ratio 1,0, отклик 0,3 с),
   /// после свайпа — ratio 0,85 со скоростью пальца; кривые Cupertino сверху
@@ -54,8 +67,99 @@ class SecretlyPageRoute<T> extends PageRoute<T>
   static bool get _tgAndroid =>
       kTelegramMotion && defaultTargetPlatform == TargetPlatform.android;
 
+  /// 04.12.2026, «желейный» Android: предпросмотр системного «назад»
+  /// (Android 14+) — страница уходит за пальцем, под ней видна предыдущая;
+  /// отпустил — доезжает пружиной со скоростью пальца.
+  bool get _predictiveAndroid =>
+      _tgAndroid &&
+      !fullscreenDialog &&
+      androidJellyActive &&
+      kAndroidPredictiveBack;
+
+  /// Сторона жеста: слева — страница уходит вправо (+1), справа — влево.
+  static double _backEdgeSign = 1;
+  final Stopwatch _backClock = Stopwatch();
+  _PredictiveBackObserver? _backObserver;
+
+  /// Пройдено меньше — и не бросок: страница возвращается (как у профиля).
+  static const double _kBackCommit = 0.35;
+
+  @override
+  void install() {
+    super.install();
+    if (_predictiveAndroid) {
+      WidgetsBinding.instance.addObserver(
+        _backObserver = _PredictiveBackObserver(this),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    final o = _backObserver;
+    if (o != null) WidgetsBinding.instance.removeObserver(o);
+    _backObserver = null;
+    super.dispose();
+  }
+
+  bool _startPredictiveBack(PredictiveBackEvent e) {
+    if (e.isButtonEvent || !isCurrent || !popGestureEnabled) return false;
+    if (!(animation?.isCompleted ?? false)) return false;
+    _backEdgeSign = e.swipeEdge == SwipeEdge.right ? -1 : 1;
+    _backClock
+      ..reset()
+      ..start();
+    handleStartBackGesture(progress: 1 - e.progress);
+    return true;
+  }
+
+  @override
+  void handleCommitBackGesture() {
+    if (!_predictiveAndroid) {
+      super.handleCommitBackGesture();
+      return;
+    }
+    final travelled = 1 - (controller?.value ?? 1);
+    final flick = _backClock.elapsedMilliseconds < 250;
+    if (travelled < _kBackCommit && !flick) {
+      handleCancelBackGesture();
+      return;
+    }
+    final nav = navigator;
+    if (!isCurrent || nav == null) {
+      nav?.didStopUserGesture();
+      return;
+    }
+    // Штатный путь закрывает страницу с `reverse(from: 1)` — страница
+    // прыгала бы назад под палец. Закрываем с того места, где она сейчас.
+    nav.pop();
+    final c = controller;
+    if (c != null && c.isAnimating) {
+      late final AnimationStatusListener done;
+      done = (status) {
+        if (status.isAnimating) return;
+        c.removeStatusListener(done);
+        nav.didStopUserGesture();
+      };
+      c.addStatusListener(done);
+    } else {
+      nav.didStopUserGesture();
+    }
+  }
+
   @override
   AnimationController createAnimationController() {
+    if (_predictiveAndroid) {
+      // Обычные открытие и закрытие — прежние 150 мс; после пальца —
+      // пружина с его скоростью.
+      return _SpringRouteController(
+        duration: transitionDuration,
+        reverseDuration: reverseTransitionDuration,
+        debugLabel: debugLabel,
+        vsync: navigator!,
+        afterFingerOnly: true,
+      );
+    }
     if (!_tgSpringIos || fullscreenDialog) {
       return super.createAnimationController();
     }
@@ -115,7 +219,9 @@ class SecretlyPageRoute<T> extends PageRoute<T>
     Widget child,
   ) {
     // popGestureInProgress → linear Cupertino transition tracking the finger.
-    if (_useCupertino || popGestureInProgress) {
+    // «Желейный» Android ведёт жест своим переходом (снимок страницы).
+    if (_useCupertino ||
+        (popGestureInProgress && !(_tgAndroid && !fullscreenDialog))) {
       final built = CupertinoRouteTransitionMixin.buildPageTransitions<T>(
         this,
         context,
@@ -139,6 +245,7 @@ class SecretlyPageRoute<T> extends PageRoute<T>
       return _TgAndroidPageTransition(
         animation: animation,
         secondaryAnimation: secondaryAnimation,
+        gesture: () => _predictiveAndroid && popGestureInProgress,
         child: child,
       );
     }
@@ -235,14 +342,39 @@ class SecretlyFullscreenRoute<T> extends SecretlyPageRoute<T> {
 /// `DecelerateInterpolator(1.5)` (= `easeOutCubic`) выезжает на 48 dp и
 /// проявляется; закрытие — то же в обратную сторону. Нижний экран не
 /// двигается. Затемнение даёт штатный барьер маршрута.
+class _PredictiveBackObserver with WidgetsBindingObserver {
+  _PredictiveBackObserver(this.route);
+
+  final SecretlyPageRoute<dynamic> route;
+
+  @override
+  bool handleStartBackGesture(PredictiveBackEvent backEvent) =>
+      route._startPredictiveBack(backEvent);
+
+  @override
+  void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) =>
+      route.handleUpdateBackGestureProgress(progress: 1 - backEvent.progress);
+
+  @override
+  void handleCommitBackGesture() => route.handleCommitBackGesture();
+
+  @override
+  void handleCancelBackGesture() => route.handleCancelBackGesture();
+}
+
 class _TgAndroidPageTransition extends StatefulWidget {
   const _TgAndroidPageTransition({
     required this.animation,
     required this.secondaryAnimation,
+    required this.gesture,
     required this.child,
   });
 
   final Animation<double> animation;
+
+  /// Идёт предпросмотр «назад» (жест ведёт ход страниц): верхняя уходит за
+  /// пальцем без затухания, нижняя выезжает из-под неё с параллаксом.
+  final ValueGetter<bool> gesture;
 
   /// Движение страницы, открытой поверх: нижняя страница стоит, но её
   /// растр тоже нужен каждый кадр — на это время она тоже картинка.
@@ -266,6 +398,10 @@ class _TgAndroidPageTransitionState extends State<_TgAndroidPageTransition> {
   late CurvedAnimation _curved;
 
   static const double _shiftDp = 48;
+
+  /// Нижняя страница под уходящей: −25 % ширины и затемнение, как на iPhone.
+  static const double _coveredParallax = 0.25;
+  static const double _coveredDim = 0.2;
 
   @override
   void initState() {
@@ -314,21 +450,94 @@ class _TgAndroidPageTransitionState extends State<_TgAndroidPageTransition> {
   @override
   Widget build(BuildContext context) {
     final rtl = Directionality.of(context) == TextDirection.rtl;
-    return FadeTransition(
-      opacity: _curved,
-      child: AnimatedBuilder(
-        animation: _curved,
-        child: SnapshotWidget(
-          controller: _snapshot,
-          mode: SnapshotMode.permissive,
-          child: widget.child,
-        ),
-        builder: (context, child) => Transform.translate(
-          offset: Offset((rtl ? -1 : 1) * _shiftDp * (1 - _curved.value), 0),
-          child: child,
-        ),
+    final width = math.max(1.0, MediaQuery.sizeOf(context).width);
+    return AnimatedBuilder(
+      animation: Listenable.merge([_curved, widget.secondaryAnimation]),
+      child: SnapshotWidget(
+        controller: _snapshot,
+        mode: SnapshotMode.permissive,
+        child: widget.child,
       ),
+      builder: (context, child) {
+        // Сдвиг — `FractionalTranslation`: острова шапки меряют своё место
+        // «в покое» без сдвигов перехода (IslandMorph).
+        final gesture = widget.gesture();
+        final edge = SecretlyPageRoute._backEdgeSign;
+        double dx;
+        var opacity = 1.0;
+        var dim = 0.0;
+        if (gesture) {
+          // Верхняя страница: 1:1 за пальцем, без затухания.
+          dx = (1 - widget.animation.value) * width * edge;
+        } else {
+          dx = (rtl ? -1 : 1) * _shiftDp * (1 - _curved.value);
+          opacity = _curved.value;
+        }
+        final covered = widget.secondaryAnimation.value;
+        final coveredGesture =
+            covered > 0 &&
+            !widget.secondaryAnimation.isCompleted &&
+            _coveredByGesture();
+        if (coveredGesture) {
+          // Нижняя страница выезжает из-под уходящей.
+          dx += -_coveredParallax * width * covered * edge;
+          dim = _coveredDim * covered;
+        }
+        Widget out = FractionalTranslation(
+          translation: Offset(dx / width, 0),
+          child: dim > 0
+              ? DecoratedBox(
+                  position: DecorationPosition.foreground,
+                  decoration: BoxDecoration(
+                    color: Color.fromRGBO(0, 0, 0, dim),
+                  ),
+                  child: child,
+                )
+              : child,
+        );
+        if (gesture) {
+          // Тень у края уходящей страницы — полоса градиента, не тень слоя.
+          out = Stack(
+            clipBehavior: Clip.none,
+            fit: StackFit.passthrough,
+            children: [
+              out,
+              Positioned(
+                top: 0,
+                bottom: 0,
+                width: 18,
+                left: edge > 0 ? dx - 18 : dx + width,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: edge > 0
+                            ? Alignment.centerRight
+                            : Alignment.centerLeft,
+                        end: edge > 0
+                            ? Alignment.centerLeft
+                            : Alignment.centerRight,
+                        colors: const [Color(0x26000000), Color(0x00000000)],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
+        return Opacity(opacity: opacity.clamp(0.0, 1.0), child: out);
+      },
     );
+  }
+
+  /// Нижнюю страницу открывает жест «назад» верхней (а не обычное закрытие).
+  bool _coveredByGesture() {
+    final nav = Navigator.maybeOf(context);
+    return nav != null &&
+        nav.userGestureInProgress &&
+        androidJellyActive &&
+        kAndroidPredictiveBack;
   }
 }
 
@@ -342,7 +551,15 @@ class _SpringRouteController extends AnimationController {
     super.reverseDuration,
     super.debugLabel,
     required super.vsync,
+    this.afterFingerOnly = false,
   });
+
+  /// Пружина только после пальца, иначе — обычные длительность и кривая
+  /// (Android: открытие и закрытие кнопкой — прежние 150 мс).
+  final bool afterFingerOnly;
+
+  bool get _fromFinger =>
+      !isAnimating && _clock.elapsedMicroseconds - _lastSetMicros < 100000;
 
   final Stopwatch _clock = Stopwatch()..start();
   int _lastSetMicros = -1000000000;
@@ -368,7 +585,10 @@ class _SpringRouteController extends AnimationController {
     final fromFinger =
         !isAnimating && _clock.elapsedMicroseconds - _lastSetMicros < 100000;
     final v = isAnimating ? velocity : (fromFinger ? _fingerVelocity : 0.0);
-    final spring = fromFinger
+    // Android после пальца — без перелёта (страница не возвращается за
+    // край, уже закрывшись) и ровно в цель: 0,9999 держал бы страницу в
+    // слое прозрачности навсегда.
+    final spring = fromFinger && !afterFingerOnly
         ? MotionSprings.afterSwipe
         : MotionSprings.navigation;
     final start = value;
@@ -379,6 +599,7 @@ class _SpringRouteController extends AnimationController {
       target,
       v,
       tolerance: _tolerance,
+      snapToEnd: afterFingerOnly,
     );
     // Назад — когда цель ниже, или когда уже стоим на нуле (pop готовой
     // страницы): иначе статус был бы «completed», и маршрут не закрылся бы.
@@ -388,12 +609,18 @@ class _SpringRouteController extends AnimationController {
 
   @override
   TickerFuture forward({double? from}) {
+    if (afterFingerOnly && (from != null || !_fromFinger)) {
+      return super.forward(from: from);
+    }
     if (from != null) super.value = from;
     return _springTo(upperBound);
   }
 
   @override
   TickerFuture reverse({double? from}) {
+    if (afterFingerOnly && (from != null || !_fromFinger)) {
+      return super.reverse(from: from);
+    }
     if (from != null) super.value = from;
     return _springTo(lowerBound);
   }
@@ -403,12 +630,16 @@ class _SpringRouteController extends AnimationController {
     double target, {
     Duration? duration,
     Curve curve = Curves.linear,
-  }) => _springTo(target);
+  }) => afterFingerOnly && !_fromFinger
+      ? super.animateTo(target, duration: duration, curve: curve)
+      : _springTo(target);
 
   @override
   TickerFuture animateBack(
     double target, {
     Duration? duration,
     Curve curve = Curves.linear,
-  }) => _springTo(target);
+  }) => afterFingerOnly && !_fromFinger
+      ? super.animateBack(target, duration: duration, curve: curve)
+      : _springTo(target);
 }

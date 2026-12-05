@@ -29,6 +29,8 @@ import '../build_variant.dart';
 import 'icons/app_icons.dart';
 import 'l10n.dart';
 import 'motion/app_dialogs.dart';
+import 'motion/capsule_pulse.dart';
+import 'motion/rolling_text.dart';
 import 'motion/motion.dart';
 import 'motion/press_feedback.dart';
 import 'recent_attachments_store.dart';
@@ -36,6 +38,8 @@ import 'widgets/island_backdrop.dart';
 import '../diagnostics/picker_probe.dart';
 import 'motion/frame_stats.dart' show kFrameStats;
 import 'chat/composer_drops.dart' show ComposerDropStyle, ComposerDropSurface;
+import 'chat/attach_chip_strip.dart';
+import 'motion/marmalade_icons.dart' show MarmaladeKind;
 import 'gallery_thumbs.dart';
 import 'theme_presets.dart';
 import 'wave1_l10n.dart';
@@ -400,6 +404,26 @@ class _ChatAttachmentPickerSheetState
   /// Подпись, набранная прямо в листе (к пачке — у первого снимка).
   final TextEditingController _sheetCaption = TextEditingController();
 
+  /// Фокус подписи (владелец 01.12.2026): строка поднимается над клавиатурой,
+  /// нажатие мимо поля прячет клавиатуру, низкий лист раскрывается.
+  final FocusNode _sheetCaptionFocus = FocusNode();
+  final DraggableScrollableController _sheetSizeController =
+      DraggableScrollableController();
+
+  void _onSheetCaptionFocus() {
+    if (!_sheetCaptionFocus.hasFocus) return;
+    final c = _sheetSizeController;
+    if (c.isAttached && c.size < 0.62) {
+      unawaited(
+        c.animateTo(
+          0.62,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        ),
+      );
+    }
+  }
+
   bool _toggleAssetSelection(AssetEntity asset) {
     if (_selectedPhotoIds.remove(asset.id)) {
       _selectedAssetById.remove(asset.id);
@@ -467,6 +491,7 @@ class _ChatAttachmentPickerSheetState
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _sheetCaptionFocus.addListener(_onSheetCaptionFocus);
     if (_lastRecentPage.isNotEmpty && (Platform.isAndroid || Platform.isIOS)) {
       _galleryAlbum = _lastRecentAlbum;
       _galleryAssets.addAll(_lastRecentPage);
@@ -556,6 +581,10 @@ class _ChatAttachmentPickerSheetState
     }
     _galleryTick.dispose();
     _sheetCaption.dispose();
+    _sheetCaptionFocus
+      ..removeListener(_onSheetCaptionFocus)
+      ..dispose();
+    _sheetSizeController.dispose();
     super.dispose();
   }
 
@@ -1362,6 +1391,9 @@ class _ChatAttachmentPickerSheetState
     final actionBottom = visuals?.actionBottom ?? colors.secondary;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
     final tabChipsBottom = safeBottom + 16;
+    // Открыта клавиатура — строка подписи сразу над ней.
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final captionBarBottom = keyboard > 0 ? keyboard + 8 : safeBottom + 10;
 
     // Закрытие с выбранным — только после «Отменить выбор?».
     return PopScope(
@@ -1384,6 +1416,7 @@ class _ChatAttachmentPickerSheetState
         }
       },
       child: DraggableScrollableSheet(
+      controller: _sheetSizeController,
       expand: false,
       initialChildSize: 0.62,
       minChildSize: 0.26,
@@ -1397,8 +1430,12 @@ class _ChatAttachmentPickerSheetState
           borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
           flushToEdges: true,
           solid: true,
+          // v2: фото до самого низа экрана — без серой полосы под ними
+          // (владелец, 03.12.2026); категории и подпись и так стоят над
+          // системной полосой (отсчёт от safeBottom).
           child: SafeArea(
             top: false,
+            bottom: !motionV2Active,
             child: NotificationListener<ScrollNotification>(
               onNotification: _handleScrollNotification,
               child: Stack(
@@ -1450,10 +1487,18 @@ class _ChatAttachmentPickerSheetState
                               : Offset.zero,
                           // Full-width glass strip; the chips scroll
                           // horizontally inside it when they don't all fit.
-                          child: _buildOverlayTabChips(
-                            actionTop: actionTop,
-                            actionBottom: actionBottom,
-                          ),
+                          // v2: остров по кнопкам, по центру.
+                          child: motionV2Active
+                              ? Center(
+                                  child: _buildOverlayTabChips(
+                                    actionTop: actionTop,
+                                    actionBottom: actionBottom,
+                                  ),
+                                )
+                              : _buildOverlayTabChips(
+                                  actionTop: actionTop,
+                                  actionBottom: actionBottom,
+                                ),
                         ),
                       ),
                     ),
@@ -1463,7 +1508,7 @@ class _ChatAttachmentPickerSheetState
                     Positioned(
                       left: 10,
                       right: 10,
-                      bottom: safeBottom + 10,
+                      bottom: captionBarBottom,
                       child: _buildSelectionCaptionBar(
                         actionTop: actionTop,
                         actionBottom: actionBottom,
@@ -1526,7 +1571,12 @@ class _ChatAttachmentPickerSheetState
     if (_galleryPermissionDenied) {
       return ListView(
         controller: scrollController,
-        padding: const EdgeInsets.fromLTRB(14, kSheetGridTop + 8, 14, 110),
+        padding: EdgeInsets.fromLTRB(
+          14,
+          kSheetGridTop + 8,
+          14,
+          110 + _chipStripExtra,
+        ),
         children: <Widget>[
           _buildInlineStateTile(
             icon: AppIcons.photoSolid,
@@ -1551,7 +1601,12 @@ class _ChatAttachmentPickerSheetState
           builder: (context, _, _) => GridView.builder(
           controller: scrollController,
           // Сверху — ручка и название альбома.
-          padding: const EdgeInsets.fromLTRB(2, kSheetGridTop, 2, 114),
+          padding: EdgeInsets.fromLTRB(
+            2,
+            kSheetGridTop,
+            2,
+            114 + _chipStripExtra,
+          ),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxisCount,
             mainAxisSpacing: 1.5,
@@ -1927,7 +1982,9 @@ class _ChatAttachmentPickerSheetState
                 colors: <Color>[fillTop, fillBottom],
               ),
             ),
-            child: LayoutBuilder(
+            child: motionV2Active
+                ? _buildChipStripV2(actionTop, actionBottom)
+                : LayoutBuilder(
               builder: (context, constraints) {
                 // Center the chips when they fit (e.g. 3 chips in a 1:1 chat —
                 // no lopsided empty slot), and scroll horizontally only when
@@ -2015,6 +2072,60 @@ class _ChatAttachmentPickerSheetState
       ),
     );
   }
+
+  /// v2: квадратные кнопки с живыми значками «Мармелад» (03.12.2026).
+  Widget _buildChipStripV2(Color actionTop, Color actionBottom) {
+    final l10n = context.l10n;
+    void pop(ChatAttachmentPickerResult r) => Navigator.of(context).pop(r);
+    final items = <AttachChipItem>[
+      AttachChipItem(
+        kind: MarmaladeKind.media,
+        label: l10n.photo,
+        tab: true,
+        onTap: () => _switchTab(_AttachmentPickerTab.photo),
+      ),
+      AttachChipItem(
+        kind: MarmaladeKind.files,
+        label: l10n.file,
+        tab: true,
+        onTap: () => _switchTab(_AttachmentPickerTab.file),
+      ),
+      AttachChipItem(
+        kind: MarmaladeKind.music,
+        label: l10n.music,
+        tab: true,
+        onTap: () => _switchTab(_AttachmentPickerTab.music),
+      ),
+      if (widget.showPoll)
+        AttachChipItem(
+          kind: MarmaladeKind.poll,
+          label: _t('Опрос', 'Poll'),
+          onTap: _busy ? null : () => pop(ChatAttachmentPickerResult.poll()),
+        ),
+      if (widget.showTopic)
+        AttachChipItem(
+          kind: MarmaladeKind.topic,
+          label: _t('Тема', 'Topic'),
+          onTap: _busy ? null : () => pop(ChatAttachmentPickerResult.topic()),
+        ),
+      if (widget.showEvent)
+        AttachChipItem(
+          kind: MarmaladeKind.event,
+          label: _t('Событие', 'Event'),
+          onTap: _busy ? null : () => pop(ChatAttachmentPickerResult.event()),
+        ),
+    ];
+    return AttachChipStrip(
+      items: items,
+      selected: _AttachmentPickerTab.values.indexOf(_currentTab),
+      actionTop: actionTop,
+      actionBottom: actionBottom,
+    );
+  }
+
+  /// v2: ряд категорий выше (квадратные кнопки) — списки листа оставляют
+  /// под ним столько же места.
+  double get _chipStripExtra => motionV2Active ? 22 : 0;
 
   // A chip that performs an action (e.g. opens the poll composer) instead of
   // switching the in-sheet tab. Styled to match [_buildOverlayTabChip].
@@ -2292,13 +2403,26 @@ class _ChatAttachmentPickerSheetState
             child: TextField(
               key: const ValueKey('sendflow:sheet-caption'),
               controller: _sheetCaption,
+              focusNode: _sheetCaptionFocus,
+              // Нажатие в любом месте мимо поля прячет клавиатуру.
+              onTapOutside: (_) => _sheetCaptionFocus.unfocus(),
               minLines: 1,
               maxLines: 1,
               textCapitalization: TextCapitalization.sentences,
               style: TextStyle(fontSize: 16, color: cs.onSurface),
+              // Поле — сам островок: без заливки и рамок темы (на Android
+              // тема давала цветной фон, на iPhone — второе поле внутри).
               decoration: InputDecoration(
                 isCollapsed: true,
+                filled: false,
+                fillColor: Colors.transparent,
+                contentPadding: EdgeInsets.zero,
                 border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
+                errorBorder: InputBorder.none,
+                focusedErrorBorder: InputBorder.none,
                 hintText: wave1Text(context, ru: 'Добавить подпись…', en: 'Add a caption…', uk: 'Додати підпис…', es: 'Añadir un pie…', pt: 'Adicionar legenda…', ptBr: 'Adicionar legenda…', fr: 'Ajouter une légende…', de: 'Bildunterschrift…'),
                 hintStyle: TextStyle(color: cs.onSurfaceVariant),
               ),
@@ -2342,7 +2466,7 @@ class _ChatAttachmentPickerSheetState
                   if (go && mounted) unawaited(_confirmPhotoSelection());
                 }),
               ),
-        child: SizedBox(
+        child: PressFeedback(child: SizedBox(
           width: 48,
           height: 48,
           child: Stack(
@@ -2365,7 +2489,13 @@ class _ChatAttachmentPickerSheetState
                 right: -4,
                 top: -4,
                 child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 160),
+                  duration: motionV2Active
+                      ? Springs.glassMorph.settle
+                      : const Duration(milliseconds: 160),
+                  // v2: новое число «выпрыгивает» с отскоком стекла.
+                  switchInCurve: motionV2Active
+                      ? Springs.glassMorph.curve
+                      : Curves.linear,
                   transitionBuilder: (c, a) => ScaleTransition(scale: a, child: c),
                   child: Container(
                     key: ValueKey(count),
@@ -2387,7 +2517,7 @@ class _ChatAttachmentPickerSheetState
               ),
             ],
           ),
-        ),
+        )),
       ),
     );
   }
@@ -2843,7 +2973,11 @@ class _ChatAttachmentPickerSheetState
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: _busy ? null : toggleSelection,
-                  child: Padding(
+                  child: // v2: кружок с номером вздрагивает при выборе (×1,2 и обратно),
+                  // номер перекатывается при перенумерации.
+                  CapsulePulse(
+                    trigger: isSelected,
+                    child: Padding(
                     padding: const EdgeInsets.all(6),
                     child: AnimatedContainer(
                   duration: const Duration(milliseconds: 140),
@@ -2860,7 +2994,7 @@ class _ChatAttachmentPickerSheetState
                   ),
                   child: Center(
                     child: isSelected
-                        ? Text(
+                        ? RollingText(
                             '$selectedIndex',
                             style: Theme.of(context).textTheme.labelSmall
                                 ?.copyWith(
@@ -2871,6 +3005,7 @@ class _ChatAttachmentPickerSheetState
                         : const SizedBox.shrink(),
                   ),
                 ),
+                  ),
                   ),
                 ),
               ),
@@ -2983,11 +3118,14 @@ class _IslandTopHighlightPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    const strokeWidth = 1.2;
+    // v2: волосяной кант, как у островков главной (0,6 pt).
+    final strokeWidth = motionV2Active ? 0.6 : 1.2;
     final rect = Offset.zero & size;
     final rrect = RRect.fromRectAndRadius(
       rect.deflate(strokeWidth / 2),
-      Radius.circular(radius),
+      Radius.circular(
+        motionV2Active ? radius - strokeWidth / 2 : radius,
+      ),
     );
     final shader = LinearGradient(
       begin: Alignment.topCenter,

@@ -104,8 +104,9 @@ void main() {
         RegExp(r'exactTargetDeviceIds: toDeviceIds,')
             .allMatches(controller)
             .length,
-        6,
-        reason: 'offer, answer, ice, hangup, need_offer, decline',
+        8,
+        reason: 'offer, answer, ice, hangup, need_offer, decline, '
+            'ringing и ice_batch (ТЗ звонков п. 2.4/2.6)',
       );
     });
 

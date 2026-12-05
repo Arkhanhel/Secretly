@@ -16,6 +16,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show FontLoader, rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:secretly_app/ui/chat/composer_drops.dart';
+import 'package:secretly_app/ui/motion/glass_touch.dart';
 
 final String? _shots = Platform.environment['SECRETLY_SHOTS'];
 final GlobalKey _shotKey = GlobalKey();
@@ -333,21 +334,28 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  testWidgets('«линза»: нажатие «+» увеличивает каплю до 1,12', (t) async {
+  testWidgets('нажатие «+»: капля вздувается стеклом (движение v2)', (t) async {
+    // 03.12.2026 (владелец: «нижние островки — чтобы булькало»): вместо
+    // «линзы» ×1,12 — стеклянное нажатие островов (GlassTouch).
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     await t.pumpWidget(_phone(const _Composer(text: ''), brightness: Brightness.dark));
     await _frames(t, 5);
-    final g = await t.startGesture(t.getCenter(find.byType(ComposerAttachDrop)));
-    await _frames(t, 3);
-    final s = t.widget<AnimatedScale>(
-      find.descendant(
-        of: find.byType(ComposerAttachDrop),
-        matching: find.byType(AnimatedScale),
-      ),
+    expect(composerGlassPress, isTrue);
+    final glass = find.descendant(
+      of: find.byType(ComposerAttachDrop),
+      matching: find.byType(GlassTouch),
     );
-    expect(s.scale, 1.12);
+    expect(glass, findsOneWidget);
+    final g = await t.startGesture(t.getCenter(find.byType(ComposerAttachDrop)));
+    await _frames(t, 8);
+    final m = t
+        .widget<Transform>(
+          find.descendant(of: glass, matching: find.byType(Transform)).first,
+        )
+        .transform;
+    expect(m.getMaxScaleOnAxis(), greaterThan(1.1));
     await g.up();
-    await _frames(t, 30);
+    await _frames(t, 60);
     debugDefaultTargetPlatformOverride = null;
   });
 

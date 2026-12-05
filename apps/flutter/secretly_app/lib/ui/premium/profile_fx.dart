@@ -11,6 +11,7 @@
 /// ```
 library;
 
+import 'package:secretly_app/perf/perf_switches.dart';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;

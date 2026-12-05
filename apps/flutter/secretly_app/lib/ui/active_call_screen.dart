@@ -739,7 +739,9 @@ class _ActiveCallScreenState extends State<ActiveCallScreen>
     } else {
       switch (state.phase) {
         case CallPhase.ringingOutgoing:
-          status = l10n.callStatusCalling;
+          status = state.remoteRinging
+              ? l10n.callStatusRingingRemote
+              : l10n.callStatusCalling;
         case CallPhase.connecting:
           status = l10n.callStatusConnecting;
         case CallPhase.reconnecting:

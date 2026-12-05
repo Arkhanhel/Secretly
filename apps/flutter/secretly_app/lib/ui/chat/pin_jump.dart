@@ -30,6 +30,8 @@ Future<BuildContext?> scrollUntilRowBuilt({
   required (int, int, double) Function() builtRange,
   bool Function()? keepGoing,
   int maxFrames = 30,
+  // 29.11.2026: шаг за кадр в экранах (0 — без предела, как раньше).
+  double maxStepViewports = 0,
 }) async {
   BuildContext? live() {
     final ctx = targetContext();
@@ -52,10 +54,14 @@ Future<BuildContext?> scrollUntilRowBuilt({
       pixels: pos.pixels,
       viewport: pos.viewportDimension,
       maxExtent: pos.maxScrollExtent,
+      minExtent: pos.minScrollExtent,
       targetIndex: targetIndex,
       minBuilt: range.$1,
       maxBuilt: range.$2,
       averageRowExtent: range.$3,
+      maxStep: maxStepViewports > 0
+          ? pos.viewportDimension * maxStepViewports
+          : double.infinity,
     );
     if ((next - pos.pixels).abs() < 0.5) {
       // Упёрлись в край, а строки нет — ещё пара кадров на подгрузку.

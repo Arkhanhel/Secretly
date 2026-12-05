@@ -9,6 +9,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:lottie/lottie.dart';
 
+import '../gpu_image_guard.dart';
+
 /// Неподвижные кадры Lottie картинками (24.11.2026, разбор подтормаживаний
 /// панели стикеров и соло-эмодзи в чате).
 ///
@@ -199,7 +201,9 @@ class _LottieStillImageState extends State<LottieStillImage> {
   }
 
   void _set(ui.Image? img) {
-    _image?.dispose();
+    // Через два кадра (29.11.2026): если кеш уже вытеснил оригинал, эта
+    // копия — последняя, а прежний кадр со стикером ещё может рисоваться.
+    GpuImageGuard.disposeAfterFrames(_image);
     _image = img;
   }
 
@@ -219,7 +223,7 @@ class _LottieStillImageState extends State<LottieStillImage> {
 
   @override
   void dispose() {
-    _image?.dispose();
+    GpuImageGuard.disposeAfterFrames(_image);
     _image = null;
     super.dispose();
   }

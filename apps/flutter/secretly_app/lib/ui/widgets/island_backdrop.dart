@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
+import 'package:secretly_app/perf/perf_switches.dart';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -82,9 +83,10 @@ class PanelPrefs {
   static final ValueNotifier<bool> frostedEnabled = ValueNotifier<bool>(true);
 
   /// «Прозрачные плашки» (23.11.2026): `false` — плотные карточки. Хозяин
-  /// значения — `AppController.translucentCardsEnabled`.
+  /// значения — `AppController.translucentCardsEnabled`. По умолчанию плотные
+  /// (05.12.2026, владелец).
   static final ValueNotifier<bool> translucentCards = ValueNotifier<bool>(
-    true,
+    false,
   );
 }
 
@@ -126,6 +128,7 @@ Widget islandSurface({
   if (!PanelPrefs.frostedEnabled.value) {
     return ColoredBox(color: opaquePanelFill(context), child: child);
   }
+  if (PerfOverrides.noBackdrop) return child;
   final filter = islandBackdropFilter(sigmaX: sigma, sigmaY: sigma);
   return grouped
       ? BackdropFilter.grouped(filter: filter, child: child)

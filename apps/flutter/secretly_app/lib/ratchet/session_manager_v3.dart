@@ -104,6 +104,29 @@ class EpochAheadException implements Exception {
       'EpochAheadException(epoch_ahead: wire=$wireEpoch local=$localEpoch)';
 }
 
+/// 🔴 И-2 (29.11.2026, ТЗ `docs/TZ_SESSION_RESET_STORM_2026-11-29.md`, Р-9):
+/// повтор рукопожатия, которое мы уже приняли и которое лежит в архиве, но
+/// расшифровать по архиву не вышло — ключ его сообщения истрачен.
+///
+/// Раньше такой провод проваливался в «первое знакомство»: X3DH заново, и
+/// ЖИВАЯ сессия заменялась состоянием рукопожатия — откат. Следующие наши
+/// сообщения собеседник прочитать не мог: «уведомление есть, в чате пусто».
+/// Содержимое этого провода уже применено (ключ тратится в одной транзакции с
+/// журналом), поэтому вызывающий подтверждает его и молча пропускает — без
+/// карантина, NACK и счётчиков поломки сессии.
+///
+/// `toString` нарочно не похож ни на один признак настоящего сбоя MAC
+/// (`DeliveredDecryptAckPolicy.isGenuineMacFailure`).
+class SpentHandshakeReplayException implements Exception {
+  SpentHandshakeReplayException(this.senderDeviceId);
+
+  final String senderDeviceId;
+
+  @override
+  String toString() =>
+      'SpentHandshakeReplayException(spent_handshake_replay: $senderDeviceId)';
+}
+
 /// С-2 (24.09.2026): рукопожатие от устройства, которое уже доказало, что
 /// подписывает свои рукопожатия, пришло без подписи или с чужой подписью.
 ///
@@ -419,18 +442,32 @@ class RatchetSessionManagerV3 {
     }
     // Serialize with any concurrent decrypt/encrypt for the SAME peer so the
     // read-modify-write on the session row stays atomic (see [_withPeerLock]).
-    return _withPeerLock(
-      peerDeviceId,
-      () => _encryptToPeerLocked(
-        selfDeviceId: selfDeviceId,
-        peerProfileId: peerProfileId,
-        peerDeviceId: peerDeviceId,
-        plaintext: plaintext,
-        forceSpkOnly: forceSpkOnly,
-        prefetchedBundle: prefetchedBundle,
-        selfProfileId: selfProfileId,
-      ),
-    );
+    //
+    // Э0 п. 1: замок выше — только внутри изолята. Если строку изменил другой
+    // писатель (фон, оттаявший изолят), запись не прошла — шифруем заново по
+    // свежему состоянию: шифротекст прошлой попытки никуда не ушёл.
+    for (var attempt = 1; ; attempt++) {
+      try {
+        return await _withPeerLock(
+          peerDeviceId,
+          () => _encryptToPeerLocked(
+            selfDeviceId: selfDeviceId,
+            peerProfileId: peerProfileId,
+            peerDeviceId: peerDeviceId,
+            plaintext: plaintext,
+            forceSpkOnly: forceSpkOnly,
+            prefetchedBundle: prefetchedBundle,
+            selfProfileId: selfProfileId,
+          ),
+        );
+      } on SessionCasConflictException {
+        DiagLog.event('send', 'ratchet_cas_conflict', {
+          'dev': DiagLog.pfx(peerDeviceId),
+          'attempt': attempt,
+        });
+        if (attempt >= casMaxAttempts) rethrow;
+      }
+    }
   }
 
   /// Test-only window onto the per-peer serialization gate, so regressions of
@@ -693,7 +730,7 @@ class RatchetSessionManagerV3 {
           aad: repeatHeaderBytes,
         );
         s = repeatEnc.updated;
-        await _persist(s);
+        await _persistAfterEncrypt(s, existing);
         // The pending marker is NOT re-armed here (П-4). It records when we
         // first initiated; refreshing it on every repeat would extend the glare
         // window indefinitely and the tie-break would never settle.
@@ -725,7 +762,7 @@ class RatchetSessionManagerV3 {
       aad: headerBytes,
     );
     s = enc.updated;
-    await _persist(s);
+    await _persistAfterEncrypt(s, existing);
 
     await _pruneSkipped();
     return RatchetWireV3.encodeSession(
@@ -1197,12 +1234,14 @@ class RatchetSessionManagerV3 {
             pre.senderDeviceId,
             txn: txn,
           );
+          var archivedMatch = false;
           for (final arow in archivedRows) {
             final aBase =
                 (arow['handshake_base_pub_b64'] as String?)?.trim() ?? '';
             if (aBase.isEmpty || aBase != wireBaseKey) continue;
             final aid = (arow['id'] as num?)?.toInt();
             if (aid == null) continue;
+            archivedMatch = true;
             try {
               var s = _stateFromRow(pre.senderDeviceId, arow);
               final dec = await decryptWithSkippedTxn(
@@ -1221,8 +1260,18 @@ class RatchetSessionManagerV3 {
               await _pruneSkipped(txn: txn);
               return dec.plaintext;
             } catch (_) {
-              // Not this one — keep looking, then fall through to first-sight.
+              // Not this one — keep looking.
             }
+          }
+          // 🔴 И-2: это рукопожатие мы уже приняли (его сессия в архиве), а
+          // расшифровать не вышло — провод разобран повторно. Провалиться в
+          // «первое знакомство» значит заменить живую сессию состоянием
+          // рукопожатия (Р-9). Отказ — до любой записи, транзакция не тронута.
+          if (archivedMatch) {
+            DiagLog.event('hs', 'spent_handshake_replay', <String, Object?>{
+              'peer_dev': DiagLog.pfx(pre.senderDeviceId),
+            });
+            throw SpentHandshakeReplayException(pre.senderDeviceId);
           }
         }
         // ─── First sight of this handshake: today's path, unchanged ──────────
@@ -1708,6 +1757,54 @@ class RatchetSessionManagerV3 {
     }
   }
 
+  /// Э0 п. 1 (28.11.2026): атомарная запись сессии после шифрования — под
+  /// долей `ratchet_cas_share` (блок `client3`), выставляет приложение. Выкл.
+  /// — прежняя замена строки, побайтово как раньше.
+  static bool casPersistEnabled = false;
+
+  /// Сколько раз шифровать заново, если сессию изменили между чтением и
+  /// записью. Конфликт — редкость (второй писатель — фон или оттаявший
+  /// изолят); три подряд значат, что что-то не так, — отправка упадёт и
+  /// повторится очередью исходящих, как при любой ошибке шифрования.
+  static const int casMaxAttempts = 3;
+
+  /// Только для тестов: вызывается перед записью после шифрования — здесь
+  /// тест изображает «второго писателя».
+  @visibleForTesting
+  static Future<void> Function(String peerDeviceId)? debugBeforeEncryptPersist;
+
+  Future<void> _persistAfterEncrypt(
+    DoubleRatchetStateV3 s,
+    Map<String, Object?> expected,
+  ) async {
+    final hook = debugBeforeEncryptPersist;
+    if (hook != null) await hook(s.peerDeviceId);
+    if (!casPersistEnabled) {
+      await _persist(s);
+      return;
+    }
+    final ok = await db.sessionV3CompareAndSwap(
+      peerDeviceId: s.peerDeviceId,
+      expected: expected,
+      rootKeyB64: base64Encode(s.rootKey),
+      dhSelfSeedB64: base64Encode(s.dhSelfSeed),
+      dhSelfPubB64: base64Encode(s.dhSelfPub),
+      dhRemotePubB64: s.dhRemotePub == null
+          ? null
+          : base64Encode(s.dhRemotePub!),
+      sendChainKeyB64: s.sendChainKey == null
+          ? null
+          : base64Encode(s.sendChainKey!),
+      recvChainKeyB64: s.recvChainKey == null
+          ? null
+          : base64Encode(s.recvChainKey!),
+      ns: s.ns,
+      nr: s.nr,
+      pn: s.pn,
+    );
+    if (!ok) throw SessionCasConflictException(s.peerDeviceId);
+  }
+
   Future<void> _persist(
     DoubleRatchetStateV3 s, {
     DatabaseExecutor? txn,
@@ -1876,4 +1973,12 @@ class _PeerBundleV1 {
   final int? oneTimePrekeyId;
   final String? oneTimePrekeyPubB64;
   final int signedPrekeyId;
+}
+
+/// Сессию изменили между чтением и записью при шифровании (Э0 п. 1).
+class SessionCasConflictException implements Exception {
+  SessionCasConflictException(this.peerDeviceId);
+  final String peerDeviceId;
+  @override
+  String toString() => 'SessionCasConflictException(${peerDeviceId.length})';
 }

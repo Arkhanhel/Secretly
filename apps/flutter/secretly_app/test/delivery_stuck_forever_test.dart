@@ -357,6 +357,15 @@ void main() {
         payloadEventId: 'p-1',
       );
       expect(rows.single['local_state'], 'failed');
+      // 29.11.2026: переход виден в журнале и в разборе «Диагностики» (у Жени
+      // красные были на экране, а в диагностике их не было).
+      final log = await db.messageStateLogList(localEventId: 'e-1');
+      expect(log, hasLength(1));
+      expect(log.single['previous_state'], 'sent');
+      expect(log.single['new_state'], 'failed');
+      expect(log.single['reason_code'], 'retry_exhausted');
+      final snaps = await db.messageDiagSnapshots(actionableOnly: true);
+      expect(snaps.map((r) => r['local_event_id']), contains('e-1'));
     });
 
     test('🔴 доставленное НЕ трогаем — иначе соврём в другую сторону', () async {

@@ -49,7 +49,14 @@ abstract final class GpuImageGuard {
   /// появлялся розово-фиолетовый квадрат (рамки-шейдеры, обложки со следами).
   static void disposeAfterFrames(ui.Image? image) {
     if (image == null) return;
-    final binding = SchedulerBinding.instance;
+    final SchedulerBinding binding;
+    try {
+      binding = SchedulerBinding.instance;
+    } catch (_) {
+      // Рисования нет (чистые проверки без привязки) — держать нечего.
+      image.dispose();
+      return;
+    }
     binding.addPostFrameCallback((_) {
       binding.addPostFrameCallback((_) => image.dispose());
       binding.scheduleFrame();

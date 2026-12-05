@@ -29,6 +29,9 @@ import 'package:flutter/services.dart';
 import '../widgets/frosted_header_island.dart';
 import 'glass_strip_layout.dart';
 import 'secretly_glass_plate.dart';
+import '../motion/glass_touch.dart';
+import '../motion/motion.dart';
+import '../motion/spring_value.dart';
 
 /// Выключатель полосы во всю ширину. `false` — прежние полосы.
 const bool kGlassCategoryStrip = true;
@@ -103,7 +106,7 @@ class GlassCategoryStrip extends StatefulWidget {
 
 @visibleForTesting
 class GlassCategoryStripState extends State<GlassCategoryStrip>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   static const double _inset = 3; // поле между пластиной и каплей
   static const double _iconGap = 5;
 
@@ -113,6 +116,37 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
   );
   final ScrollController _scroll = ScrollController();
   double? _drag;
+
+  // Движение v2 (docs/TZ_MOTION_TELEGRAM_2026-12.md): палец на полосе —
+  // капля «поднимается» (×1,15, пружина 0,25 с), отпустил — опускается
+  // (0,4 с), как линза `HorizontalTabsComponent` Telegram.
+  late final SpringValue _press = SpringValue(
+    vsync: this,
+    spring: Springs.lensLift,
+  );
+  int? _pressPointer;
+
+  void _pressDown(PointerDownEvent e) {
+    if (!motionV2Active || _pressPointer != null) return;
+    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) return;
+    _pressPointer = e.pointer;
+    _pressAt = e.position;
+    _press.to(1, using: Springs.lensLift);
+  }
+
+  Offset _pressAt = Offset.zero;
+
+  // Палец повёл (прокрутка полосы) — капля опускается сразу.
+  void _pressMove(PointerMoveEvent e) {
+    if (e.pointer != _pressPointer) return;
+    if ((e.position - _pressAt).distance > 18) _pressUp(e);
+  }
+
+  void _pressUp(PointerEvent e) {
+    if (e.pointer != _pressPointer) return;
+    _pressPointer = null;
+    _press.to(0, using: Springs.lensDrop);
+  }
   GlassStripLayout? _layout;
 
   // Для движка SecretlyGlass: рамка капли (в видимых координатах полосы) и
@@ -168,6 +202,7 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
     _scroll.dispose();
     _thumbForGlass.dispose();
     _liftForGlass.dispose();
+    _press.dispose();
     super.dispose();
   }
 
@@ -178,7 +213,11 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
       return;
     }
     // Новое нажатие посреди движения сохраняет скорость, а не начинает с нуля.
-    const spring = SpringDescription(mass: 1, stiffness: 260, damping: 24);
+    // v2 (04.12.2026, владелец: острова папок и тем — «мармеладно»): капля
+    // идёт пружиной нижних островов (отскок 0,39), вне v2 — прежняя.
+    final spring = motionV2Active
+        ? Springs.island.description
+        : const SpringDescription(mass: 1, stiffness: 260, damping: 24);
     _spring.animateWith(
       SpringSimulation(
         spring,
@@ -312,7 +351,12 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
             ),
           );
 
-          final hits = SizedBox(
+          final hits = Listener(
+            onPointerDown: _pressDown,
+            onPointerMove: _pressMove,
+            onPointerUp: _pressUp,
+            onPointerCancel: _pressUp,
+            child: SizedBox(
             width: layout.contentWidth,
             height: thumbH,
             child: Stack(
@@ -334,16 +378,25 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
                         onTap: () => _select(i),
                         onLongPress: widget.onLongPress == null
                             ? null
-                            : () => widget.onLongPress!(i),
+                            : () {
+                                // Меню по долгому касанию — средний отклик,
+                                // как вход в выбор на главной.
+                                if (widget.haptics) {
+                                  HapticFeedback.mediumImpact();
+                                }
+                                widget.onLongPress!(i);
+                              },
                       ),
                     ),
                   ),
               ],
             ),
+          ),
           );
 
           final listenables = <Listenable>[
             _spring,
+            _press.animation,
             ?widget.position,
           ];
           Widget content = AnimatedBuilder(
@@ -354,7 +407,7 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
                   widget.selected < tabs &&
                   tabs > 0;
               final p = thumbPosition.clamp(0.0, math.max(0, tabs - 1).toDouble());
-              final thumb = hasThumb
+              var thumb = hasThumb
                   ? glassThumbRect(
                       layout: layout,
                       p: p,
@@ -363,6 +416,16 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
                       stretch: !reduceMotion,
                     )
                   : Rect.zero;
+              // Поднятая капля — ×1,15 вокруг центра (выходит за пластину,
+              // как линза iOS 26).
+              final up = _press.value;
+              if (hasThumb && up != 0) {
+                thumb = Rect.fromCenter(
+                  center: thumb.center,
+                  width: thumb.width * (1 + 0.15 * up),
+                  height: thumb.height * (1 + 0.15 * up),
+                );
+              }
               final thumbR = RRect.fromRectAndRadius(
                 thumb,
                 Radius.circular(thumbH / 2),
@@ -370,7 +433,10 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
               // Линза капли — только пока она движется или её тащат.
               _lastThumb = hasThumb ? thumb : null;
               final frac = (p - p.roundToDouble()).abs();
-              final lift = _drag != null ? 1.0 : (frac * 4).clamp(0.0, 1.0);
+              final lift = math.max(
+                _press.value.clamp(0.0, 1.0),
+                _drag != null ? 1.0 : (frac * 4).clamp(0.0, 1.0),
+              );
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (!mounted) return;
                 _publishThumb();
@@ -380,6 +446,8 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
                 width: layout.contentWidth,
                 height: thumbH,
                 child: Stack(
+                  // Поднятая капля выходит за полосу — не обрезать.
+                  clipBehavior: Clip.none,
                   children: [
                     if (hasThumb)
                       Positioned.fromRect(
@@ -486,11 +554,18 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
             );
           }
 
-          final fallback = FrostedHeaderIsland(
-            radius: h / 2,
-            height: h,
-            padding: const EdgeInsets.all(_inset),
-            child: content,
+          // v2 (04.12.2026): вся полоса — стекло под пальцем, как кнопки
+          // островов Telegram iOS 26: растёт, тянется за пальцем, «желе» на
+          // отпускании; прокрутка полосы эффект снимает. Вне v2 GlassTouch
+          // отдаёт остров как есть.
+          final fallback = GlassTouch(
+            shape: const StadiumBorder(),
+            child: FrostedHeaderIsland(
+              radius: h / 2,
+              height: h,
+              padding: const EdgeInsets.all(_inset),
+              child: content,
+            ),
           );
           // 23.11.2026 (владелец): полосы должны быть ровно как основные
           // островки — та же пластина [FrostedHeaderIsland] (со стеклом на

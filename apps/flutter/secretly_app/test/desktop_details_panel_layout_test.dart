@@ -57,13 +57,13 @@ void main() {
     expect(lastRenderError(), isNull);
     expect(find.text('Звонок'), findsOneWidget);
     expect(find.text('Блок'), findsOneWidget);
-    // Высота плитки из макета.
+    // Высота плитки из макета «Desktop Islands» (01.12.2026: было 56).
     expect(
       t.getSize(find.ancestor(
         of: find.text('Звонок'),
         matching: find.byType(AnimatedContainer),
       ).first).height,
-      56,
+      62,
     );
   });
 

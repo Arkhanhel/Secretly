@@ -8,6 +8,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:secretly_app/ui/chat/record_haptics.dart';
 import 'package:secretly_app/ui/chat/voice_recorder_controller.dart';
 
 class _FakeBackend implements VoiceRecorderBackend {
@@ -65,7 +66,7 @@ class _FakePlayer implements VoicePreviewPlayer {
 }
 
 class _Harness {
-  _Harness({Duration startDelay = Duration.zero})
+  _Harness({Duration startDelay = Duration.zero, bool haptics = false})
     : backend = _FakeBackend(startDelay: startDelay) {
     controller = VoiceRecorderController(
       backend: backend,
@@ -75,7 +76,7 @@ class _Harness {
       onHint: hints.add,
       previewPlayer: () => player,
       deleteFile: (path) async => deleted.add(path),
-      haptics: false,
+      haptics: haptics,
     );
   }
 
@@ -101,6 +102,66 @@ Future<void> _hold(WidgetTester t, _Harness h, {Duration speak = const Duration(
 }
 
 void main() {
+  // Разрешение кэшируется на запуск (29.11.2026) — каждая проверка с нуля.
+  setUp(VoiceRecorderController.debugForgetMicGrant);
+  testWidgets('🔴 виброотклик как у Telegram: в начало, без ожидания микрофона; '
+      'порог отмены — щелчок; отмена — одиночный щелчок', (t) async {
+    RecordHaptics.debugLog = <RecordHaptic>[];
+    addTearDown(() => RecordHaptics.debugLog = null);
+    final h = _Harness(
+      startDelay: const Duration(milliseconds: 400),
+      haptics: true,
+    );
+    h.controller.pointerDown(_o);
+    await t.pump(const Duration(milliseconds: 160));
+    // Микрофон ещё запускается (400 мс), а отклик уже был.
+    expect(h.controller.phase.value, VoicePhase.arming);
+    expect(RecordHaptics.debugLog, [RecordHaptic.start]);
+    await t.pump(const Duration(milliseconds: 500));
+    expect(h.controller.phase.value, VoicePhase.holding);
+    expect(RecordHaptics.debugLog, [RecordHaptic.start],
+        reason: 'второго отклика на запуск микрофона нет');
+    h.controller.pointerMove(_o + const Offset(-140, 5));
+    h.controller.pointerMove(_o + const Offset(-10, 5));
+    h.controller.pointerMove(_o + const Offset(-140, 5));
+    expect(RecordHaptics.debugLog,
+        [RecordHaptic.start, RecordHaptic.tick, RecordHaptic.tick],
+        reason: 'щелчок — только при входе за порог');
+    h.controller.pointerUp();
+    await t.pump(const Duration(seconds: 1));
+    expect(RecordHaptics.debugLog!.last, RecordHaptic.commit);
+    expect(RecordHaptics.debugLog, isNot(contains(RecordHaptic.limit)));
+  });
+
+  testWidgets('🔴 порог 0,5 с — от вибрации, а не от включения микрофона '
+      '(замер iPhone 04.12.2026: микрофон +200–300 мс)', (t) async {
+    final h = _Harness(startDelay: const Duration(milliseconds: 300));
+    h.controller.pointerDown(_o);
+    await t.pump(const Duration(milliseconds: 150)); // вибрация
+    await t.pump(const Duration(milliseconds: 300)); // микрофон включился
+    expect(h.controller.phase.value, VoicePhase.holding);
+    await t.pump(const Duration(milliseconds: 250));
+    // Держали 550 мс от вибрации, звука — 250 мс: запись уходит.
+    expect(h.controller.elapsed.value.inMilliseconds, greaterThanOrEqualTo(500));
+    h.controller.pointerUp();
+    await t.pump(const Duration(milliseconds: 50));
+    expect(h.sent, hasLength(1));
+    expect(h.sent.single.duration.inMilliseconds, lessThan(400),
+        reason: 'длительность в сообщении — по звуку, без ожидания микрофона');
+  });
+
+  testWidgets('отпустили до включения микрофона — записи нет', (t) async {
+    final h = _Harness(startDelay: const Duration(milliseconds: 700));
+    h.controller.pointerDown(_o);
+    await t.pump(const Duration(milliseconds: 150));
+    await t.pump(const Duration(milliseconds: 300));
+    expect(h.controller.phase.value, VoicePhase.arming);
+    h.controller.pointerUp();
+    await t.pump(const Duration(milliseconds: 500));
+    expect(h.sent, isEmpty);
+    expect(h.controller.phase.value, VoicePhase.idle);
+  });
+
   testWidgets('короткое касание — подсказка, записи нет', (t) async {
     final h = _Harness();
     h.controller.pointerDown(_o);
@@ -119,7 +180,7 @@ void main() {
     await t.pump();
     expect(h.sent, hasLength(1));
     expect(h.sent.single.path, '/tmp/voice_test.m4a');
-    expect(h.sent.single.waveform, hasLength(48));
+    expect(h.sent.single.waveform, hasLength(64));
     expect(h.sent.single.duration, greaterThan(const Duration(seconds: 1)));
     expect(h.controller.phase.value, VoicePhase.idle);
   });
@@ -133,9 +194,10 @@ void main() {
     h.controller.pointerUp();
     await t.pump(const Duration(milliseconds: 500));
     await t.pump();
-    // Запись не висит: слишком коротко — подсказка и покой.
+    // Запись не висит: слишком коротко — молча в покой (29.11.2026: надписи
+    // «Слишком коротко — удерживайте дольше» больше нет, слово владельца).
     expect(h.controller.phase.value, VoicePhase.idle);
-    expect(h.hints, contains(VoiceHint.tooShort));
+    expect(h.hints, isNot(contains(VoiceHint.tooShort)));
     expect(h.sent, isEmpty);
   });
 
@@ -256,5 +318,15 @@ void main() {
     expect(w, hasLength(8));
     expect(w.reduce((a, b) => a > b ? a : b), 100);
     expect(voiceWaveformFrom(const [], 48), hasLength(48));
+  });
+
+  // 29.11.2026 (владелец: «полоски всегда примерно на одном уровне»).
+  test('огибающая: тихое заметно ниже громкого', () {
+    // Речь по dBFS лежит узко: 0,5 и 0,8 раньше давали 62 и 100.
+    final w = voiceWaveformFrom([0.5, 0.8], 2);
+    expect(w[1], 100);
+    expect(w[0], lessThanOrEqualTo(40));
+    expect(voiceLevelContrast(1.0), 1.0);
+    expect(voiceLevelContrast(0.0), 0.0);
   });
 }

@@ -11,10 +11,50 @@ what the app stores show.
 
 ## [Unreleased]
 
-Planned as 1.8.67 for iOS, Android, macOS and Windows. Version 1.8.66
-(build 654) was prepared but never published, so its changes are listed here
-too. Nothing listed here has reached a published build yet; the section gets
-its version and date on release day.
+Nothing yet.
+
+## [1.9.2] — 2026-12-01 (phones, build 825) and 2026-12-02 (desktop, build 830)
+
+The 1.9 line (1.9.0–1.9.2) for iOS, Android, macOS and Windows. A shorter
+summary than the section below; the full list for phones is the App Store
+text in `docs/RELEASE_1.9_APP_STORE_WHATS_NEW.md` of the source history.
+
+### Security
+- Group calls: new calls are created end-to-end encrypted (signed rollout
+  share at 100 %, up to 20 participants per encrypted call). Encryption is
+  not yet required: a call started from an app without the feature is
+  encrypted only to the server and is labelled "Not end-to-end encrypted".
+- Photos and videos lose their metadata (location, device) before sending;
+  if stripping fails, the file is not sent.
+
+### Added
+- New interface: liquid-glass bars and islands (can be turned off), a new
+  home screen with Chats and Rooms, redesigned Settings with search, a Style
+  screen, six alternate app icons.
+- Messages: chats open at the first unread message, a panel for emoji,
+  stickers and GIFs, spell check, partial selection, voice-message lock and
+  preview, video notes with zoom and camera switch, pinned messages synced in
+  one-to-one chats, a long-message editor.
+- Media: a new viewer, a photo editor that keeps the original, a new send
+  screen (up to 10 items, caption above or below, HD, video without sound),
+  spoilers and view-once media in one-to-one chats.
+- Voice-message transcription on the device (Apple speech recognition on
+  iPhone, Whisper on Android); Premium, with two free tries.
+- Animated reactions, 63 emoji with full-screen effects, new sticker packs,
+  11 animated profile covers, live wallpapers.
+- Desktop: the same features as the phones where the platform allows,
+  delivered through the self-updating macOS app and Windows installer.
+
+### Fixed
+- No sound at the start of some video calls.
+- Delivery marks stuck in the chat list; frames and covers resetting after a
+  restart.
+
+## [1.8.67 – 1.8.68] — 2026-11-18
+
+Released as 1.8.67 and 1.8.68 (build 690 for Android, macOS and Windows).
+Version 1.8.66 (build 654) was prepared but never published, so its changes
+are listed here too.
 
 ### Security
 - Group calls: end-to-end encryption. Each participant encrypts their own

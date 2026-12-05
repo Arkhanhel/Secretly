@@ -133,4 +133,110 @@ void main() {
       reason: 'после ОДНОЙ ступени связь обязана вернуться, а не молчать 30 с',
     );
   });
+
+  // Аудит 27.11.2026, п. 33: 429 на /v1/send засчитывал попытку — шесть
+  // отказов, и сообщение «не отправлено». Теперь отказ лимита не попытка:
+  // пачка останавливается, строки ждут конца паузы и уходят сами.
+  test('🔴 429 при отправке: попытка не в счёт, пачка стоит, потом уходит',
+      () async {
+    final db = await AppDb.openForTesting();
+    final kp = await Ed25519().newKeyPair();
+    var sends = 0;
+    var refuse = true;
+    final client = MockClient((request) async {
+      if (request.url.path != '/v1/send') {
+        return http.Response('{"items":[]}', 200);
+      }
+      sends += 1;
+      if (refuse) return http.Response('rate_limited', 429);
+      return http.Response('{}', 200);
+    });
+    final relay = await build(db: db, httpClient: client, identityKeyPair: kp);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (var i = 0; i < 3; i++) {
+      await db.outboxUpsert(
+        msgId: 'm$i',
+        toDeviceId: 'peer-device',
+        ciphertextB64: 'Y2lwaGVy',
+        ttlSeconds: 3600,
+        state: 'pending',
+        attemptCount: 0,
+        nextRetryAtMs: now - 1,
+        createdAtMs: now + i,
+      );
+    }
+
+    await relay.pumpOutbox();
+    expect(sends, 1, reason: 'после 429 остальные строки в сеть не идут');
+    final counts = await db.outboxStateCounts();
+    expect(counts['failed'] ?? 0, 0);
+    expect(await db.outboxCountByState('sent'), 0);
+
+    // Пауза кончается — будильник сам запускает насос.
+    refuse = false;
+    for (var i = 0; i < 40 && await db.outboxCountByState('sent') < 3; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(await db.outboxCountByState('sent'), 3);
+    expect(sends, 4);
+    await relay.close();
+  });
+
+  // Аудит 27.11.2026, п. 34: пауза проверялась один раз до цикла, и после 429
+  // на первом подтверждении уходили остальные — до 500 запросов в закрытую
+  // дверь, продлевая блокировку ящика и сигналов звонка.
+  test('🔴 429 на первом ACK — остальные ACK ждут, в очереди целы', () async {
+    final db = await AppDb.openForTesting();
+    final kp = await Ed25519().newKeyPair();
+    var acks = 0;
+    final client = MockClient((request) async {
+      if (request.url.path == '/v1/ack') {
+        acks += 1;
+        return http.Response('rate_limited', 429);
+      }
+      return http.Response('{"items":[]}', 200);
+    });
+    final relay = await build(db: db, httpClient: client, identityKeyPair: kp);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (var i = 0; i < 5; i++) {
+      await db.pendingAckUpsert(msgId: 'a$i', seq: i + 1, nowMs: now);
+    }
+
+    await relay.pumpInbox(force: true);
+    for (var i = 0; i < 20 && acks == 0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(acks, 1, reason: 'после 429 подтверждения в сеть не идут');
+    expect((await db.pendingAckList()).length, 5);
+    await relay.close();
+  });
+
+  // ТЗ остатка аудита, Т1.5 (остаток): два принудительных насоса разом —
+  // один запрос /v1/pending, а не два с одного места.
+  test('принудительный насос: второй присоединяется к идущему', () async {
+    final db = await AppDb.openForTesting();
+    final kp = await Ed25519().newKeyPair();
+    var pendingFetches = 0;
+    final client = MockClient((request) async {
+      if (request.url.path.startsWith('/v1/pending/')) pendingFetches++;
+      return http.Response('{"items":[]}', 200);
+    });
+    final relay = await build(db: db, httpClient: client, identityKeyPair: kp);
+    relay.forceInboxSingleFlight = true;
+    await Future.wait([
+      relay.pumpInbox(force: true),
+      relay.pumpInbox(force: true),
+    ]);
+    expect(pendingFetches, 1);
+    // Без доли — как раньше: каждый свой.
+    relay.forceInboxSingleFlight = false;
+    pendingFetches = 0;
+    await Future.wait([
+      relay.pumpInbox(force: true),
+      relay.pumpInbox(force: true),
+    ]);
+    expect(pendingFetches, 2);
+    await relay.close();
+  });
 }

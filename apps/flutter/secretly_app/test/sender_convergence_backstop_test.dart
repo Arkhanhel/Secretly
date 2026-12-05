@@ -19,11 +19,12 @@ void main() {
     required String senderDev,
     required int atMs,
     required String state,
+    String type = 'msg',
   }) =>
       db.insertEvent(
         eventId: id,
         convoId: convo,
-        type: 'msg',
+        type: type,
         senderDeviceId: senderDev,
         ciphertextB64: 'x',
         createdAtMs: atMs,
@@ -214,6 +215,39 @@ void main() {
         contains('peerA'),
       );
 
+      await db.close();
+    },
+  );
+
+  test(
+    '🔴 застрявшая СЛУЖЕБНАЯ запись не будит сброс сессии — детектор видит '
+    'только то, что пересылка умеет переслать (28.11.2026)',
+    () async {
+      final db = await AppDb.openForTesting();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final old = now - 5 * 60 * 1000;
+      // Поле: служебная запись навсегда в 'sent' → сброс при каждом запуске,
+      // а `resend_sweep found=0`.
+      await put(db, id: 's1', convo: 'peerS', senderDev: 'me', atMs: old, state: 'sent', type: 'sys');
+      // Вложение и стикер — пересылка их берёт, детектор обязан видеть.
+      await put(db, id: 'att1', convo: 'peerA', senderDev: 'me', atMs: old, state: 'sent', type: 'att');
+      await put(db, id: 'st1', convo: 'peerT', senderDev: 'me', atMs: old, state: 'sent', type: 'sticker');
+
+      final flagged = await db.convoIdsWithUndeliveredSends(
+        stuckBeforeMs: now - 90 * 1000,
+        minCount: 1,
+      );
+      expect(flagged, isNot(contains('peerS')));
+      expect(flagged, containsAll(<String>['peerA', 'peerT']));
+
+      // И то, что детектор нашёл, пересылка действительно берёт.
+      for (final c in flagged) {
+        final owed = await db.undeliveredDirectSentEvents(
+          convoId: c,
+          stuckBeforeMs: now - 90 * 1000,
+        );
+        expect(owed, isNotEmpty, reason: c);
+      }
       await db.close();
     },
   );

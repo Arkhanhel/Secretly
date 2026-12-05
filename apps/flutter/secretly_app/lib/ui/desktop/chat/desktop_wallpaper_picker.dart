@@ -569,7 +569,9 @@ abstract final class DesktopChatWallpapers {
       final prefs = await SharedPreferences.getInstance();
       for (final key in prefs.getKeys()) {
         if (!key.startsWith(prefix)) continue;
-        final value = prefs.getString(key)?.trim() ?? '';
+        final raw = prefs.getString(key)?.trim() ?? '';
+        // Старые живые обои (до 29.11.2026) — под новыми ключами.
+        final value = raw.isEmpty ? raw : normalizeChatWallpaperId(raw);
         if (value.isNotEmpty && isValidChatWallpaperId(value)) {
           _byChat[key.substring(prefix.length)] = value;
         }

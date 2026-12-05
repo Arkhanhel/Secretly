@@ -34,7 +34,9 @@ import '../media_viewer/media_viewer_screen.dart'
 import '../media_viewer/media_viewer_tokens.dart' show mediaViewerV2Enabled;
 import '../secretly_snackbar.dart';
 import '../wave1_l10n.dart';
+import '../../perf/perf_switches.dart';
 import 'full_bleed_zoom.dart';
+import 'lazy_inline_grid.dart';
 import 'broken_media_box.dart';
 import 'package:secretly_app/ui/apple_controls.dart';
 import 'package:secretly_app/ui/icons/adaptive_icons.dart';
@@ -667,6 +669,14 @@ class ConversationMediaGrid extends StatelessWidget {
 
     final cap = maxItems;
     final count = cap == null ? items.length : math.min(cap, items.length);
+    if (kPerfLazyGallery) {
+      // Те же размеры и места плиток, но строятся только плитки у экрана.
+      return LazyInlineGrid(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        itemCount: count,
+        itemBuilder: (context, index) => _cell(index),
+      );
+    }
     return GridView.builder(
       // INLINE mode: the grid is a plain block inside the page's own scroll —
       // it must never scroll by itself (a nested scrollable used to trap the
@@ -680,19 +690,21 @@ class ConversationMediaGrid extends StatelessWidget {
         crossAxisSpacing: 2,
         mainAxisSpacing: 2,
       ),
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return _MediaGridCell(
-          // Identity is the blob, not the slot: without this a reload that
-          // shifts items would leave each cell showing the previous one's
-          // picture (same index, reused State, no re-resolve).
-          key: ValueKey<String>(item.attachment.blobId),
-          item: item,
-          fetchFile: fetchFile,
-          cachedFile: cachedFile,
-          onTap: () => onItemTap(index),
-        );
-      },
+      itemBuilder: (context, index) => _cell(index),
+    );
+  }
+
+  Widget _cell(int index) {
+    final item = items[index];
+    return _MediaGridCell(
+      // Identity is the blob, not the slot: without this a reload that
+      // shifts items would leave each cell showing the previous one's
+      // picture (same index, reused State, no re-resolve).
+      key: ValueKey<String>(item.attachment.blobId),
+      item: item,
+      fetchFile: fetchFile,
+      cachedFile: cachedFile,
+      onTap: () => onItemTap(index),
     );
   }
 }
@@ -1405,10 +1417,49 @@ class _ConversationMediaGallerySectionState
   Future<ConversationMediaGalleryVm>? _vmFuture;
   String _vmConvoId = '';
 
+  // 🔴 ТЗ остатка аудита, Т2.2 (п. 19). Будущее кэшировалось только по
+  // номеру чата: новое фото при открытой галерее не появлялось, удалённое не
+  // уходило. Теперь по изменениям смотрится дешёвый отпечаток вложений чата
+  // (число, время, сумма rowid), и только при его смене галерея перечитывается
+  // — прежняя страница видна, пока готовится новая.
+  StreamSubscription<void>? _changedSub;
+  Timer? _changedDebounce;
+  String? _mediaSignature;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_rememberSignature());
+    _changedSub = widget.controller.changed.listen((_) {
+      _changedDebounce?.cancel();
+      _changedDebounce = Timer(
+        const Duration(milliseconds: 600),
+        () => unawaited(_reloadIfMediaChanged()),
+      );
+    });
+  }
+
   @override
   void dispose() {
+    _changedDebounce?.cancel();
+    unawaited(_changedSub?.cancel());
     _tabs.dispose();
     super.dispose();
+  }
+
+  Future<void> _rememberSignature() async {
+    _mediaSignature = await widget.controller.conversationMediaSignature(
+      widget.convoId,
+    );
+  }
+
+  Future<void> _reloadIfMediaChanged() async {
+    final next = await widget.controller.conversationMediaSignature(
+      widget.convoId,
+    );
+    if (!mounted || next.isEmpty || next == _mediaSignature) return;
+    _mediaSignature = next;
+    setState(() => _vmFuture = null);
   }
 
   Future<ConversationMediaGalleryVm> _vmFor(String convoId) {
@@ -1492,6 +1543,13 @@ class _ConversationMediaGallerySectionState
           future: _vmFor(convoId),
           builder: (context, snap) {
             final vm = snap.data;
+            // Т2.2: ошибка — объяснение и «Повторить», как на ПК, а не вечный
+            // скелетон. Прежняя страница при ошибке перечитки остаётся.
+            if (vm == null && snap.hasError) {
+              return _GalleryLoadFailed(
+                onRetry: () => setState(() => _vmFuture = null),
+              );
+            }
             if (vm == null) {
               // Compact loading strip — no full-screen placeholder box.
               return const SizedBox(height: 180, child: ShimmerMediaGrid());
@@ -1639,6 +1697,38 @@ class _ConversationMediaGallerySectionState
           },
         ),
       ],
+    );
+  }
+}
+
+/// Т2.2: галерея не загрузилась — сказать об этом и дать повторить.
+class _GalleryLoadFailed extends StatelessWidget {
+  const _GalleryLoadFailed({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 180,
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.error_outline, size: 22, color: scheme.onSurfaceVariant),
+            const SizedBox(height: 8),
+            Text(
+              l10n.desktopGalleryLoadFailed,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: scheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 8),
+            TextButton(onPressed: onRetry, child: Text(l10n.desktopGalleryRetry)),
+          ],
+        ),
+      ),
     );
   }
 }

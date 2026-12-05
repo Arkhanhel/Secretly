@@ -112,6 +112,67 @@ class RoomCallVideoStats {
   bool get isEmpty => width == null && height == null && fps == null;
 }
 
+/// ТЗ звонков п. 3.2 `group_connect_backoff` (30.11.2026).
+///
+/// Прод 30.11: 7 из 29 сессий LiveKit закрыты как DUPLICATE_IDENTITY. При
+/// ошибке `room.connect` (ICE через TURN не успел за 10 с) комната LiveKit не
+/// разбиралась — висели её слушатели и соединение, — а через ≤5 с опрос
+/// создавал новую с тем же identity, и сервер выбивал полуоткрытую старую.
+/// Под флагом: неудачная комната разбирается сразу, следующий вход — после
+/// паузы 2 → 4 → 8 с. Без флага ошибка уходит дальше, как в 817.
+class RoomCallConnectGuard {
+  static bool Function() enabled = _disabled;
+  static bool _disabled() => false;
+
+  int _failures = 0;
+  int _lastFailureAtMs = 0;
+
+  @visibleForTesting
+  static int backoffMs(int failures) {
+    if (failures <= 0) return 0;
+    if (failures == 1) return 2000;
+    if (failures == 2) return 4000;
+    return 8000;
+  }
+
+  /// Бросает, если предыдущая попытка провалилась слишком недавно.
+  void checkBackoff({int? nowMs}) {
+    if (!enabled()) return;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastFailureAtMs < backoffMs(_failures)) {
+      throw StateError('room connect backoff');
+    }
+  }
+
+  void onSuccess() => _failures = 0;
+
+  void onFailure({int? nowMs}) {
+    _failures++;
+    _lastFailureAtMs = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+  }
+
+  /// Разобрать комнату, вход в которую не удался: без висящих слушателей и
+  /// соединения. Ошибки разборки не важны — комната уже не нужна.
+  static Future<void> disposeFailed(
+    lk.Room room,
+    lk.EventsListener<lk.RoomEvent> listener,
+    VoidCallback onChanged,
+  ) async {
+    try {
+      await listener.dispose();
+    } catch (_) {}
+    try {
+      room.removeListener(onChanged);
+    } catch (_) {}
+    try {
+      await room.disconnect();
+    } catch (_) {}
+    try {
+      await room.dispose();
+    } catch (_) {}
+  }
+}
+
 abstract class RoomCallMediaController {
   ValueListenable<RoomCallLocalMediaState> get state;
 
@@ -1012,6 +1073,7 @@ class _LiveKitRoomCallMediaController implements RoomCallMediaController {
     const RoomCallLocalMediaState.idle(),
   );
 
+  final RoomCallConnectGuard _connectGuard = RoomCallConnectGuard();
   lk.Room? _room;
   lk.EventsListener<lk.RoomEvent>? _roomListener;
   RelayRoomCallMediaSession? _session;
@@ -1453,14 +1515,28 @@ class _LiveKitRoomCallMediaController implements RoomCallMediaController {
 
     // Э5: под цензурой — только через сервер и только по TLS на 443. Нет
     // такого TURN — настройка не меняется, иначе созвон не собрался бы вовсе.
-    await room.connect(
-      url,
-      token,
-      connectOptions: roomCallConnectOptions(
-        plan: await _stealthPlan?.call(),
-        autoSubscribe: true,
-      ),
-    );
+    try {
+      _connectGuard.checkBackoff();
+      await room.connect(
+        url,
+        token,
+        connectOptions: roomCallConnectOptions(
+          plan: await _stealthPlan?.call(),
+          autoSubscribe: true,
+        ),
+      );
+      _connectGuard.onSuccess();
+    } catch (e) {
+      if (RoomCallConnectGuard.enabled()) {
+        _connectGuard.onFailure();
+        await RoomCallConnectGuard.disposeFailed(
+          room,
+          listener,
+          _handleRoomChanged,
+        );
+      }
+      rethrow;
+    }
     try {
       await room.startAudio();
     } catch (_) {

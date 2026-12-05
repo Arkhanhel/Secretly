@@ -4,6 +4,8 @@
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+
+import '../motion/glass_touch.dart';
 import '../motion/press_feedback.dart';
 
 class SecretlyGlassFabButton extends StatelessWidget {
@@ -28,7 +30,12 @@ class SecretlyGlassFabButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
 
-    return SizedBox.square(
+    // v2: вся круглая кнопка — стекло (рост +20 pt, блик, «желе»);
+    // PressFeedback внутри отдаёт ей нажатие. Иначе — как было.
+    return GlassTouch(
+      shape: const CircleBorder(),
+      listen: false,
+      child: SizedBox.square(
       dimension: dimension,
       // Кнопка — круг, и размытие обрезается по кругу: со скруглённым
       // квадратом (26 при 56) по углам вокруг круга был светлый ореол.
@@ -60,6 +67,7 @@ class SecretlyGlassFabButton extends StatelessWidget {
           ),
         ),
       ),
+    ),
     );
   }
 }

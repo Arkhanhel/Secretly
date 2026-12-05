@@ -77,7 +77,9 @@ void main() {
       contains('startsWith(kSecretlyHiddenCommandPrefix)'),
     );
     final app = File('lib/app/app_controller.dart').readAsStringSync();
-    expect(app, contains('visibleMessageText(await decryptPlainAsync(e))'));
+    // Выгрузка чата в буфер удалена 27.11.2026 (никто не вызывал, брала 500
+    // старейших) — пути, которым сырая запись ушла бы наружу, больше нет.
+    expect(app, isNot(contains('Future<void> exportChatToClipboard')));
     // Запись действительно читаема любым — потому её и нельзя показывать.
     final raw = _fwd('т', cid: 'c').substring(kForwardCommandPrefix.length);
     expect(utf8.decode(base64Url.decode(raw)), contains('"cid":"c"'));

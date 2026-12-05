@@ -104,8 +104,20 @@ class _XAtlas {
 
   void flush(Canvas c, bool add) {
     if (n == 0) return;
+    final sprite = _glowSprite(_white);
+    if (sprite == null) {
+      // Спрайт ещё загружается (29.11.2026) — те же свечения градиентом.
+      for (var k = 0; k < n; k++) {
+        final i = k * 4, r = _xf[i] * 32;
+        final argb = _cl[k];
+        _glowNoSprite(c, Offset(_xf[i + 2] + r, _xf[i + 3] + r), r,
+            Color(argb | 0xFF000000), ((argb >> 24) & 0xFF) / 255, add && !_fxDay);
+      }
+      n = 0;
+      return;
+    }
     _p.blendMode = add && !_fxDay ? BlendMode.plus : BlendMode.srcOver;
-    c.drawRawAtlas(_glowSprite(_white), Float32List.sublistView(_xf, 0, n * 4), Float32List.sublistView(_rc, 0, n * 4),
+    c.drawRawAtlas(sprite, Float32List.sublistView(_xf, 0, n * 4), Float32List.sublistView(_rc, 0, n * 4),
         Int32List.sublistView(_cl, 0, n), BlendMode.modulate, null, _p);
     n = 0;
   }

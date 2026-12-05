@@ -11,15 +11,36 @@ import 'package:secretly_app/security/backup_password_policy.dart';
 import 'package:secretly_app/security/restore_payload_validation.dart';
 import 'package:secretly_app/security/secure_secrets.dart';
 
+/// Признак «имя задано вручную» у контакта из копии. Нет признака (копия
+/// старой сборки) — `true`: прежнее поведение, переименования человека не
+/// теряются.
+bool safeBackupContactNameIsCustom(Map<dynamic, dynamic> json) {
+  final v = json['display_name_is_custom'];
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  return true;
+}
+
 class SafeBackupContactV1 {
-  const SafeBackupContactV1({required this.profileId, this.displayName});
+  const SafeBackupContactV1({
+    required this.profileId,
+    this.displayName,
+    this.displayNameIsCustom,
+  });
 
   final String profileId;
   final String? displayName;
 
+  /// Имя задано вручную (`null` — копия старой сборки, признака нет).
+  /// Необязательное поле: старые сборки его не читают и ведут себя как
+  /// раньше.
+  final bool? displayNameIsCustom;
+
   Map<String, Object?> toJson() => {
     'profile_id': profileId,
     if (displayName != null) 'display_name': displayName,
+    if (displayName != null && displayNameIsCustom != null)
+      'display_name_is_custom': displayNameIsCustom,
   };
 
   static SafeBackupContactV1 fromJson(Map<String, Object?> json) {
@@ -32,9 +53,13 @@ class SafeBackupContactV1 {
     if (normalizedProfileId.isEmpty) {
       throw StateError('Safe backup missing profile_id');
     }
+    final custom = json['display_name_is_custom'];
     return SafeBackupContactV1(
       profileId: normalizedProfileId,
       displayName: dn is String && dn.trim().isNotEmpty ? dn.trim() : null,
+      displayNameIsCustom: custom is bool
+          ? custom
+          : (custom is num ? custom != 0 : null),
     );
   }
 }

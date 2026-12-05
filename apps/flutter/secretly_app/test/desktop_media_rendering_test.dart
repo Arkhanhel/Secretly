@@ -662,7 +662,7 @@ void main() {
     ).readAsStringSync();
 
     test('🔴 подпись и номер группы — из самого вложения', () {
-      expect(section.contains("text: (payload.caption ?? '').trim(),"), isTrue);
+      expect(section.contains("text: viewOnce ? '' : (payload.caption ?? '').trim(),"), isTrue);
       expect(section.contains('mediaGroupId: payload.mediaGroupId,'), isTrue);
       // Лента — склеенные строки и уходящие пачки снизу.
       expect(section.contains('messages: _threadRowsWithUploads(),'), isTrue);

@@ -10,6 +10,7 @@
 /// ПК, тесты) — шапки прежние.
 library;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
 import 'home_islands.dart';
@@ -20,8 +21,12 @@ class HomeShellScope extends InheritedWidget {
     required this.tab,
     required this.select,
     required this.islands,
+    this.rowTitles,
     required super.child,
   });
+
+  /// Названия ряда [Чаты, Комнаты] — для островка с названием раздела.
+  final List<String>? rowTitles;
 
   /// Текущий раздел.
   final HomeTab tab;
@@ -36,7 +41,9 @@ class HomeShellScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(HomeShellScope old) =>
-      tab != old.tab || islands != old.islands;
+      tab != old.tab ||
+      islands != old.islands ||
+      !listEquals(rowTitles, old.rowTitles);
 }
 
 /// Что сделать в «Контактах», когда до них дойдёт очередь: «+» в Чатах

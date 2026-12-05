@@ -27,7 +27,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kPrimaryButton, kTouchSlop;
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart' show SpringSimulation;
 
+import 'android_jelly.dart';
+import 'glass_touch.dart';
 import 'motion.dart';
 
 /// Перелёт Android `OvershootInterpolator(tension)`.
@@ -42,6 +45,10 @@ class _OvershootCurve extends Curve {
     return u * u * ((tension + 1) * u + tension) + 1.0;
   }
 }
+
+/// Отпускание на «желейном» Android: отклик 0,35 с, отскок 0,42 — перелёт
+/// ≈ 1,5 % при сжатии 6 %, как у iPhone `(w + 2) / w`.
+const MotionSpring _kAndroidReleaseSpring = MotionSpring(0.35, 0.42);
 
 bool get _platformWantsPress {
   if (!kTelegramMotion) return false;
@@ -71,6 +78,11 @@ class _PressFeedbackState extends State<PressFeedback>
   double _overshoot = 1.0;
   int _seq = 0;
 
+  /// Движение v2: кнопка стоит на стеклянном острове — сама не сжимается,
+  /// а поднимает остров (рост, растяжение за пальцем, блик, «желе»), как
+  /// кнопки на стекле Telegram iOS 26. Задано на время одного касания.
+  GlassTouchHandle? _glass;
+
   bool get _ios => defaultTargetPlatform == TargetPlatform.iOS;
 
   AnimationController get _ctrl =>
@@ -78,6 +90,13 @@ class _PressFeedbackState extends State<PressFeedback>
 
   @override
   void dispose() {
+    // Кнопку убрали посреди касания: остров опустить на следующем кадре —
+    // сейчас идёт разборка дерева, и остров сам может уходить из него.
+    final glass = _glass;
+    _glass = null;
+    if (glass != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => glass.pressCancel());
+    }
     _c?.dispose();
     super.dispose();
   }
@@ -106,6 +125,13 @@ class _PressFeedbackState extends State<PressFeedback>
       return;
     }
     if (motionReduced(context)) return;
+    final glass = GlassTouch.maybeOf(context);
+    if (glass != null && glass.acceptsPress) {
+      _glass = glass;
+      _pointer = e.pointer;
+      glass.pressDown(e);
+      return;
+    }
     final size = context.size;
     final w = (size == null || size.width <= 0) ? 44.0 : size.width;
     // (w − 8) / w — как у Telegram; маленьким значкам не даём «схлопнуться»,
@@ -130,12 +156,23 @@ class _PressFeedbackState extends State<PressFeedback>
 
   void _move(PointerMoveEvent e) {
     if (e.pointer != _pointer) return;
+    final glass = _glass;
+    if (glass != null) {
+      glass.pressMove(e);
+      return;
+    }
     if ((e.position - _downAt).distance > kTouchSlop) _cancel();
   }
 
   Future<void> _up(PointerUpEvent e) async {
     if (e.pointer != _pointer) return;
     _pointer = null;
+    final glass = _glass;
+    if (glass != null) {
+      _glass = null;
+      glass.pressUp(e);
+      return;
+    }
     final seq = ++_seq;
     final c = _ctrl..stop();
     try {
@@ -155,6 +192,23 @@ class _PressFeedbackState extends State<PressFeedback>
               curve: Curves.easeIn,
             )
             .orCancel;
+      } else if (androidJellyActive && kAndroidPressSpring) {
+        // «Желейный» Android: отпускание — пружина с перелётом, как на
+        // iPhone, а не кривая фиксированной длины: прерванное нажатие
+        // продолжает движение с той же скоростью.
+        await c
+            .animateWith(
+              SpringSimulation(
+                _kAndroidReleaseSpring.description,
+                c.value,
+                1.0,
+                c.velocity,
+              ),
+            )
+            .orCancel;
+        // Ровно 1,0: при 1,0 слой масштаба не создаётся (пружина
+        // останавливается в допуске, 1,00001 держал бы слой всегда).
+        if (seq == _seq && mounted) c.value = 1.0;
       } else {
         await c
             .animateTo(
@@ -170,10 +224,25 @@ class _PressFeedbackState extends State<PressFeedback>
   }
 
   void _cancelEvent(PointerCancelEvent e) {
-    if (e.pointer == _pointer) _cancel();
+    if (e.pointer != _pointer) return;
+    final glass = _glass;
+    if (glass != null) {
+      _glass = null;
+      _pointer = null;
+      glass.pressUp(e);
+      return;
+    }
+    _cancel();
   }
 
   void _cancel() {
+    final glass = _glass;
+    if (glass != null) {
+      _glass = null;
+      _pointer = null;
+      glass.pressCancel();
+      return;
+    }
     _pointer = null;
     ++_seq;
     _ctrl
@@ -188,6 +257,16 @@ class _PressFeedbackState extends State<PressFeedback>
   @override
   Widget build(BuildContext context) {
     if (!_platformWantsPress) return widget.child;
+    final c0 = widget.child;
+    if (GlassTouch.active && c0 is GlassSurface) {
+      // Кнопка — сам стеклянный остров: он растёт и тянется за пальцем,
+      // как стекло Telegram iOS 26, а не сжимается.
+      return GlassTouch(
+        enabled: _enabled,
+        shape: (c0 as GlassSurface).glassShape,
+        child: c0,
+      );
+    }
     final c = _ctrl;
     final ios = _ios;
     return Listener(

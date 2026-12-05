@@ -232,6 +232,93 @@ List<InlineSpan> buildChatMessageTextSpans({
     text: text,
     mentions: mentions,
   );
+  // Цитаты `> ` (Э3 «Студии текста», 29.11.2026): без них путь прежний.
+  final quotes = _chatQuoteBlocks(text);
+  if (quotes.isEmpty) {
+    return _buildChatInlineSpans(
+      context: context,
+      text: text,
+      normalized: normalized,
+      baseStyle: baseStyle,
+      isOutgoing: isOutgoing,
+      onProfileMentionTap: onProfileMentionTap,
+      onLinkTap: onLinkTap,
+      hlQuery: hlQuery,
+      hlStyle: hlStyle,
+    );
+  }
+  // Упоминания — по месту в исходном тексте; в кусок попадают сдвинутыми.
+  List<MsgMentionV1> mentionsIn(int a, int b) => <MsgMentionV1>[
+    for (final m in normalized)
+      if (m.start >= a && m.end <= b)
+        MsgMentionV1(
+          type: m.type,
+          start: m.start - a,
+          end: m.end - a,
+          profileId: m.profileId,
+        ),
+  ];
+  List<InlineSpan> part(int a, int b, TextStyle style) => _buildChatInlineSpans(
+    context: context,
+    text: text.substring(a, b),
+    normalized: mentionsIn(a, b),
+    baseStyle: style,
+    isOutgoing: isOutgoing,
+    onProfileMentionTap: onProfileMentionTap,
+    onLinkTap: onLinkTap,
+    hlQuery: hlQuery,
+    hlStyle: hlStyle,
+  );
+  final textColor =
+      DefaultTextStyle.of(context).style.merge(baseStyle).color ??
+      Theme.of(context).colorScheme.onSurface;
+  final quoteStyle = baseStyle.copyWith(
+    color: textColor.withValues(alpha: textColor.a * 0.85),
+  );
+  final out = <InlineSpan>[];
+  var cursor = 0;
+  for (final block in quotes) {
+    if (cursor < block.start) {
+      out.addAll(part(cursor, block.start, baseStyle));
+    }
+    final inner = <InlineSpan>[];
+    for (var i = 0; i < block.lines.length; i++) {
+      if (i > 0) inner.add(const TextSpan(text: '\n'));
+      final (a, b) = block.lines[i];
+      inner.addAll(part(a, b, quoteStyle));
+    }
+    out.add(
+      WidgetSpan(
+        // По низу строки: время в конце пузыря встаёт под цитатой, а не в
+        // её середине.
+        alignment: PlaceholderAlignment.bottom,
+        child: _ChatQuoteBlock(
+          spans: inner,
+          style: quoteStyle,
+          barColor: textColor.withValues(alpha: textColor.a * 0.45),
+        ),
+      ),
+    );
+    cursor = block.end;
+  }
+  if (cursor < text.length) {
+    out.addAll(part(cursor, text.length, baseStyle));
+  }
+  return out;
+}
+
+/// Прежний разбор строки без цитат: упоминания, разметка, ссылки.
+List<InlineSpan> _buildChatInlineSpans({
+  required BuildContext context,
+  required String text,
+  required List<MsgMentionV1> normalized,
+  required TextStyle baseStyle,
+  required bool isOutgoing,
+  ValueChanged<String>? onProfileMentionTap,
+  ValueChanged<Uri>? onLinkTap,
+  String? hlQuery,
+  TextStyle? hlStyle,
+}) {
   if (normalized.isEmpty) {
     return _buildChatPlainTextSpans(
       context: context,
@@ -347,6 +434,235 @@ class _MentionChip extends StatelessWidget {
   }
 }
 
+/// Цитата `> ` (29.11.2026): черта слева, текст чуть бледнее, без курсива.
+/// Ширина — по содержимому (фона нет, черта одинакова при любой ширине),
+/// поэтому пузырь не растягивается до предела.
+class _ChatQuoteBlock extends StatelessWidget {
+  const _ChatQuoteBlock({
+    required this.spans,
+    required this.style,
+    required this.barColor,
+  });
+
+  final List<InlineSpan> spans;
+  final TextStyle style;
+  final Color barColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: CustomPaint(
+        painter: _ChatQuoteBarPainter(barColor),
+        child: Padding(
+          padding: const EdgeInsets.only(left: 10),
+          child: Text.rich(
+            TextSpan(style: style, children: spans),
+            // Внешний Text.rich уже масштабирует вставку целиком.
+            textScaler: TextScaler.noScaling,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatQuoteBarPainter extends CustomPainter {
+  const _ChatQuoteBarPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.height <= 0) return;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(0, 0, 3, size.height),
+        const Radius.circular(1.5),
+      ),
+      Paint()..color = color,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_ChatQuoteBarPainter old) => old.color != color;
+}
+
+class _ChatQuoteRange {
+  const _ChatQuoteRange(this.start, this.end, this.lines);
+
+  /// Начало первой строки и конец последней (без её `\n`).
+  final int start;
+  final int end;
+
+  /// Содержимое строк без `> ` — места в исходном тексте.
+  final List<(int, int)> lines;
+}
+
+/// Блоки ```…``` по порядку (как разбор: открытие и ближайшее закрытие).
+List<(int, int)> _chatFenceRanges(String text) {
+  final out = <(int, int)>[];
+  var at = text.indexOf('```');
+  while (at >= 0) {
+    final close = text.indexOf('```', at + 3);
+    if (close < 0) break;
+    out.add((at, close + 3));
+    at = text.indexOf('```', close + 3);
+  }
+  return out;
+}
+
+/// Цитаты: подряд идущие строки, начинающиеся с `> ` (или ровно `>`).
+/// Строка внутри ```…``` или с блоком кода, уходящим за её конец, — не
+/// цитата. Блок из одних пустых `>` — обычный текст.
+List<_ChatQuoteRange> _chatQuoteBlocks(String text) {
+  if (!(text.startsWith('>') || text.contains('\n>'))) {
+    return const <_ChatQuoteRange>[];
+  }
+  final fences = _chatFenceRanges(text);
+  final out = <_ChatQuoteRange>[];
+  var lines = <(int, int)>[];
+  var blockStart = 0;
+  var blockEnd = 0;
+  var hasContent = false;
+  void flush() {
+    if (lines.isNotEmpty && hasContent) {
+      out.add(_ChatQuoteRange(blockStart, blockEnd, lines));
+    }
+    lines = <(int, int)>[];
+    hasContent = false;
+  }
+
+  var lineStart = 0;
+  while (lineStart <= text.length) {
+    var lineEnd = text.indexOf('\n', lineStart);
+    if (lineEnd < 0) lineEnd = text.length;
+    final isMarked =
+        text.startsWith('> ', lineStart) ||
+        (lineEnd - lineStart == 1 && text.startsWith('>', lineStart));
+    final inFence = isMarked &&
+        fences.any(
+          (f) =>
+              (f.$1 < lineStart && lineStart < f.$2) ||
+              (f.$1 >= lineStart && f.$1 < lineEnd && f.$2 > lineEnd),
+        );
+    if (isMarked && !inFence) {
+      if (lines.isEmpty) blockStart = lineStart;
+      final contentStart = math.min(lineStart + 2, lineEnd);
+      lines.add((contentStart, lineEnd));
+      if (text.substring(contentStart, lineEnd).trim().isNotEmpty) {
+        hasContent = true;
+      }
+      blockEnd = lineEnd;
+    } else {
+      flush();
+    }
+    if (lineEnd >= text.length) break;
+    lineStart = lineEnd + 1;
+  }
+  flush();
+  return out;
+}
+
+// Ссылка с текстом `[подпись](https://адрес)` (29.11.2026): только http(s),
+// без скобок и пробелов в адресе, без вложенных `[]` в подписи.
+final RegExp _chatMdLinkPattern = RegExp(
+  r'\[([^\[\]\n]+)\]\((https?:\/\/[^\s()<>"`]+)\)',
+  caseSensitive: false,
+);
+
+class _ChatMdLink {
+  const _ChatMdLink(this.start, this.end, this.display, this.uri);
+  final int start;
+  final int end;
+
+  /// Что видно в пузыре: подпись (при подмене адреса — с настоящим хостом).
+  final String display;
+  final Uri uri;
+}
+
+List<_ChatMdLink> _chatMdLinks(String text) {
+  if (!text.contains('](')) return const <_ChatMdLink>[];
+  final out = <_ChatMdLink>[];
+  for (final m in _chatMdLinkPattern.allMatches(text)) {
+    final uri = _parseChatMessageLinkUri(m.group(2)!);
+    if (uri == null) continue;
+    out.add(
+      _ChatMdLink(m.start, m.end, _chatMdLinkDisplay(m.group(1)!, uri), uri),
+    );
+  }
+  return out;
+}
+
+// Похожее на домен или IP в подписи: `paypal.com`, `https://пример.рф/x`.
+final RegExp _chatLabelHostPattern = RegExp(
+  r'(?:https?:\/\/)?((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+\p{L}{2,}|\d{1,3}(?:\.\d{1,3}){3})',
+  caseSensitive: false,
+  unicode: true,
+);
+
+String _chatNormHost(String host) {
+  final h = host.toLowerCase();
+  return h.startsWith('www.') ? h.substring(4) : h;
+}
+
+/// Защита от подмены: подпись, похожая на другой сайт, не прячет настоящий
+/// адрес — показываем «подпись (хост)». Свой поддомен подписи — не подмена.
+String _chatMdLinkDisplay(String rawLabel, Uri uri) {
+  final label = _stripChatInlineMarkers(rawLabel).trim();
+  if (label.isEmpty) return uri.toString();
+  final host = _chatNormHost(uri.host);
+  for (final m in _chatLabelHostPattern.allMatches(label)) {
+    final shown = _chatNormHost(m.group(1)!);
+    if (shown == host || host.endsWith('.$shown')) continue;
+    return '$label (${uri.host})';
+  }
+  return label;
+}
+
+/// Ссылки с текстом внутри куска: подпись вместо разметки (для спойлера и
+/// строк превью).
+String _replaceChatMdLinks(String text, String Function(String label) label) {
+  if (!text.contains('](')) return text;
+  return text.replaceAllMapped(_chatMdLinkPattern, (m) {
+    if (_parseChatMessageLinkUri(m.group(2)!) == null) return m.group(0)!;
+    return label(m.group(1)!);
+  });
+}
+
+TextStyle _chatLinkStyle(
+  BuildContext context,
+  TextStyle baseStyle,
+  bool isOutgoing,
+) {
+  final cs = Theme.of(context).colorScheme;
+  final linkColor = isOutgoing ? Colors.white : cs.primary;
+  return baseStyle.copyWith(
+    color: linkColor,
+    fontWeight: FontWeight.w700,
+    decoration: TextDecoration.underline,
+    decorationColor: linkColor.withValues(alpha: 0.8),
+  );
+}
+
+/// Ссылка — та же вставка, что у голого адреса: касание открывает адрес.
+InlineSpan _chatLinkSpan({
+  required String text,
+  required Uri uri,
+  required TextStyle linkStyle,
+  required ValueChanged<Uri> onLinkTap,
+}) {
+  return WidgetSpan(
+    alignment: PlaceholderAlignment.baseline,
+    baseline: TextBaseline.alphabetic,
+    child: GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () => onLinkTap(uri),
+      child: Text(text, style: linkStyle),
+    ),
+  );
+}
+
 // Inline formatting markers (Telegram-compatible). Longest markers first so
 // ``` wins over `, etc.
 class _FormatMarker {
@@ -372,13 +688,38 @@ bool chatTextHasFormatting(String text) {
       text.contains('__') ||
       text.contains('~~') ||
       text.contains('||') ||
-      text.contains('`');
+      text.contains('`') ||
+      // Э3 (29.11.2026): ссылка с текстом и цитата.
+      _chatMdLinks(text).isNotEmpty ||
+      _chatQuoteBlocks(text).isNotEmpty;
 }
 
 /// Removes formatting markers, leaving the inner text. Used for chat-list
 /// previews / notifications so they don't show raw `**` etc.
 String stripChatFormattingMarkers(String text) {
   if (!chatTextHasFormatting(text)) return text;
+  // Цитата теряет `> `, ссылка с текстом становится подписью (29.11.2026).
+  final quotes = _chatQuoteBlocks(text);
+  if (quotes.isNotEmpty) {
+    final q = StringBuffer();
+    var at = 0;
+    for (final block in quotes) {
+      for (final (a, b) in block.lines) {
+        // Всё до содержимого строки, кроме самого `> ` (или одинокого `>`).
+        final prefix = a >= 2 && text.startsWith('> ', a - 2) ? 2 : 1;
+        q.write(text.substring(at, a - prefix));
+        q.write(text.substring(a, b));
+        at = b;
+      }
+    }
+    q.write(text.substring(at));
+    text = q.toString();
+  }
+  text = _replaceChatMdLinks(text, (label) => label);
+  return _stripChatInlineMarkers(text);
+}
+
+String _stripChatInlineMarkers(String text) {
   // Ссылки — как есть (см. разбор знаков в ленте): прячем их на время.
   final urls = <String>[];
   final b = StringBuffer();
@@ -437,7 +778,11 @@ List<InlineSpan> _buildChatPlainTextSpans({
   // Знаки разметки внутри ссылки — часть адреса (26.11.2026): ссылка вида
   // `…?__cft__[0]=…&__tn__=…` резалась на первом `__`, текст становился
   // курсивом, а касание открывало обрубок адреса.
-  final urls = _chatUrlSpans(text);
+  // Ссылка с текстом — тоже целиком (29.11.2026): `[a__b](…)` не курсив.
+  final urls = <(int, int)>[
+    ..._chatUrlSpans(text),
+    for (final l in _chatMdLinks(text)) (l.start, l.end),
+  ];
   int markerAt(String token, int from) {
     var at = text.indexOf(token, from);
     while (at >= 0) {
@@ -505,6 +850,7 @@ List<InlineSpan> _buildChatPlainTextSpans({
         inner: inner,
         baseStyle: baseStyle,
         isOutgoing: isOutgoing,
+        onLinkTap: onLinkTap,
       ),
     );
     cursor = bestClose + bestMarker.close.length;
@@ -518,22 +864,43 @@ InlineSpan _buildFormattedSpan({
   required String inner,
   required TextStyle baseStyle,
   required bool isOutgoing,
+  ValueChanged<Uri>? onLinkTap,
 }) {
+  // Ссылка с текстом внутри жирного/курсива/зачёркнутого (29.11.2026);
+  // без неё — прежний один TextSpan.
+  InlineSpan styled(TextStyle style) {
+    final links = _chatMdLinks(inner);
+    if (links.isEmpty) return TextSpan(text: inner, style: style);
+    final children = <InlineSpan>[];
+    var at = 0;
+    for (final l in links) {
+      if (at < l.start) {
+        children.add(TextSpan(text: inner.substring(at, l.start)));
+      }
+      children.add(
+        onLinkTap == null
+            ? TextSpan(text: l.display)
+            : _chatLinkSpan(
+                text: l.display,
+                uri: l.uri,
+                linkStyle: _chatLinkStyle(context, style, isOutgoing),
+                onLinkTap: onLinkTap,
+              ),
+      );
+      at = l.end;
+    }
+    if (at < inner.length) children.add(TextSpan(text: inner.substring(at)));
+    return TextSpan(style: style, children: children);
+  }
+
   switch (kind) {
     case 'bold':
-      return TextSpan(
-        text: inner,
-        style: baseStyle.copyWith(fontWeight: FontWeight.w700),
-      );
+      return styled(baseStyle.copyWith(fontWeight: FontWeight.w700));
     case 'italic':
-      return TextSpan(
-        text: inner,
-        style: baseStyle.copyWith(fontStyle: FontStyle.italic),
-      );
+      return styled(baseStyle.copyWith(fontStyle: FontStyle.italic));
     case 'strike':
-      return TextSpan(
-        text: inner,
-        style: baseStyle.copyWith(decoration: TextDecoration.lineThrough),
+      return styled(
+        baseStyle.copyWith(decoration: TextDecoration.lineThrough),
       );
     case 'code':
       return TextSpan(
@@ -550,7 +917,11 @@ InlineSpan _buildFormattedSpan({
       return WidgetSpan(
         alignment: PlaceholderAlignment.middle,
         child: _SpoilerText(
-          text: inner,
+          // Под спойлером ссылка с текстом — подписью (адрес не виден).
+          text: _replaceChatMdLinks(
+            inner,
+            (label) => _stripChatInlineMarkers(label),
+          ),
           style: baseStyle,
           isOutgoing: isOutgoing,
         ),
@@ -570,6 +941,53 @@ List<InlineSpan> _buildLinkAwareSpans({
   TextStyle? highlightStyle,
 }) {
   if (text.isEmpty) return const <InlineSpan>[];
+  // Ссылка с текстом (29.11.2026): подпись вместо адреса, касание — как у
+  // голой ссылки; без обработчика — просто подпись. Между ними — прежний путь.
+  final mdLinks = _chatMdLinks(text);
+  if (mdLinks.isNotEmpty) {
+    final out = <InlineSpan>[];
+    var at = 0;
+    for (final l in mdLinks) {
+      if (at < l.start) {
+        out.addAll(
+          _buildLinkAwareSpans(
+            context: context,
+            text: text.substring(at, l.start),
+            baseStyle: baseStyle,
+            isOutgoing: isOutgoing,
+            onLinkTap: onLinkTap,
+            highlightQuery: highlightQuery,
+            highlightStyle: highlightStyle,
+          ),
+        );
+      }
+      out.add(
+        onLinkTap == null
+            ? TextSpan(text: l.display)
+            : _chatLinkSpan(
+                text: l.display,
+                uri: l.uri,
+                linkStyle: _chatLinkStyle(context, baseStyle, isOutgoing),
+                onLinkTap: onLinkTap,
+              ),
+      );
+      at = l.end;
+    }
+    if (at < text.length) {
+      out.addAll(
+        _buildLinkAwareSpans(
+          context: context,
+          text: text.substring(at),
+          baseStyle: baseStyle,
+          isOutgoing: isOutgoing,
+          onLinkTap: onLinkTap,
+          highlightQuery: highlightQuery,
+          highlightStyle: highlightStyle,
+        ),
+      );
+    }
+    return out;
+  }
   final links = onLinkTap == null
       ? const <ChatMessageLink>[]
       : extractChatMessageLinks(text);

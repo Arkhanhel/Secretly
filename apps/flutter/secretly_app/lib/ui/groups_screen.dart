@@ -48,6 +48,7 @@ import 'widgets/room_call_presence.dart';
 import 'widgets/room_call_return_banner.dart';
 import 'package:secretly_app/ui/apple_controls.dart';
 import 'package:secretly_app/ui/icons/adaptive_icons.dart';
+import 'widgets/ios_row_separator.dart';
 
 class GroupsScreen extends StatefulWidget {
   const GroupsScreen({super.key, required this.controller});
@@ -61,8 +62,9 @@ class GroupsScreen extends StatefulWidget {
 class _GroupsScreenState extends State<GroupsScreen> {
   static const String _roomFabPeopleAssetPath = AppAssetPaths.roomLottie;
   // Top-bar matte islands (chat-header style).
-  static const double _kListIslandHeight = 48;
-  static const double _kListIslandRadius = 24;
+  // v2: 44 и капсула 22 — как у Telegram (frosted_header_island.dart).
+  static double get _kListIslandHeight => kTopIslandHeight;
+  static double get _kListIslandRadius => kTopIslandRadius;
   static const double _kListActionsIslandWidth = 56;
 
   final Set<String> _selected = <String>{};
@@ -85,8 +87,12 @@ class _GroupsScreenState extends State<GroupsScreen> {
   // unfinished load rendered the "nothing here yet" placeholder. Show a spinner
   // until the first result actually arrives.
   bool _roomsEverLoaded = false;
-  Map<String, CachedRoomCall> _lastActiveRoomCallsById =
+  // Созвоны в строках комнат и плашка — последние известные, а не пусто на
+  // первом кадре нового экрана (04.12.2026).
+  static Map<String, CachedRoomCall> _activeCallsMemo =
       const <String, CachedRoomCall>{};
+  static (CachedRoomCall?, String)? _bannerMemo;
+  Map<String, CachedRoomCall> _lastActiveRoomCallsById = _activeCallsMemo;
   // Memoized rooms query — recomputed only when controller.changeVersion
   // changes, not on every rebuild/animation frame (mirrors the chats list).
   Future<(List<Conversation>, Map<String, CachedRoomCall>)>? _roomsFuture;
@@ -434,6 +440,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
             if (snapshot.hasData) {
               _lastConvos = snapshot.data!.$1;
               _lastActiveRoomCallsById = snapshot.data!.$2;
+              _activeCallsMemo = _lastActiveRoomCallsById;
               _roomsEverLoaded = true;
             }
             final convos = snapshot.data?.$1 ?? _lastConvos;
@@ -489,7 +496,10 @@ class _GroupsScreenState extends State<GroupsScreen> {
             final media = MediaQuery.of(context);
             final bottomInset = media.padding.bottom;
             // Search expands inside the toolbar island now (no bottom field).
-            final appBarInset = media.padding.top + kToolbarHeight;
+            // v2: островок шапки ниже на 4 — строка папок, музыка и звонок
+            // поднимаются на 2 (зазор под шапкой прежний, 4 pt).
+            final appBarInset =
+                media.padding.top + kToolbarHeight - kTopIslandInset;
             // One formula for both platforms: the bar's own footprint plus a single
             // shared gap, so the distance above the bar is identical on iOS and
             // Android instead of two hardcoded numbers.
@@ -814,7 +824,8 @@ class _GroupsScreenState extends State<GroupsScreen> {
                 flexibleSpace: SafeArea(
                   bottom: false,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+                    // v2: островок ниже на полразницы — центр на месте.
+                    padding: EdgeInsets.fromLTRB(8, 4 + kTopIslandInset, 8, 0),
                     child: SizedBox(
                       height: _kListIslandHeight,
                       child: TweenAnimationBuilder<double>(
@@ -865,6 +876,13 @@ class _GroupsScreenState extends State<GroupsScreen> {
                                 centerTitle: home != null
                                     ? _roomsLabel(context)
                                     : null,
+                                centerRowTitles: motionV2Active
+                                    ? home?.rowTitles
+                                    : null,
+                                // 04.12.2026: острова Комнат перетекают в
+                                // острова чата комнаты и сведений о ней.
+                                heroTab: home != null ? HomeTab.rooms : null,
+                                heroEnabled: home?.tab == HomeTab.rooms,
                               );
                             },
                           );
@@ -1103,7 +1121,10 @@ class _GroupsScreenState extends State<GroupsScreen> {
                               SizedBox(width: 52, height: 52, child: leading),
                               const SizedBox(width: 12),
                               Expanded(
-                                child: SizedBox(
+                                child: IosRowSeparator(
+                                  // Тонкая линия iOS под строкой (04.12.2026).
+                                  show: gi + 1 < groups.length && !gapAfterPinned,
+                                  child: SizedBox(
                                   // Крупный шрифт: строка растёт вместе с
                                   // текстом (при обычном — прежние 52).
                                   height: MediaQuery.textScalerOf(context)
@@ -1243,6 +1264,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
                                     ],
                                   ),
                                 ),
+                                ),
                               ),
                             ],
                           ),
@@ -1264,7 +1286,8 @@ class _GroupsScreenState extends State<GroupsScreen> {
             final fabShiftX = mobileBottomNavSettingsFabShiftX(context);
             return Scaffold(
               extendBodyBehindAppBar: true,
-              appBar: buildAppBar(),
+              // v2: при листании Чаты ↔ Комнаты шапка стоит на месте.
+              appBar: HomeRowHeader(page: 1, child: buildAppBar()),
               // Острова v3: «Создать комнату» — в «+» верхнего островка.
               floatingActionButton:
                   !_selectionMode && HomeShellScope.maybeOf(context) == null
@@ -1309,7 +1332,8 @@ class _GroupsScreenState extends State<GroupsScreen> {
                     )
                   : null,
               body: FutureBuilder<(CachedRoomCall?, String)>(
-                future: loadRoomCallBanner(),
+                future: loadRoomCallBanner().then((v) => _bannerMemo = v),
+                initialData: _bannerMemo,
                 builder: (context, roomCallSnap) {
                   final roomCall = roomCallSnap.data?.$1;
                   final roomCallTitle = roomCallSnap.data?.$2 ?? '';

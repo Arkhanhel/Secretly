@@ -254,6 +254,31 @@ class AppDb {
 
   static const _schemaVersion = 69;
 
+  /// Выключатель индексов покоя (03.12.2026, docs/PERF_DB_IDLE_2026-12-03.md).
+  /// `false` — индексы снимаются при следующем открытии (откат одной строкой).
+  @visibleForTesting
+  static const bool kDbIdleIndexes = true;
+
+  /// Три частичных индекса под запросы, которые в покое шли каждые 2–3 с
+  /// полным перебором таблиц (замер Xiaomi 03.12.2026: 6,3 запроса/с при
+  /// погашенном экране, поток базы 15 % ядра). В индекс попадают только
+  /// строки «в работе» и отложенные — обычно единицы. Что возвращают запросы,
+  /// не меняется. Номер схемы не меняется: старые сборки индексов не знают и
+  /// не трогают.
+  @visibleForTesting
+  static const Map<String, String> idleIndexes = <String, String>{
+    'outbox_locked_at_idx':
+        'CREATE INDEX IF NOT EXISTS outbox_locked_at_idx ON outbox(locked_at_ms) '
+        'WHERE locked_at_ms IS NOT NULL;',
+    'outbox_held_deliver_idx':
+        'CREATE INDEX IF NOT EXISTS outbox_held_deliver_idx '
+        'ON outbox(state, deliver_at_ms) WHERE deliver_at_ms > 0;',
+    'events_scheduled_due_idx':
+        'CREATE INDEX IF NOT EXISTS events_scheduled_due_idx '
+        'ON events(local_state, scheduled_at_ms) '
+        'WHERE scheduled_at_ms IS NOT NULL;',
+  };
+
   static String _escapeSqlString(String s) {
     // Minimal SQL string literal escaping for PRAGMA key.
     return s.replaceAll("'", "''");
@@ -2074,6 +2099,8 @@ CREATE TABLE IF NOT EXISTS disappeared_events (
       // the decrypt-failure path — the one path that must never fail.
       await _ensureInboxQuarantineColumns(db);
       await _ensureRoomKeySigningColumns(db);
+      // Индексы покоя (03.12.2026). Последними и без исключений наружу.
+      await ensureIdleIndexes(db);
     }
 
     // The chain lives at class level so it can be tested — see
@@ -2317,7 +2344,10 @@ CREATE TABLE IF NOT EXISTS disappeared_events (
           await db.rawQuery('PRAGMA busy_timeout = 7000;');
         },
         onCreate: (db, version) => _createSchema(db),
-        onOpen: _ensureCriticalTables,
+        onOpen: (db) async {
+          await _ensureCriticalTables(db);
+          await ensureIdleIndexes(db);
+        },
         onUpgrade: (db, oldVersion, newVersion) async {
           await _createSchema(db);
           await _ensureCriticalTables(db);
@@ -2952,7 +2982,22 @@ CREATE TABLE IF NOT EXISTS local_kv (
         where: "event_id = ? AND local_state = 'sent'",
         whereArgs: [id],
       );
-      if (n > 0) _notifyStateChanged(await _convoIdOfEvent(id));
+      if (n > 0) {
+        final convoId = await _convoIdOfEvent(id);
+        // 29.11.2026: переход — в журнал состояний и в разбор «Диагностики».
+        // Без записи красная галочка была невидима в диагностике: у Жени 3
+        // красных на экране, а в разборе последняя — четырёхдневной давности.
+        try {
+          await _recordMessageStateTransition(
+            localEventId: id,
+            previousState: MessageLocalState.sent,
+            newState: MessageLocalState.failed,
+            reasonCode: MessageFailureReason.retryExhausted,
+            convoId: convoId,
+          );
+        } catch (_) {}
+        _notifyStateChanged(convoId);
+      }
       return n > 0;
     } catch (_) {
       return false;
@@ -3454,6 +3499,24 @@ CREATE TABLE IF NOT EXISTS local_kv (
   /// backlog on every start or (worse) never NACK it at all.
   /// К-1 (17.09.2026): ключи подписи сообщений комнаты — закрытое зерно у
   /// автора (`room_send_keys`), открытый ключ у получателя (`room_recv_keys`).
+  /// Индексы покоя: создать (или снять, если выключены). 🔴 Каждый — в своём
+  /// try/catch: индекс только ускоряет, и сбой его создания (нет места,
+  /// занята база) НИКОГДА не должен мешать открыть базу.
+  @visibleForTesting
+  static Future<void> ensureIdleIndexes(Database db) async {
+    for (final entry in idleIndexes.entries) {
+      try {
+        if (kDbIdleIndexes) {
+          await db.execute(entry.value);
+        } else {
+          await db.execute('DROP INDEX IF EXISTS ${entry.key};');
+        }
+      } catch (_) {
+        // Без индекса запросы просто медленнее — как до 03.12.2026.
+      }
+    }
+  }
+
   static Future<void> _ensureRoomKeySigningColumns(Database db) async {
     try {
       await _ensureColumnExists(
@@ -4795,6 +4858,42 @@ CREATE TABLE IF NOT EXISTS room_outbound_wires (
 
   static Future<void> _ensureCriticalTables(Database db) async {
     await _createPendingCallSignalsTable(db);
+    // ТЗ остатка аудита, Т2.5: неотправленные заготовки (снимок, альбом,
+    // аудио) переживают перезапуск. Описание зашифровано ключом содержимого
+    // (в нём подпись). Таблица добавочная — старые сборки её не видят.
+    await db.execute('''
+CREATE TABLE IF NOT EXISTS pending_uploads (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  convo_id TEXT NOT NULL,
+  spec_cipher_b64 TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+''');
+    // Официальный чат «Secretly», этап 1 (27.11.2026): сообщения, которые
+    // собирает само устройство. Тексты — из приложения при показе, здесь
+    // только вид и состояние. Добавочная, вне резервной копии
+    // (`exportTables` берёт таблицы по списку).
+    await db.execute('''
+CREATE TABLE IF NOT EXISTS official_feed (
+  seq INTEGER PRIMARY KEY,
+  post_id TEXT NOT NULL,
+  raw TEXT NOT NULL,
+  sig TEXT NOT NULL,
+  read_at_ms INTEGER
+);
+''');
+    await db.execute('''
+CREATE TABLE IF NOT EXISTS official_notices (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  read_at_ms INTEGER,
+  resolved_at_ms INTEGER,
+  detail TEXT
+);
+''');
     await _createRoomOutboundTables(db);
     await db.execute('''
 CREATE TABLE IF NOT EXISTS events (
@@ -5564,6 +5663,66 @@ CREATE TABLE IF NOT EXISTS deferred_room_inbound (
     );
     if (rows.isEmpty) return null;
     return rows.first;
+  }
+
+  /// Запись состояния сессии «только если строку никто не менял с момента
+  /// чтения» (28.11.2026, ТЗ «доставлено при закрытом приложении», Э0 п. 1).
+  ///
+  /// Шифрование читает сессию, ждёт (ключ подписи, сама шифровка) и пишет. С
+  /// [sessionV3Upsert] (замена всей строки) второй писатель — фоновый разбор,
+  /// оттаявший после заморозки процесса изолят — либо получал тот же номер
+  /// ключа сообщения, либо затирал чужой прогресс приёма. Здесь сравниваются
+  /// корень, ключ DH, обе цепочки и счётчики, какими их прочитали; не совпало
+  /// — ноль строк, и вызывающий шифрует заново по свежему состоянию
+  /// (шифротекст ещё никуда не ушёл). Прочие столбцы (эпоха, рукопожатие) не
+  /// трогаются. Возвращает `true`, если записано.
+  Future<bool> sessionV3CompareAndSwap({
+    required String peerDeviceId,
+    required Map<String, Object?> expected,
+    required String rootKeyB64,
+    required String dhSelfSeedB64,
+    required String dhSelfPubB64,
+    required String? dhRemotePubB64,
+    required String? sendChainKeyB64,
+    required String? recvChainKeyB64,
+    required int ns,
+    required int nr,
+    required int pn,
+  }) async {
+    String str(Object? v) => (v as String?) ?? '';
+    int num0(Object? v) => (v as num?)?.toInt() ?? 0;
+    final changed = await _db.rawUpdate(
+      'UPDATE sessions_v3 SET root_key_b64 = ?, dh_self_seed_b64 = ?, '
+      'dh_self_pub_b64 = ?, dh_remote_pub_b64 = ?, send_chain_key_b64 = ?, '
+      'recv_chain_key_b64 = ?, ns = ?, nr = ?, pn = ?, updated_at_ms = ? '
+      'WHERE peer_device_id = ? AND root_key_b64 = ? AND dh_self_pub_b64 = ? '
+      "AND COALESCE(dh_remote_pub_b64, '') = ? "
+      "AND COALESCE(send_chain_key_b64, '') = ? "
+      "AND COALESCE(recv_chain_key_b64, '') = ? "
+      'AND ns = ? AND nr = ? AND pn = ?',
+      <Object?>[
+        rootKeyB64,
+        dhSelfSeedB64,
+        dhSelfPubB64,
+        dhRemotePubB64,
+        sendChainKeyB64,
+        recvChainKeyB64,
+        ns,
+        nr,
+        pn,
+        DateTime.now().millisecondsSinceEpoch,
+        peerDeviceId,
+        str(expected['root_key_b64']),
+        str(expected['dh_self_pub_b64']),
+        str(expected['dh_remote_pub_b64']),
+        str(expected['send_chain_key_b64']),
+        str(expected['recv_chain_key_b64']),
+        num0(expected['ns']),
+        num0(expected['nr']),
+        num0(expected['pn']),
+      ],
+    );
+    return changed == 1;
   }
 
   Future<void> sessionV3Upsert({
@@ -6623,9 +6782,18 @@ WHERE peer_device_id = ?
       // session with a peer whose session was fine — the exact class of
       // needless proactive reset that И-4 exists to eliminate. The resend query
       // already carried this guard; the DETECTOR did not.
+      //
+      // 🔴 ТЕ ЖЕ ТИПЫ, ЧТО У ПЕРЕСЫЛКИ (28.11.2026, поле: Android владельца).
+      // Детектор считал запись ЛЮБОГО типа в 'sent', а пересылка
+      // ([undeliveredDirectSentEvents]) берёт только msg/att/sticker. Застрявшая
+      // служебная запись давала «сообщения не доходят» → сброс здоровой сессии
+      // при каждом запуске, а пересылать было нечего: `sender_convergence_rekey`
+      // и сразу `resend_sweep found=0`. Детектор и действие обязаны видеть
+      // одно и то же.
       "SELECT convo_id, COUNT(*) AS c FROM events "
       "WHERE local_state = 'sent' "
       "AND COALESCE(scheduled_at_ms, created_at_ms) < ? "
+      "AND type IN ('msg','att','sticker') "
       "AND convo_id NOT LIKE 'group:%' AND convo_id NOT LIKE 'req:%' "
       "GROUP BY convo_id HAVING c >= ?",
       [stuckBeforeMs, minCount],
@@ -10007,6 +10175,122 @@ ORDER BY c.created_at_ms ASC
     );
   }
 
+  /// Т2.5: заменить сохранённые заготовки чата [convoId] на [rows]
+  /// (`id`, `kind`, `spec_cipher_b64`, `created_at_ms`) одной транзакцией.
+  Future<void> pendingUploadsReplaceForConvo(
+    String convoId,
+    List<Map<String, Object?>> rows,
+  ) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction((txn) async {
+      await txn.delete(
+        'pending_uploads',
+        where: 'convo_id = ?',
+        whereArgs: [convoId],
+      );
+      for (final r in rows) {
+        await txn.insert('pending_uploads', {
+          'id': r['id'],
+          'kind': r['kind'],
+          'convo_id': convoId,
+          'spec_cipher_b64': r['spec_cipher_b64'],
+          'created_at_ms': r['created_at_ms'] ?? now,
+          'updated_at_ms': now,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+    });
+  }
+
+  Future<List<Map<String, Object?>>> pendingUploadsAll() =>
+      _db.query('pending_uploads', orderBy: 'created_at_ms ASC');
+
+  /// Официальный чат: все сообщения по времени.
+  Future<List<Map<String, Object?>>> officialNoticesAll() =>
+      _db.query('official_notices', orderBy: 'created_at_ms ASC, id ASC');
+
+  /// Записать изменённые и новые сообщения официального чата одной
+  /// транзакцией.
+  Future<void> officialNoticesUpsert(List<Map<String, Object?>> rows) async {
+    if (rows.isEmpty) return;
+    await _db.transaction((txn) async {
+      for (final r in rows) {
+        await txn.insert(
+          'official_notices',
+          r,
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
+  /// Лента официального чата (этап 2): только посты с верной подписью.
+  Future<List<Map<String, Object?>>> officialFeedAll() =>
+      _db.query('official_feed', orderBy: 'seq ASC');
+
+  Future<int> officialFeedMaxSeq() async {
+    final r = await _db.rawQuery('SELECT COALESCE(MAX(seq), 0) AS m FROM official_feed');
+    return (r.first['m'] as int?) ?? 0;
+  }
+
+  Future<void> officialFeedInsert(List<Map<String, Object?>> rows) async {
+    if (rows.isEmpty) return;
+    await _db.transaction((txn) async {
+      for (final r in rows) {
+        await txn.insert(
+          'official_feed',
+          r,
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+    });
+  }
+
+  Future<int> officialFeedMarkAllRead(int nowMs) => _db.update(
+    'official_feed',
+    {'read_at_ms': nowMs},
+    where: 'read_at_ms IS NULL',
+  );
+
+  /// Отметить прочитанными все непрочитанные сообщения официального чата.
+  Future<int> officialNoticesMarkAllRead(int nowMs) => _db.update(
+    'official_notices',
+    {'read_at_ms': nowMs},
+    where: 'read_at_ms IS NULL',
+  );
+
+  /// Отпечаток вложений чата: число, самое позднее время и сумма rowid
+  /// строк `att`. Меняется при новом, удалённом и заменённом вложении —
+  /// галерея по нему понимает, что пора перечитать (ТЗ остатка, Т2.2).
+  Future<String> attachmentSignature(String convoId) async {
+    final rows = await _db.rawQuery(
+      "SELECT COUNT(*) AS n, COALESCE(MAX(created_at_ms), 0) AS t, "
+      "COALESCE(SUM(rowid), 0) AS r FROM events WHERE convo_id = ? AND type = 'att'",
+      [convoId],
+    );
+    final r = rows.isEmpty ? const <String, Object?>{} : rows.first;
+    return '${r['n']}|${r['t']}|${r['r']}';
+  }
+
+  /// САМЫЕ НОВЫЕ [limit] событий чата — по возрастанию времени, как у
+  /// [listEventsChronological]. Та берёт [limit] самых СТАРЫХ: галерея и
+  /// «Хранилище» длинной переписки не видели свежих вложений, а «удалить
+  /// медиа чата» оставляло их на диске (аудит 27.11.2026, п. 18; тот же
+  /// класс ошибки, что DF-1). [type] — только события этого вида.
+  Future<List<Map<String, Object?>>> listNewestEventsChronological(
+    String convoId, {
+    required int limit,
+    String? type,
+  }) async {
+    final rows = await _db.query(
+      'events',
+      where: type == null ? 'convo_id = ?' : 'convo_id = ? AND type = ?',
+      whereArgs: type == null ? [convoId] : [convoId, type],
+      orderBy: 'created_at_ms DESC, rowid DESC',
+      limit: limit,
+    );
+    return rows.reversed.toList(growable: false);
+  }
+
   Future<int?> groupLatestOwnPostAtMs({
     required String groupId,
     required String senderDeviceId,
@@ -10045,6 +10329,25 @@ ORDER BY c.created_at_ms ASC
     );
     if (rows.isEmpty) return null;
     return (rows.first['created_at_ms'] as num?)?.toInt();
+  }
+
+  /// Н-11 (28.11.2026): время первой своей отправки в беседе ПОСЛЕ [afterMs]
+  /// (с этого момента считается «ответа нет»). Нет такой — null.
+  Future<int?> earliestOwnEventAtMsForConvoAfter({
+    required String convoId,
+    required String senderDeviceId,
+    required int afterMs,
+  }) async {
+    final cid = convoId.trim();
+    final sid = senderDeviceId.trim();
+    if (cid.isEmpty || sid.isEmpty) return null;
+    final rows = await _db.rawQuery(
+      'SELECT MIN(created_at_ms) AS m FROM events '
+      'WHERE convo_id = ? AND sender_device_id = ? AND created_at_ms > ?',
+      <Object?>[cid, sid, afterMs],
+    );
+    if (rows.isEmpty) return null;
+    return (rows.first['m'] as num?)?.toInt();
   }
 
   Future<int?> groupPostingStateNextAllowedAtMs({
@@ -10822,6 +11125,75 @@ ORDER BY c.created_at_ms ASC
     );
   }
 
+  /// Строки карантина, которые МОЖНО пробовать сейчас, — после курсора
+  /// `(afterCreatedAtMs, afterMsgId)`, старые первыми.
+  ///
+  /// 🔴 ТЗ остатка аудита, Т1.1 (п. 35 аудита). [inboxQuarantineListAll]
+  /// берёт 500 старейших, а паузу безнадёжных проверяет уже вызывающий:
+  /// 500 «остывающих» строк закрывали окно, и свежая (например, из NSE iOS —
+  /// без отправителя, её не берёт и заход по отправителю) не пробовалась
+  /// никогда. Условие — ровно обратное `quarantineReplayTooSoonForRow`:
+  /// мало попыток, не пробовалась, часы ушли назад или пауза вышла.
+  Future<List<Map<String, Object?>>> inboxQuarantineListReplayable({
+    required int nowMs,
+    required int hopelessAfterAttempts,
+    required int retryMs,
+    int? afterCreatedAtMs,
+    String? afterMsgId,
+    int limit = 500,
+  }) async {
+    final where = StringBuffer(
+      '(attempts < ? OR last_attempt_at_ms <= 0 OR last_attempt_at_ms > ? '
+      'OR last_attempt_at_ms <= ?)',
+    );
+    final args = <Object>[hopelessAfterAttempts, nowMs, nowMs - retryMs];
+    if (afterCreatedAtMs != null && afterMsgId != null) {
+      where.write(
+        ' AND (created_at_ms > ? OR (created_at_ms = ? AND msg_id > ?))',
+      );
+      args
+        ..add(afterCreatedAtMs)
+        ..add(afterCreatedAtMs)
+        ..add(afterMsgId);
+    }
+    return _db.query(
+      'inbox_quarantine',
+      where: where.toString(),
+      whereArgs: args,
+      orderBy: 'created_at_ms ASC, msg_id ASC',
+      limit: limit,
+    );
+  }
+
+  /// «Остывающие» безнадёжные строки — для редкого повторного NACK (Т1.1),
+  /// давно не напоминавшие первыми.
+  Future<List<Map<String, Object?>>> inboxQuarantineListCooling({
+    required int nowMs,
+    required int hopelessAfterAttempts,
+    required int retryMs,
+    int limit = 200,
+  }) async {
+    return _db.query(
+      'inbox_quarantine',
+      where:
+          'attempts >= ? AND last_attempt_at_ms > 0 '
+          'AND last_attempt_at_ms <= ? AND last_attempt_at_ms > ?',
+      whereArgs: <Object>[hopelessAfterAttempts, nowMs, nowMs - retryMs],
+      orderBy: 'nacked_at_ms ASC',
+      limit: limit,
+    );
+  }
+
+  /// Удаляет все строки карантина от [senderDeviceId] (Т1.1: своя уборка без
+  /// предела 500). Возвращает число удалённых.
+  Future<int> inboxQuarantineDeleteBySender(String senderDeviceId) {
+    return _db.delete(
+      'inbox_quarantine',
+      where: 'sender_device_id = ?',
+      whereArgs: <Object>[senderDeviceId],
+    );
+  }
+
   /// Distinct (non-null) sender device IDs that currently have at least one
   /// quarantined message, each with the timestamp of its OLDEST parked entry
   /// and the parked count. Rows with a null/empty sender are excluded (they
@@ -11036,6 +11408,12 @@ ORDER BY c.created_at_ms ASC
 
   Future<void> pendingAckDelete(String msgId) async {
     await _db.delete('pending_acks', where: 'msg_id = ?', whereArgs: [msgId]);
+  }
+
+  /// Снять отложенные подтверждения номеров НИЖЕ [seq] — тех, которых relay
+  /// уже не держит (ПК, 01.12.2026; см. `RelayClient.desktopCatchUp`).
+  Future<int> pendingAckDeleteBelowSeq(int seq) async {
+    return _db.delete('pending_acks', where: 'seq < ?', whereArgs: [seq]);
   }
 
   Future<List<Map<String, Object?>>> pendingAckList({int limit = 500}) async {
@@ -11568,6 +11946,38 @@ ORDER BY c.created_at_ms ASC
 
   /// Время сообщения с логическим id [payloadEventId] в переписке
   /// [convoId]; `null` — такого сообщения здесь нет.
+  /// Сколько событий переписки [convoId] не старше [createdAtMs] (29.11.2026,
+  /// переход к закреплённому за один шаг): ровно столько строк нужно окну
+  /// ленты (`listEvents` — новейшие по `created_at_ms`), чтобы в нём было
+  /// сообщение этого времени.
+  Future<int> countEventsAtOrAfter({
+    required String convoId,
+    required int createdAtMs,
+  }) async {
+    final rows = await _db.rawQuery(
+      'SELECT COUNT(*) AS c FROM events WHERE convo_id = ? AND created_at_ms >= ?',
+      [convoId, createdAtMs],
+    );
+    return (rows.first['c'] as num?)?.toInt() ?? 0;
+  }
+
+  /// Время [n]-го события переписки, новее [afterMs] (29.11.2026, лента как
+  /// у Telegram: окно вокруг сообщения). `null` — новее меньше [n].
+  Future<int?> createdAtOfNthNewer({
+    required String convoId,
+    required int afterMs,
+    required int n,
+  }) async {
+    if (n < 1) return null;
+    final rows = await _db.rawQuery(
+      'SELECT created_at_ms FROM events WHERE convo_id = ? AND created_at_ms > ? '
+      'ORDER BY created_at_ms ASC, rowid ASC LIMIT 1 OFFSET ?',
+      [convoId, afterMs, n - 1],
+    );
+    if (rows.isEmpty) return null;
+    return (rows.first['created_at_ms'] as num?)?.toInt();
+  }
+
   Future<int?> payloadEventCreatedAtMs({
     required String convoId,
     required String payloadEventId,
@@ -12514,10 +12924,15 @@ HAVING COUNT(*) > 1;
     );
   }
 
+  /// [beforeEventId] (аудит 27.11.2026, п. 27): вместе с [beforeCreatedAtMs]
+  /// — составной курсор «время + порядок вставки». Порядок выдачи
+  /// `created_at_ms DESC, rowid DESC`, а курсор был только временем: строки
+  /// той же миллисекунды за границей страницы пропускались навсегда.
   Future<List<Map<String, Object?>>> listEvents(
     String convoId, {
     int limit = 100,
     int? beforeCreatedAtMs,
+    String? beforeEventId,
   }) {
     // PR7: optional `beforeCreatedAtMs` filter for the desktop
     // "Load older" affordance. When provided, returns only events
@@ -12526,8 +12941,7 @@ HAVING COUNT(*) > 1;
     final where = StringBuffer('convo_id = ?');
     final args = <Object>[convoId];
     if (beforeCreatedAtMs != null && beforeCreatedAtMs > 0) {
-      where.write(' AND created_at_ms < ?');
-      args.add(beforeCreatedAtMs);
+      _writeBeforeCursor(where, args, beforeCreatedAtMs, beforeEventId);
     }
     return _db.query(
       'events',
@@ -12536,6 +12950,31 @@ HAVING COUNT(*) > 1;
       orderBy: 'created_at_ms DESC, rowid DESC',
       limit: limit,
     );
+  }
+
+  /// Условие «старше курсора». Без [eventId] — как раньше, строго старше
+  /// [ms]. С ним — ещё и строки той же миллисекунды, вставленные раньше
+  /// строки-курсора; строка удалена — снова только «старше [ms]».
+  static void _writeBeforeCursor(
+    StringBuffer where,
+    List<Object> args,
+    int ms,
+    String? eventId,
+  ) {
+    final id = eventId?.trim() ?? '';
+    if (id.isEmpty) {
+      where.write(' AND created_at_ms < ?');
+      args.add(ms);
+      return;
+    }
+    where.write(
+      ' AND (created_at_ms < ? OR (created_at_ms = ? AND rowid < '
+      'COALESCE((SELECT rowid FROM events WHERE event_id = ?), -1)))',
+    );
+    args
+      ..add(ms)
+      ..add(ms)
+      ..add(id);
   }
 
   /// Lists a room's system events (membership changes, settings edits, etc.)
@@ -12586,8 +13025,13 @@ HAVING COUNT(*) > 1;
   /// [beforeCreatedAtMs] excludes rows ≥ the supplied timestamp. Pass
   /// the `created_at_ms` of the oldest event in the previous page to
   /// step backwards through the archive.
+  /// [beforeEventId] (аудит 27.11.2026, п. 27): вместе с [beforeCreatedAtMs]
+  /// — составной курсор «время + порядок вставки». Порядок выдачи
+  /// `created_at_ms DESC, rowid DESC`, а курсор был только временем: строки
+  /// той же миллисекунды за границей страницы пропускались навсегда.
   Future<List<Map<String, Object?>>> listRecentEventsForPeerSync({
     int? beforeCreatedAtMs,
+    String? beforeEventId,
     String? convoId,
     int limit = 50,
     bool includeGroups = true,
@@ -12602,8 +13046,7 @@ HAVING COUNT(*) > 1;
       args.add(convoId);
     }
     if (beforeCreatedAtMs != null && beforeCreatedAtMs > 0) {
-      where.write(' AND created_at_ms < ?');
-      args.add(beforeCreatedAtMs);
+      _writeBeforeCursor(where, args, beforeCreatedAtMs, beforeEventId);
     }
     return _db.query(
       'events',
@@ -13406,7 +13849,10 @@ HAVING COUNT(*) > 1;
         'correlation_id',
         'payload_event_id',
       ],
-      where: "deliver_at_ms > ? AND state = ?",
+      // `deliver_at_ms > 0` — близнец условия частичного индекса
+      // outbox_held_deliver_idx (03.12.2026): SQLite не выводит его из
+      // `> ?`. Выборку не меняет — nowMs всегда больше 0.
+      where: "deliver_at_ms > ? AND state = ? AND deliver_at_ms > 0",
       whereArgs: [nowMs, OutboxSendState.sent],
       orderBy: 'deliver_at_ms ASC',
       limit: 100,
@@ -13581,6 +14027,10 @@ HAVING COUNT(*) > 1;
     required String status,
     required int createdAtMs,
     required int updatedAtMs,
+    /// Э0 п. 4 (28.11.2026): пропустить NACK («перешли заново»). До сих пор
+    /// фильтр ниже выбрасывал его молча — NACK не уходил ни разу. Включает
+    /// только вызывающий под долей `nack_store_share`.
+    bool allowNack = false,
   }) async {
     final cleanedPeerDeviceId = peerDeviceId.trim();
     final cleanedPayloadEventId = payloadEventId.trim();
@@ -13591,7 +14041,9 @@ HAVING COUNT(*) > 1;
       return;
     }
     if (normalizedStatus != MessageReceiptState.delivered &&
-        normalizedStatus != MessageReceiptState.read) {
+        normalizedStatus != MessageReceiptState.read &&
+        !(allowNack &&
+            normalizedStatus == MessageReceiptState.nackUndecryptable)) {
       return;
     }
 

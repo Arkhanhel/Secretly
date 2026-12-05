@@ -21,7 +21,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # файл отставал на сотню сборок, и собранное ушло с номером МЕНЬШЕ того, что
 # стоял на устройстве. Установка такой сборки либо отвергается, либо сталкивает
 # старый код с новой схемой базы, а миграции односторонние.
-version: 1.8.62+635
+version: 1.9.2+825
 
 # Лицензия определяется файлом LICENSE в корне (AGPL-3.0-only);
 # отдельного поля license в pubspec не предусмотрено.
@@ -226,13 +226,13 @@ flutter:
   # premium "black hole" profile cover — real Schwarzschild lensing.
   shaders:
     - assets/shaders/black_hole.frag
-    # «Обои проводят сообщение»: волна света вдоль сети дудлов. Читает
-    # запечённое поле расстояний assets/wallpaper_fx/pattern_field.png
-    # (tools/bake_wallpaper_field.py).
-    - assets/shaders/wallpaper_pulse.frag
+    # Живые обои (29.11.2026): градиент из 4 точек, один проход на кадр.
+    - assets/shaders/wallpaper_gradient.frag
     # SecretlyGlass — своё жидкое стекло одним проходом (23.11.2026,
     # docs/LIQUID_GLASS_PLAN_2026-11-23.md).
     - assets/shaders/secretly_glass.frag
+    # Затухание списков без отдельного слоя (05.12.2026, kPerfCheapFades).
+    - assets/shaders/edge_fade_backdrop.frag
 
   assets:
     # Наборы стикеров дизайнера (.tgs, 24.11.2026): премиум и «Детки».

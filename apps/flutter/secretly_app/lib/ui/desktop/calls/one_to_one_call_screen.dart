@@ -121,7 +121,9 @@ bool _canShareScreen(CallState s) =>
 String _statusLabel(CallState s, AppLocalizations l10n, {int? nowMs}) {
   switch (s.phase) {
     case CallPhase.ringingOutgoing:
-      return l10n.desktopCallDialing;
+      return s.remoteRinging
+          ? l10n.callStatusRingingRemote
+          : l10n.desktopCallDialing;
     case CallPhase.connecting:
       return l10n.desktopCallConnecting;
     case CallPhase.reconnecting:

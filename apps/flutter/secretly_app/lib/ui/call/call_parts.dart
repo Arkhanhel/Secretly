@@ -21,6 +21,8 @@ import 'package:flutter/material.dart';
 
 import '../icons/adaptive_icons.dart';
 import '../motion/motion.dart';
+import '../motion/press_feedback.dart';
+import '../motion/glass_touch.dart';
 
 const Color kCallBg = Color(0xFF0B1016);
 const Color kCallRed = Color(0xFFE5484D);
@@ -635,7 +637,7 @@ class CallDockButton extends StatelessWidget {
       label: label,
       excludeSemantics: true,
       toggled: danger ? null : (semanticOn ?? inverted),
-      child: GestureDetector(
+      child: _dockPress(GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         onLongPress: onLongPress,
@@ -674,7 +676,7 @@ class CallDockButton extends StatelessWidget {
             ),
           ],
         ),
-      ),
+      )),
     );
   }
 }
@@ -822,3 +824,8 @@ List<String> callKeyEmoji(List<int> digest) {
     for (var i = 0; i < 4; i++) kCallKeyEmoji[(bits >> (18 - i * 6)) & 63],
   ];
 }
+
+/// Движение v2: кнопки звонка жмутся и пружинят, как кнопки Telegram
+/// (`PressFeedback`). Вне v2 — как было, без отклика.
+Widget _dockPress(Widget button) =>
+    GlassTouch.active ? PressFeedback(child: button) : button;

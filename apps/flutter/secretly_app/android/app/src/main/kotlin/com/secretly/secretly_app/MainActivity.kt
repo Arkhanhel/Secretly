@@ -287,6 +287,12 @@ class MainActivity : FlutterFragmentActivity() {
     private val mediaStoreExecutor: java.util.concurrent.ExecutorService =
         java.util.concurrent.Executors.newSingleThreadExecutor()
 
+    // Аудит 27.11.2026, п. 12: копирование присланного через «Поделиться»
+    // шло в главном потоке Activity — большое видео или файл из облака
+    // держали интерфейс (риск ANR). Один поток: пачки идут по очереди.
+    private val shareCopyExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor()
+
     /** Title/artist via the SYSTEM parser, or null when it finds none. */
     private fun readMusicTags(path: String): Map<String, String>? {
         val retriever = android.media.MediaMetadataRetriever()
@@ -302,6 +308,42 @@ class MainActivity : FlutterFragmentActivity() {
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { out["artist"] = it }
             if (out.isEmpty()) null else out
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+                // best-effort
+            }
+        }
+    }
+
+    /** Embedded cover art (ID3 APIC / MP4 covr) as a ≤256 px JPEG, or null. */
+    private fun readMusicArtwork(path: String): ByteArray? {
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val raw = retriever.embeddedPicture ?: return null
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 256 && bounds.outHeight / (sample * 2) >= 256) {
+                sample *= 2
+            }
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return null
+            val side = minOf(bmp.width, bmp.height)
+            val target = minOf(side, 256)
+            val square = android.graphics.Bitmap.createBitmap(
+                bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side,
+            )
+            val scaled = if (target == side) square
+                else android.graphics.Bitmap.createScaledBitmap(square, target, target, true)
+            val out = java.io.ByteArrayOutputStream()
+            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+            out.toByteArray()
         } catch (_: Throwable) {
             null
         } finally {
@@ -372,6 +414,8 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // Умные правки ✨ на устройстве (29.11.2026), см. SmartEditChannel.kt.
+        SmartEditChannel.register(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "secretly/log").setMethodCallHandler { call, result ->
             if (call.method == "log") {
                 val tag = call.argument<String>("tag") ?: "Secretly"
@@ -832,6 +876,47 @@ class MainActivity : FlutterFragmentActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "secretly/haptics").setMethodCallHandler { call, result ->
             when (call.method) {
+                // 29.11.2026: отклик записи голосового и кружка — предопределённые
+                // эффекты мотора (одинаково на разных телефонах, не зависят от
+                // настройки «Виброотклик при касании», которую MIUI часто глушит).
+                "effect" -> {
+                    try {
+                        val name = call.argument<String>("name") ?: "click"
+                        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val manager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                            manager?.defaultVibrator
+                        } else {
+                            @Suppress("DEPRECATION")
+                            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                        }
+                        if (vibrator == null || !vibrator.hasVibrator()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val effect = when (name) {
+                                "tick" -> VibrationEffect.EFFECT_TICK
+                                "heavy" -> VibrationEffect.EFFECT_HEAVY_CLICK
+                                else -> VibrationEffect.EFFECT_CLICK
+                            }
+                            vibrator.vibrate(VibrationEffect.createPredefined(effect))
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val (ms, amp) = when (name) {
+                                "tick" -> 8L to 90
+                                "heavy" -> 30L to 255
+                                else -> 15L to 180
+                            }
+                            vibrator.vibrate(VibrationEffect.createOneShot(ms, amp))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            vibrator.vibrate(if (name == "tick") 8L else 15L)
+                        }
+                        result.success(true)
+                    } catch (error: Exception) {
+                        result.success(false)
+                    }
+                }
+
                 "keyboardTap" -> {
                     try {
                         val handled = window?.decorView?.performHapticFeedback(
@@ -1342,6 +1427,20 @@ class MainActivity : FlutterFragmentActivity() {
                     result.success(null)
                 }
 
+                // 27.11.2026: уведомления приложения выключены в настройках
+                // системы — внутренний сигнал тоже молчит (как Telegram).
+                "cuePolicy" -> {
+                    var enabled = true
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            enabled = nm.areNotificationsEnabled()
+                        }
+                    } catch (_: Exception) {
+                    }
+                    result.success(mapOf("sound" to enabled, "vibrate" to enabled))
+                }
+
                 else -> result.notImplemented()
             }
         }
@@ -1422,13 +1521,22 @@ class MainActivity : FlutterFragmentActivity() {
         // уходили без подписи. Читает система (MediaMetadataRetriever) — разбор
         // чужого файла остаётся в ОС. Dart: lib/media/music_tags.dart.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "secretly/music_tags").setMethodCallHandler { call, result ->
-            if (call.method != "read") {
+            if (call.method != "read" && call.method != "artwork") {
                 result.notImplemented()
                 return@setMethodCallHandler
             }
             val path = call.argument<String>("path")
             if (path.isNullOrBlank()) {
                 result.error("bad_args", "path is required", null)
+                return@setMethodCallHandler
+            }
+            if (call.method == "artwork") {
+                // Обложка песни (04.12.2026): картинка из самого файла,
+                // уменьшенная до 256 px — в пузыре круг 44 pt.
+                musicTagsExecutor.execute {
+                    val bytes = readMusicArtwork(path)
+                    runOnUiThread { result.success(bytes) }
+                }
                 return@setMethodCallHandler
             }
             musicTagsExecutor.execute {
@@ -1526,8 +1634,25 @@ class MainActivity : FlutterFragmentActivity() {
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE && !envelopeView) {
             return
         }
-        val payload = (if (envelopeView) buildEnvelopeViewPayload(i) else buildSharePayload(i))
-            ?: return
+        // Снимаем действие сразу: копия идёт в фоне, и повторный вызов (из
+        // onListen) не должен начать её второй раз. Раньше при провале всех
+        // копий действие не снималось, и копирование повторялось.
+        val shareIntent = Intent(i)
+        i.action = null
+        shareCopyExecutor.execute {
+            val payload = (
+                try {
+                    if (envelopeView) buildEnvelopeViewPayload(shareIntent) else buildSharePayload(shareIntent)
+                } catch (error: Exception) {
+                    Log.w("SecretlyShare", "build share payload failed: ${error.message}")
+                    null
+                }
+            ) ?: return@execute
+            runOnUiThread { deliverSharePayload(payload) }
+        }
+    }
+
+    private fun deliverSharePayload(payload: Map<String, Any?>) {
         val sink = shareIntentSink
         if (sink == null) {
             pendingSharePayload = payload
@@ -1535,7 +1660,6 @@ class MainActivity : FlutterFragmentActivity() {
             pendingSharePayload = null
             trySink(sink, payload)
         }
-        i.action = null
     }
 
     private fun isOfflineEnvelopeView(intent: Intent): Boolean {
@@ -1558,21 +1682,28 @@ class MainActivity : FlutterFragmentActivity() {
         } else {
             getShareStreamUri(intent)?.let { listOf(it) } ?: emptyList()
         }
+        // Аудит 27.11.2026, п. 13: файл, который не удалось скопировать,
+        // выпадал молча — уходили остальные без слова. Теперь Dart узнаёт,
+        // сколько не вышло (`failed`; старый Dart незнакомое поле пропускает).
+        var failed = 0
         for (uri in uris) {
             val copied = copySharedUriToCache(uri, fallbackMime)
             if (copied != null) {
                 files.add(copied)
+            } else {
+                failed++
             }
         }
         val text = (intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
             ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
             ?: "").trim()
-        if (files.isEmpty() && text.isEmpty()) {
+        if (files.isEmpty() && text.isEmpty() && failed == 0) {
             return null
         }
         return mapOf(
             "files" to files,
             "text" to text.takeIf { it.isNotEmpty() },
+            "failed" to failed,
         )
     }
 
@@ -1694,6 +1825,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun copySharedUriToCache(uri: Uri, fallbackMime: String?): Map<String, Any?>? {
+        var outFile: File? = null
         return try {
             val resolver = applicationContext.contentResolver
             val mime = resolver.getType(uri)
@@ -1704,19 +1836,22 @@ class MainActivity : FlutterFragmentActivity() {
             val safeName = sanitizeFileName(displayName).ifBlank { "shared" }
             val incomingShareDir = File(this.cacheDir, "incoming_share").apply { mkdirs() }
             pruneOldShareCache(incomingShareDir)
-            val outFile = File(incomingShareDir, "${System.currentTimeMillis()}_${UUID.randomUUID()}_$safeName")
+            val target = File(incomingShareDir, "${System.currentTimeMillis()}_${UUID.randomUUID()}_$safeName")
+            outFile = target
             resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(outFile).use { output ->
+                FileOutputStream(target).use { output ->
                     input.copyTo(output)
                 }
             } ?: return null
             mapOf(
-                "path" to outFile.absolutePath,
+                "path" to target.absolutePath,
                 "mime" to mime,
                 "name" to displayName,
             )
         } catch (error: Exception) {
             Log.w("SecretlyShare", "copy shared uri failed: ${error.message}")
+            // Аудит п. 13: недописанная копия не остаётся в кеше.
+            runCatching { outFile?.delete() }
             null
         }
     }
@@ -2293,6 +2428,13 @@ class MainActivity : FlutterFragmentActivity() {
     private fun handleOpenConvoIntent(intent: Intent?) {
         val i = intent ?: return
         if (i.action != ACTION_OPEN_CONVO) return
+        // 03.12.2026: запуск из «Недавних» после выгрузки процесса приносит
+        // СТАРЫЙ intent нажатия на уведомление — тот чат открывался снова
+        // при каждом запуске. Из истории — не открываем.
+        if ((i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            i.action = null
+            return
+        }
         val convoId = (i.getStringExtra("convo_id") ?: "").trim()
         if (convoId.isEmpty()) return
         if (BuildConfig.DEBUG) {

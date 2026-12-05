@@ -49,6 +49,10 @@ class SendMediaResult {
     required this.sendAsFiles,
     required this.grouped,
     required this.caption,
+    this.spoiler = false,
+    this.viewOnce = false,
+    this.silent = false,
+    this.captionAbove = false,
   });
 
   final List<OutgoingFile> files;
@@ -56,8 +60,21 @@ class SendMediaResult {
   final bool grouped;
   final String caption;
 
-  List<OutgoingGroup> get groups =>
-      planOutgoingGroups(files, sendAsFiles: sendAsFiles, grouped: grouped);
+  /// · КАК НА ТЕЛЕФОНЕ (SendFlow, 01.12.2026): снимки под спойлером,
+  /// одноразовый просмотр, без звука, подпись над медиа.
+  final bool spoiler;
+
+  /// Одноразовое уходит по одному и без подписи (подпись — отдельным
+  /// сообщением перед ним), как у телефона.
+  final bool viewOnce;
+  final bool silent;
+  final bool captionAbove;
+
+  List<OutgoingGroup> get groups => planOutgoingGroups(
+    files,
+    sendAsFiles: sendAsFiles,
+    grouped: grouped && !viewOnce,
+  );
 }
 
 /// Окно закрыли, ничего не отправив. Подпись возвращается туда, откуда
@@ -79,6 +96,7 @@ Future<Object> showSendMediaDialog(
   String? notice,
   Future<List<String>> Function()? onPickMore,
   Listenable? closeWhen,
+  bool spoilerSupported = false,
 }) async {
   final echo = ValueNotifier<String>(caption);
   try {
@@ -99,6 +117,7 @@ Future<Object> showSendMediaDialog(
         onPickMore: onPickMore,
         captionEcho: echo,
         closeWhen: closeWhen,
+        spoilerSupported: spoilerSupported,
       ),
     );
     // Окно могли закрыть и не нашими кнопками — подпись не теряем и тогда.
@@ -106,6 +125,17 @@ Future<Object> showSendMediaDialog(
   } finally {
     echo.dispose();
   }
+}
+
+/// [moved] встаёт на место [target]; остальные сдвигаются. Тот же список
+/// (`identical`) — если двигать нечего.
+List<T> reorderOutgoing<T>(List<T> files, T moved, T target) {
+  final from = files.indexOf(moved);
+  final to = files.indexOf(target);
+  if (from < 0 || to < 0 || from == to) return files;
+  final next = List<T>.of(files)..removeAt(from);
+  next.insert(to, moved);
+  return next;
 }
 
 class SendMediaDialog extends StatefulWidget {
@@ -121,6 +151,7 @@ class SendMediaDialog extends StatefulWidget {
     this.onPickMore,
     this.captionEcho,
     this.closeWhen,
+    this.spoilerSupported = false,
   });
 
   final Animation<double>? animation;
@@ -145,6 +176,9 @@ class SendMediaDialog extends StatefulWidget {
   /// отдаёт подпись назад ([SendMediaDismissed]).
   final Listenable? closeWhen;
 
+  /// Все устройства собеседника умеют спойлер и одноразовое (`msx1`).
+  final bool spoilerSupported;
+
   @override
   State<SendMediaDialog> createState() => _SendMediaDialogState();
 }
@@ -161,6 +195,9 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
   ];
   late bool _asFiles = widget.initialSendAsFiles;
   bool _grouped = true;
+  bool _spoiler = false;
+  bool _viewOnce = false;
+  bool _captionAbove = false;
   late final TextEditingController _caption = TextEditingController(
     text: widget.initialCaption,
   );
@@ -225,6 +262,18 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
     );
   }
 
+  /// Файл перетащили на место другого — порядок окна становится порядком
+  /// отправки (альбом собирается заново, см. [planOutgoingGroups]).
+  void _move(OutgoingFile moved, OutgoingFile target) {
+    final next = reorderOutgoing(_files, moved, target);
+    if (identical(next, _files)) return;
+    setState(() {
+      _files
+        ..clear()
+        ..addAll(next);
+    });
+  }
+
   void _remove(OutgoingFile f) {
     setState(() => _files.remove(f));
     // Последний убран — окно больше не о чем, как в Telegram.
@@ -256,7 +305,7 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
     });
   }
 
-  Future<void> _send() async {
+  Future<void> _send({bool silent = false}) async {
     if (_files.isEmpty || _sending || _closed) return;
     setState(() => _sending = true);
     // Отправлять можно, только когда известно, ЧТО отправлять: HEIC ещё
@@ -276,6 +325,10 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
         sendAsFiles: _asFiles,
         grouped: _grouped,
         caption: _caption.text.trim(),
+        spoiler: _spoiler && !_asFiles,
+        viewOnce: _viewOnce && !_asFiles,
+        silent: silent,
+        captionAbove: _captionAbove && !_asFiles && !_viewOnce,
       ),
     );
   }
@@ -311,6 +364,49 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
                 : FluentIcons.group_24_regular,
             onTap: () => setState(() => _grouped = !_grouped),
           ),
+      ],
+      // Спойлер и одноразовое — только снимкам и роликам и только там, где
+      // ВСЕ устройства собеседника умеют их показать (`msx1`); иначе они
+      // увидели бы снимок открыто. «Как файлы» их отключает.
+      [
+        if (hasVisual && !_asFiles && widget.spoilerSupported) ...[
+          CtxMenuItem(
+            label: _spoiler
+                ? l10n.desktopSendSpoilerOff
+                : l10n.desktopSendSpoilerOn,
+            icon: _spoiler
+                ? FluentIcons.eye_24_regular
+                : FluentIcons.eye_off_24_regular,
+            onTap: () => setState(() => _spoiler = !_spoiler),
+          ),
+          CtxMenuItem(
+            label: _viewOnce
+                ? l10n.desktopSendViewOnceOff
+                : l10n.desktopSendViewOnceOn,
+            icon: _viewOnce
+                ? FluentIcons.image_24_regular
+                : FluentIcons.timer_24_regular,
+            onTap: () => setState(() => _viewOnce = !_viewOnce),
+          ),
+        ],
+        if (hasVisual &&
+            !_asFiles &&
+            !_viewOnce &&
+            _caption.text.trim().isNotEmpty)
+          CtxMenuItem(
+            label: _captionAbove
+                ? l10n.desktopSendCaptionBelow
+                : l10n.desktopSendCaptionAbove,
+            icon: _captionAbove
+                ? FluentIcons.text_align_left_24_regular
+                : FluentIcons.text_position_top_bottom_24_regular,
+            onTap: () => setState(() => _captionAbove = !_captionAbove),
+          ),
+        CtxMenuItem(
+          label: l10n.sendSilently,
+          icon: FluentIcons.alert_off_24_regular,
+          onTap: () => unawaited(_send(silent: true)),
+        ),
       ],
       [
         if (widget.onPickMore != null)
@@ -624,13 +720,18 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
       final h = (width * src.height / src.width)
           .clamp(140.0, 420.0)
           .roundToDouble();
-      return _PreviewTile(
-        key: ValueKey('send-media-tile-${f.path}'),
-        file: f,
-        size: Size(width, h),
-        radius: outer,
-        background: c.thread,
-        onRemove: () => _remove(f),
+      return _reorderSlot(
+        c,
+        f,
+        Size(width, h),
+        _PreviewTile(
+          key: ValueKey('send-media-tile-${f.path}'),
+          file: f,
+          size: Size(width, h),
+          radius: outer,
+          background: c.thread,
+          onRemove: () => _remove(f),
+        ),
       );
     }
     final layout = layoutMediaGroup(
@@ -646,13 +747,18 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
           for (var i = 0; i < layout.length; i++)
             Positioned.fromRect(
               rect: layout[i].rect,
-              child: _PreviewTile(
-                key: ValueKey('send-media-tile-${files[i].path}'),
-                file: files[i],
-                size: layout[i].rect.size,
-                radius: tileRadius(layout[i].corners, outer),
-                background: c.thread,
-                onRemove: () => _remove(files[i]),
+              child: _reorderSlot(
+                c,
+                files[i],
+                layout[i].rect.size,
+                _PreviewTile(
+                  key: ValueKey('send-media-tile-${files[i].path}'),
+                  file: files[i],
+                  size: layout[i].rect.size,
+                  radius: tileRadius(layout[i].corners, outer),
+                  background: c.thread,
+                  onRemove: () => _remove(files[i]),
+                ),
               ),
             ),
         ],
@@ -670,13 +776,63 @@ class _SendMediaDialogState extends State<SendMediaDialog> {
       child: Column(
         children: [
           for (final f in group.files)
-            _PreviewFileRow(
-              key: ValueKey('send-media-file-${f.path}'),
-              file: f,
-              onRemove: () => _remove(f),
+            _reorderSlot(
+              c,
+              f,
+              const Size(_kDialogWidth - 2 * _kContentPadding, 56),
+              _PreviewFileRow(
+                key: ValueKey('send-media-file-${f.path}'),
+                file: f,
+                onRemove: () => _remove(f),
+              ),
             ),
         ],
       ),
+    );
+  }
+
+  /// 🔴 ПОРЯДОК — ПЕРЕТАСКИВАНИЕМ, КАК В TELEGRAM DESKTOP (02.12.2026).
+  ///
+  /// Плитку альбома или строку файла тянут мышью на место другой: брошенный
+  /// файл встаёт на её место, остальные сдвигаются. Порядок окна — это и
+  /// порядок альбома, и порядок отправки. «×», подпись и «Добавить» работают
+  /// как прежде: перетаскивание начинается только с протяга.
+  Widget _reorderSlot(DColorSet c, OutgoingFile f, Size size, Widget child) {
+    if (_files.length < 2 || _sending) return child;
+    return DragTarget<OutgoingFile>(
+      key: ValueKey('send-media-slot-${f.path}'),
+      onWillAcceptWithDetails: (d) => !identical(d.data, f),
+      onAcceptWithDetails: (d) => _move(d.data, f),
+      builder: (context, candidates, _) {
+        final target = candidates.isNotEmpty;
+        return Draggable<OutgoingFile>(
+          data: f,
+          // Нажатие мимо поля сняло с него курсор — вернуть, чтобы Enter
+          // по-прежнему отправлял, а набор продолжал подпись.
+          onDragEnd: (_) => _captionFocus.requestFocus(),
+          feedback: Opacity(
+            opacity: 0.85,
+            child: SizedBox.fromSize(
+              size: size,
+              child: Material(type: MaterialType.transparency, child: child),
+            ),
+          ),
+          childWhenDragging: Opacity(opacity: 0.35, child: child),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.grab,
+            child: DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(DRadii.r8),
+                border: target
+                    ? Border.all(color: c.accentPrimary, width: 2)
+                    : null,
+              ),
+              child: child,
+            ),
+          ),
+        );
+      },
     );
   }
 

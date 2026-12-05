@@ -136,7 +136,15 @@ class _NotoStatusEmojiState extends State<NotoStatusEmoji>
 
   File? _lottie;
   int _loadGeneration = 0;
-  late final AnimationController _ctrl = AnimationController(vsync: this);
+  // Э3а: рисуется 30 разных кадров в секунду (`FrameRate(30)` ниже) —
+  // столько же и просим у экрана.
+  late final AnimationController _ctrl = _makeCtrl();
+
+  AnimationController _makeCtrl() {
+    final c = AnimationController(vsync: this);
+    pacedTicker?.contentFps = 30;
+    return c;
+  }
   bool _loaded = false;
 
   @override

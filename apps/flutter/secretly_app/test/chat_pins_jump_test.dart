@@ -233,7 +233,7 @@ void main() {
       expect(s.contains('l10n.pinnedMessageUnavailable'), isTrue);
       expect(s.contains('label: l10n.unpin'), isTrue);
       final at = s.indexOf('Future<void> _handlePinnedMessageTap(');
-      final body = s.substring(at, at + 700);
+      final body = s.substring(at, at + 1600);
       expect(body.contains('if (!shown) return;'), isTrue);
     });
 

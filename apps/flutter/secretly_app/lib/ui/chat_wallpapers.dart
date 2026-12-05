@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
+import 'package:secretly_app/perf/perf_switches.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -74,6 +75,13 @@ const Map<String, String> kLegacyBuiltInChatWallpaperIdAliases = {
 String normalizeChatWallpaperId(String id) {
   final normalized = id.trim();
   if (normalized.isEmpty) return 'default';
+  // Живые обои до 29.11.2026 (neon_dusk, cold_steel…) → ближайшие новые:
+  // выбор людей и резервные копии не теряются, отметка «выбрано» совпадает.
+  if (normalized.startsWith(kAnimatedChatWallpaperPrefix)) {
+    final key = normalized.substring(kAnimatedChatWallpaperPrefix.length);
+    final renamed = WallpaperStyles.legacyKeys[key];
+    if (renamed != null) return '$kAnimatedChatWallpaperPrefix$renamed';
+  }
   return kLegacyBuiltInChatWallpaperIdAliases[normalized] ?? normalized;
 }
 
@@ -234,10 +242,11 @@ String resolveEffectiveChatWallpaperId({
       : 'default';
 }
 
+/// Стандартные обои (29.11.2026, владелец: «эти обои должны быть по
+/// стандарту — светлые и тёмные»): живые «Океан» — одни и те же для обеих
+/// тем (палитру и рисунок под тему обои берут сами), на телефоне и на ПК.
 String themeStandardChatWallpaperId({required bool darkMode}) {
-  return encodeAssetChatWallpaperId(
-    standardChatWallpaperAssetPath(darkMode: darkMode),
-  );
+  return encodeAnimatedChatWallpaperId(WallpaperStyles.standard.key);
 }
 
 /// Стандартная пара обоев, заданная ПК вместо телефонной (05.10.2026).
@@ -504,6 +513,39 @@ String chatWallpaperDisplayTitle(
 ///
 /// Decoding to the size actually painted is the standard remedy: identical
 /// pixels on screen, a fraction of the memory. Preview tiles shrink ~29x.
+/// 29.11.2026 (владелец: «фон моргает при входе в чат»): заранее декодировать
+/// обои того же размера, что рисует чат, — пока на экране список. Иначе первый
+/// кадр чата шёл без картинки (виден общий фон приложения). Живые обои —
+/// маска узора.
+void precacheChatWallpaper(BuildContext context, String wallpaperId) {
+  final id = normalizeChatWallpaperId(wallpaperId);
+  if (isAnimatedChatWallpaperId(id)) {
+    precacheTelegramWallpaperMask(context);
+    return;
+  }
+  final width = chatWallpaperDecodeWidth(context, preview: false);
+  ImageProvider<Object>? provider;
+  final rawAssetPath = decodeAssetChatWallpaperId(id);
+  if (rawAssetPath != null) {
+    provider = sizedChatWallpaper(
+      AssetImage(
+        themedChatWallpaperAssetPath(
+          rawAssetPath,
+          darkMode: Theme.of(context).brightness == Brightness.dark,
+        ),
+      ),
+      width,
+    );
+  } else {
+    final filePath = decodeFileChatWallpaperId(id);
+    if (filePath != null) {
+      provider = sizedChatWallpaper(FileImage(File(filePath)), width);
+    }
+  }
+  if (provider == null) return;
+  precacheImage(provider, context).catchError((Object _) {});
+}
+
 int chatWallpaperDecodeWidth(BuildContext context, {required bool preview}) {
   // 🔴 Только размер и плотность экрана: `MediaQuery.maybeOf` подписывал
   // вызывающего (весь экран чата!) на ВСЕ поля, включая отступ клавиатуры, —
@@ -542,6 +584,7 @@ Widget buildChatWallpaperBackground(
   GlobalKey<TelegramWallpaperState>? animKey,
   WallpaperBlurController? blurController,
 }) {
+  if (PerfOverrides.noWallpaper) return const SizedBox.expand();
   final normalizedWallpaperId = normalizeChatWallpaperId(wallpaperId);
   final rawAssetPath = decodeAssetChatWallpaperId(normalizedWallpaperId);
   if (rawAssetPath != null) {
@@ -647,6 +690,11 @@ class _ServerChatWallpaperBackgroundState
     extends State<_ServerChatWallpaperBackground> {
   late Future<File?> _future;
 
+  /// 29.11.2026: найденный файл серверных обоев — на весь запуск. Без этого
+  /// каждое открытие чата начиналось с градиента-заглушки, пока файл ищется.
+  static final Map<String, File> _resolvedFiles = <String, File>{};
+  String get _cacheKey => '${widget.itemId}|${widget.preview}';
+
   @override
   void initState() {
     super.initState();
@@ -669,7 +717,11 @@ class _ServerChatWallpaperBackgroundState
     // Grid previews use the tiny thumb variant (~3 KB) so opening the picker
     // doesn't download dozens of full-resolution wallpapers at once; the full
     // image is fetched only when the wallpaper is applied.
-    return widget.preview ? service.thumbFile(item) : service.fullFile(item);
+    final key = _cacheKey;
+    final file =
+        await (widget.preview ? service.thumbFile(item) : service.fullFile(item));
+    if (file != null) _resolvedFiles[key] = file;
+    return file;
   }
 
   @override
@@ -677,6 +729,7 @@ class _ServerChatWallpaperBackgroundState
     final darkMode = Theme.of(context).brightness == Brightness.dark;
     return FutureBuilder<File?>(
       future: _future,
+      initialData: _resolvedFiles[_cacheKey],
       builder: (context, snap) {
         final file = snap.data;
         if (file != null) {

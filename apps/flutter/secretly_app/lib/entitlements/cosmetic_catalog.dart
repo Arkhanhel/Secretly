@@ -148,6 +148,9 @@ enum CosmeticKind {
   profileCover,
 }
 
+/// Стандартные обои всех новых людей (см. `themeStandardChatWallpaperId`).
+const String kStandardAnimatedWallpaperId = 'anim:ocean';
+
 /// True when [id] of [kind] is part of the free catalog.
 bool isCosmeticFree(CosmeticKind kind, String id) {
   switch (kind) {
@@ -162,7 +165,9 @@ bool isCosmeticFree(CosmeticKind kind, String id) {
       // (id `anim:<style>`) are premium. Other bundled wallpapers are free
       // unless explicitly listed in kPremiumWallpaperIds.
       if (id.startsWith('server:')) return false;
-      if (id.startsWith('anim:')) return false;
+      // Стандартные живые обои «Океан» — у всех по умолчанию, бесплатно
+      // (29.11.2026). Остальные живые — Premium.
+      if (id.startsWith('anim:')) return id == kStandardAnimatedWallpaperId;
       return !kPremiumWallpaperIds.contains(id);
     case CosmeticKind.avatarFrame:
       return kFreeAvatarFrameIds.contains(id);

@@ -6,9 +6,20 @@ import 'whats_new/pen_mark.dart';
 import 'glass/glass_category_strip.dart';
 import 'dart:async';
 import 'motion/app_dialogs.dart';
+import 'motion/capsule_pulse.dart';
 import 'motion/entrance.dart';
+import 'motion/glass_match.dart';
+import 'motion/cross_width.dart';
+import 'motion/rolling_text.dart';
+import 'motion/glass_touch.dart';
+import 'motion/glyph_swap.dart';
+import 'motion/island_hero.dart';
+import 'motion/marmalade_icons.dart';
 import 'motion/motion.dart';
+import 'motion/frame_stats.dart';
+import 'motion/frozen_glass.dart';
 import 'motion/press_feedback.dart';
+import 'motion/selection_check.dart';
 import 'scroll_feel.dart';
 import 'dart:collection';
 import 'dart:io';
@@ -48,9 +59,11 @@ import 'package:video_player/video_player.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 import '../attachments/attachment_failure.dart';
+import '../perf/perf_switches.dart';
 import '../build_variant.dart';
 import '../attachments/attachment_naming.dart';
 import '../diagnostics/diag_log.dart';
+import '../diagnostics/scroll_probe.dart';
 import '../app/app_controller.dart';
 import '../app/chat_read_target.dart';
 // Re-exported so existing importers (and tests) keep resolving it from here
@@ -79,6 +92,11 @@ import 'widgets/wallpaper_picker_sheet.dart';
 import 'paywall_screen.dart';
 import '../billing/show_paywall.dart';
 import '../stickers/premium_sticker_packs.dart';
+import 'chat/header_tone.dart';
+import 'chat/composer_scroll_controller.dart';
+import 'chat/pinned_bar.dart';
+import 'chat/music_bubble.dart';
+import 'chat/timeline_scroll_view.dart';
 import 'chat/emoji_panel/premium_sticker_sheet.dart';
 import 'chat/emoji_panel/emoji_panel_prefs.dart' show EmojiPanelPrefs;
 import 'chat/emoji_panel/emoji_panel_stickers.dart' show StickerTabModel;
@@ -87,6 +105,13 @@ import 'chat/media_spoiler_once.dart';
 import 'voice/voice_dictation.dart';
 import 'voice/voice_transcription.dart';
 import 'voice/voice_transcription_toggle.dart';
+import 'voice/voice_transcription_prefs.dart';
+import 'chat/text_studio/studio_markup.dart';
+import 'chat/text_studio/studio_text_controller.dart';
+import 'chat/text_studio/studio_typography.dart';
+import 'chat/text_studio/studio_draft_history.dart';
+import 'chat/text_studio/text_studio_tools.dart';
+import 'chat/text_studio/text_studio_smart.dart';
 import '../messages/message_delivery_state.dart';
 import '../links/link_preview_draft.dart';
 import '../links/link_preview_policy.dart' show acceptIncomingLinkPreview;
@@ -106,8 +131,11 @@ import 'call_error_text.dart';
 import 'chat/video_note_bubble.dart';
 import 'chat/chat_list_row_parts.dart' show ChatListDrafts;
 import 'chat/composer_drops.dart';
+import 'chat/inline_meta_layout.dart';
 import 'chat/composer_spell_check.dart';
 import 'chat/emoji_panel/emoji_panel.dart';
+import 'chat/emoji_panel/emoji_panel_dismiss_listener.dart';
+import 'chat/reaction_menu_geometry.dart';
 import 'chat/video_note_playback.dart'
     show VideoNoteDim, VideoNoteOutsideTap, VideoNotePlayback;
 import 'chat/chat_media_circle.dart';
@@ -214,9 +242,29 @@ import 'package:secretly_app/ui/apple_glass.dart';
 // header islands' 48 — these secondary strips are meant to be slimmer.
 const double _kChatIslandHeight = 38;
 const double _kChatIslandRadius = 16;
+
+/// Скругление островов под шапкой чата. v2 (03.12.2026, владелец: «островок
+/// закреплённых больше закруглить, чтобы не было эффекта квадратности»):
+/// 22 — как у капсул шапки (44 / 2); строка 38 pt при этом — капсула.
+double get _chatIslandRadius => motionV2Active ? 22 : _kChatIslandRadius;
 const double _kChatIslandSideMargin = 10;
 const double _kChatIslandGap = 6;
 const double _kChatIslandSlot = _kChatIslandHeight + _kChatIslandGap;
+
+/// 🔴 30.11.2026 (владелец: «текст в 2 ряда не помещается»): у плашки
+/// закреплённых две строки (заголовок «Закреплённое 2 из 3» и текст) и
+/// мини-фото 36 — ей своя высота. Склейка ([LiquidIslandRow.height]) и место
+/// под шапкой ([_ChatScreenState._headerBottomHeight]) берут высоту КАЖДОЙ
+/// строки, поэтому соседние островки остаются по 38.
+const double _kChatPinnedIslandHeight = 50;
+
+/// Аватар в острове имени шапки чата: отступ (остров − аватар) / 2 = 3 pt со
+/// всех сторон — при острове 48 это 42, при 44 (движение v2) — 38.
+double get _kHeaderAvatarSize => motionV2Active ? 38 : 42;
+
+/// Место ленты тем под шапкой: полоса 34 + отступы (4 + 6; v2 — 0 + 4).
+double get _kTopicBarSlot =>
+    motionV2Active && kGlassCategoryStrip ? 38 : 44;
 // Telegram-style: when MORE THAN ONE secondary strip is on screen (pinned +
 // now-playing), they glue into a single glass pill instead of floating as
 // separate plates — one blur, one outer edge, square inner seams parted by a
@@ -427,6 +475,25 @@ bool audioLoadingShouldClear({
     !controllerLoading &&
     playing;
 
+/// Строка ленты с кружком выделения — проверка, что кружок не ложится на
+/// пузырь (движение v2, 03.12.2026).
+@visibleForTesting
+Widget selectableRowForTest({
+  required bool outgoing,
+  required bool selectionMode,
+  required Widget child,
+}) => _SelectableEventWrapper(
+  selectionMode: selectionMode,
+  selected: true,
+  onTap: (_) {},
+  onDoubleTap: null,
+  onLongPress: (_) {},
+  onTextTap: () {},
+  onTextLongPress: (_) {},
+  outgoing: outgoing,
+  child: child,
+);
+
 /// Настоящий пузырь вложения (голосовое, музыка, файл) — для снимков и
 /// проверок вида без поднятия всего экрана чата.
 @visibleForTesting
@@ -441,7 +508,9 @@ Widget attachmentBubbleForTest({
   String? musicArtist,
   double? speed,
   String localState = 'read',
+  Uint8List? musicArtwork,
 }) => _AttachmentBubble(
+  musicArtwork: musicArtwork,
   attachment: attachment,
   timestampMs: DateTime(2026, 11, 21, 12, 40).millisecondsSinceEpoch,
   isMe: isMe,
@@ -1172,6 +1241,8 @@ final RouteObserver<ModalRoute<void>> chatRouteObserver =
 
 class _ChatScreenState extends State<ChatScreen>
     with TickerProviderStateMixin, RouteAware {
+  // ТЗ PERF Э2: «застывшее стекло» островов шапки (motion/frozen_glass.dart).
+  final FrozenGlassController _frozenGlass = FrozenGlassController();
   static const String _favoritesNoteAssetPath =
       AppAssetPaths.favoritesNotebookSvg;
   static const String _smileIconAssetPath = AppAssetPaths.smileLottie;
@@ -1192,7 +1263,57 @@ class _ChatScreenState extends State<ChatScreen>
       'settings_language_translate_source_v1';
   static const String _prefsLanguageTranslateTargetKey =
       'settings_language_translate_target_v1';
-  final _text = TextEditingController();
+  // «Студия текста»: тот же контроллер умеет рисовать разметку в
+  // развёрнутой панели (в обычном виде — выключено, поле как раньше).
+  final StudioTextController _text = StudioTextController(liveMarkup: false);
+
+  /// Отмена/повтор поля ввода (видны в развёрнутой панели).
+  final UndoHistoryController _composerUndo = UndoHistoryController();
+
+  /// Прокрутка поля ввода без «полёта» под протянутым выделением
+  /// (29.11.2026, см. [ComposerScrollController]).
+  final ComposerScrollController _composerScroll = ComposerScrollController();
+
+  // ───── «Студия текста»: панель ввода разворачивается на весь экран ─────
+  // 29.11.2026, владелец: «нижняя панель после нажатия на карандашик должна
+  // расшириться и выдвинуться на весь экран наверх, и прямо там продолжается
+  // ввод; внизу прямо в этой панели — иконки редактора; клавиатура не
+  // скрывается и не открывается сама». Поэтому это НЕ отдельный экран: та же
+  // капля, то же поле, тот же фокус — клавиатура остаётся как была.
+  bool _studioExpanded = false;
+  late final AnimationController _studioAnim = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 520),
+    reverseDuration: const Duration(milliseconds: 400),
+  );
+  late final CurvedAnimation _studioCurve = CurvedAnimation(
+    parent: _studioAnim,
+    curve: const IosSpringCurve(),
+    reverseCurve: const Cubic(0.45, 0, 0.2, 1),
+  );
+  TextStudioTools? _studioTools;
+  LocalHistoryEntry? _studioHistoryEntry;
+  final GlobalKey _composerTextBoxKey = GlobalKey(debugLabel: 'composer-text-box');
+  double _studioText0 = 44;
+
+  /// Замеры развёрнутой панели (после кадра, 30.11.2026): высоту считаем по
+  /// настоящей раскладке, а не по догадкам об отступах — иначе на Android
+  /// без клавиатуры и на iPhone капля уходила под строку состояния.
+  /// [_studioBodyGap] — от низа места под поле ввода (без клавиатуры) до
+  /// низа экрана (обычно 0; от низа — переживает поворот), [_studioCore] — обвязка капли без текста, без выезжающих
+  /// строк и без нижнего системного отступа.
+  double _studioBodyGap = 0;
+  double _studioCore = 26;
+  double _studioTBuilt = 0;
+  bool _studioMeasureQueued = false;
+  final ValueNotifier<int> _studioGeom = ValueNotifier<int>(0);
+
+  /// Подъём панели ввода (клавиатура или панель эмодзи) — пишет якорь панели
+  /// прямо в своём построении, тот же кадр (29.11.2026). Слушает только
+  /// развёрнутый редактор.
+  final ValueNotifier<double> _composerLift = ValueNotifier<double>(0);
+  double _studioLastLift = -1;
+  final GlobalKey _composerAnchorKey = GlobalKey(debugLabel: 'composer-anchor');
 
   /// Превью первой ссылки в поле ввода — уходит вместе с сообщением.
   final _linkPreviewDraft = OutgoingLinkPreviewDraft();
@@ -1249,12 +1370,230 @@ class _ChatScreenState extends State<ChatScreen>
   // In-progress uploads now live in the CONTROLLER (survive chat navigation);
   // these read the per-convo lists so the bubble stays visible with live
   // progress when the user leaves and returns mid-upload. See M1.
-  List<PendingPhotoAlbumUpload> get _pendingPhotoAlbums =>
-      widget.controller.pendingPhotoAlbumUploadsFor(widget.convoId);
-  List<PendingPhotoUpload> get _pendingPhotos =>
-      widget.controller.pendingPhotoUploadsFor(widget.convoId);
-  List<PendingAudioUpload> get _pendingAudio =>
-      widget.controller.pendingAudioUploadsFor(widget.convoId);
+  //
+  // 🔴 27.11.2026 («пузырь исчезает и появляется снова»). Контроллер убирает
+  // заготовку, как только сообщение записано в базу, а лента читает базу
+  // асинхронно и ещё показывает прежний снимок — без этого сообщения. Кадр,
+  // а то и сотни миллисекунд на экране не было ни заготовки, ни пузыря.
+  // Теперь ушедшая после записи заготовка держится на экране, пока в ленте
+  // не появится её настоящая строка (её же она и прячет), не дольше
+  // [_kSettlingPendingMaxMs]. Отменённые и несостоявшиеся не держатся.
+  /// 🔴 ТЗ остатка аудита, Т3.4 (п. 24). «В сети» и закэшированный звонок
+  /// комнаты в шапке читались заново на КАЖДУЮ перестройку экрана — набор
+  /// текста, клавиатура, ход загрузки. Теперь — когда что-то изменилось
+  /// (`changeVersion`) или прошло 15 с: «в сети» зависит от времени (свежесть
+  /// последнего появления), и прежняя частота перестроек это и обеспечивала.
+  /// Прежнее значение видно, пока готовится новое.
+  Future<List<Object?>>? _headerStatus;
+  int _headerStatusVersion = -1;
+  int _headerStatusAtMs = 0;
+  // 🔴 Шапка не «моргает» «в сети» ↔ «был(а)» при входе в чат (владелец
+  // 04.12.2026: «первые 2–3 секунды моргает онлайн и заходил»). Последний
+  // известный ответ держится, пока идёт новый запрос, а первый кадр берёт
+  // присутствие из списка чатов ([cachedConversation]), а не «не в сети».
+  List<Object?>? _headerStatusLast;
+  Future<int?>? _headerLastSeen;
+  int _headerLastSeenVersion = -1;
+  int _headerLastSeenAtMs = 0;
+  int? _headerLastSeenLast;
+
+  Future<List<Object?>> _headerStatusFuture() {
+    final version = widget.controller.changeVersion;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final cached = _headerStatus;
+    if (cached != null &&
+        version == _headerStatusVersion &&
+        nowMs - _headerStatusAtMs < 15000) {
+      return cached;
+    }
+    _headerStatusVersion = version;
+    _headerStatusAtMs = nowMs;
+    final next = Future.wait<Object?>([
+      (!_isFavoritesChat && !_isGroupChat)
+          ? widget.controller.isConversationPeerOnline(widget.convoId)
+          : Future<bool>.value(false),
+      _isGroupChat
+          ? widget.controller.getCachedRoomCall(widget.convoId)
+          : Future<CachedRoomCall?>.value(null),
+    ]);
+    _headerStatus = next;
+    next.then((v) => _headerStatusLast = v, onError: (_) {});
+    return next;
+  }
+
+  /// Время «был(а)» собеседника — тот же кэш, что у [_headerStatusFuture]:
+  /// новый запрос не чаще смены данных или раза в 15 с, а не на каждую
+  /// перерисовку шапки.
+  Future<int?> _headerLastSeenFuture() {
+    final version = widget.controller.changeVersion;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final cached = _headerLastSeen;
+    if (cached != null &&
+        version == _headerLastSeenVersion &&
+        nowMs - _headerLastSeenAtMs < 15000) {
+      return cached;
+    }
+    _headerLastSeenVersion = version;
+    _headerLastSeenAtMs = nowMs;
+    final next = widget.controller.peerLastSeenMsForConversation(
+      widget.convoId,
+    );
+    _headerLastSeen = next;
+    next.then((v) => _headerLastSeenLast = v, onError: (_) {});
+    return next;
+  }
+
+  List<PendingPhotoAlbumUpload> get _pendingPhotoAlbums => _withSettling(
+    widget.controller.pendingPhotoAlbumUploadsFor(widget.convoId),
+    _settlingAlbums,
+    (a) => a.id,
+  );
+  List<PendingPhotoUpload> get _pendingPhotos => _withSettling(
+    widget.controller.pendingPhotoUploadsFor(widget.convoId),
+    _settlingPhotos,
+    (p) => p.id,
+  );
+  List<PendingAudioUpload> get _pendingAudio => _withSettling(
+    widget.controller.pendingAudioUploadsFor(widget.convoId),
+    _settlingAudio,
+    (a) => a.id,
+  );
+
+  static const int _kSettlingPendingMaxMs = 4000;
+  final List<PendingPhotoAlbumUpload> _settlingAlbums = [];
+  final List<PendingPhotoUpload> _settlingPhotos = [];
+  final List<PendingAudioUpload> _settlingAudio = [];
+  final Map<String, int> _settlingSinceMs = {};
+  List<PendingPhotoAlbumUpload> _prevLiveAlbums = const [];
+  List<PendingPhotoUpload> _prevLivePhotos = const [];
+  List<PendingAudioUpload> _prevLiveAudio = const [];
+  Timer? _settlingTimer;
+  bool _settlingReleaseScheduled = false;
+
+  /// Живые заготовки контроллера и (после них — ближе к ленте) те, что уже
+  /// записаны, но ещё ждут своей строки в ленте.
+  static List<T> _withSettling<T>(
+    List<T> live,
+    List<T> settling,
+    String Function(T) idOf,
+  ) {
+    if (settling.isEmpty) return live;
+    final liveIds = {for (final x in live) idOf(x)};
+    return <T>[
+      ...live,
+      for (final x in settling)
+        if (!liveIds.contains(idOf(x))) x,
+    ];
+  }
+
+  /// Заготовки, ушедшие из контроллера ПОСЛЕ записи сообщения, — в ожидание
+  /// своей строки ленты.
+  void _captureSettlingPending() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final albums = widget.controller.pendingPhotoAlbumUploadsFor(widget.convoId);
+    final photos = widget.controller.pendingPhotoUploadsFor(widget.convoId);
+    final audio = widget.controller.pendingAudioUploadsFor(widget.convoId);
+    var added = false;
+    final albumIds = {for (final a in albums) a.id};
+    for (final a in _prevLiveAlbums) {
+      if (albumIds.contains(a.id) || a.allCanceled) continue;
+      if (a.payloadEventIds.where((id) => id.isNotEmpty).isEmpty) continue;
+      if (_settlingAlbums.any((x) => x.id == a.id)) continue;
+      _settlingAlbums.add(a);
+      _settlingSinceMs['a:${a.id}'] = now;
+      added = true;
+    }
+    final photoIds = {for (final p in photos) p.id};
+    for (final p in _prevLivePhotos) {
+      if (photoIds.contains(p.id) || p.cancelToken.isCanceled || p.failed) {
+        continue;
+      }
+      if ((p.payloadEventId ?? '').trim().isEmpty) continue;
+      if (_settlingPhotos.any((x) => x.id == p.id)) continue;
+      _settlingPhotos.add(p);
+      _settlingSinceMs['p:${p.id}'] = now;
+      added = true;
+    }
+    final audioIds = {for (final a in audio) a.id};
+    for (final a in _prevLiveAudio) {
+      if (audioIds.contains(a.id) || a.cancelToken.isCanceled) continue;
+      if ((a.payloadEventId ?? '').trim().isEmpty) continue;
+      if (_settlingAudio.any((x) => x.id == a.id)) continue;
+      _settlingAudio.add(a);
+      _settlingSinceMs['v:${a.id}'] = now;
+      added = true;
+    }
+    _prevLiveAlbums = List.of(albums);
+    _prevLivePhotos = List.of(photos);
+    _prevLiveAudio = List.of(audio);
+    if (added) {
+      // Строка так и не пришла (удалили, ушла в другую тему) — не держим.
+      _settlingTimer?.cancel();
+      _settlingTimer = Timer(
+        const Duration(milliseconds: _kSettlingPendingMaxMs + 50),
+        () {
+          if (!mounted) return;
+          if (_releaseSettlingPending(_lastTimeline)) setState(() {});
+        },
+      );
+    }
+  }
+
+  /// Отпускает ожидающие, чья строка уже есть в [timeline] (или дольше
+  /// предела). `true` — что-то отпущено.
+  bool _releaseSettlingPending(List<_TimelineEntry> timeline) {
+    if (_settlingAlbums.isEmpty &&
+        _settlingPhotos.isEmpty &&
+        _settlingAudio.isEmpty) {
+      return false;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final inTimeline = <String>{
+      for (final t in timeline)
+        if ((t.payloadEventId ?? '').isNotEmpty) t.payloadEventId!,
+    };
+    bool expired(String key) =>
+        now - (_settlingSinceMs[key] ?? 0) > _kSettlingPendingMaxMs;
+    var released = false;
+    _settlingAlbums.removeWhere((a) {
+      final ids = a.payloadEventIds.where((id) => id.isNotEmpty);
+      final go = ids.every(inTimeline.contains) || expired('a:${a.id}');
+      if (go) _settlingSinceMs.remove('a:${a.id}');
+      released |= go;
+      return go;
+    });
+    _settlingPhotos.removeWhere((p) {
+      final go =
+          inTimeline.contains(p.payloadEventId) || expired('p:${p.id}');
+      if (go) _settlingSinceMs.remove('p:${p.id}');
+      released |= go;
+      return go;
+    });
+    _settlingAudio.removeWhere((a) {
+      final go =
+          inTimeline.contains(a.payloadEventId) || expired('v:${a.id}');
+      if (go) _settlingSinceMs.remove('v:${a.id}');
+      released |= go;
+      return go;
+    });
+    return released;
+  }
+
+  /// Из построения ленты: отпустить после кадра (не во время построения).
+  void _scheduleSettlingRelease(List<_TimelineEntry> timeline) {
+    if (_settlingReleaseScheduled) return;
+    if (_settlingAlbums.isEmpty &&
+        _settlingPhotos.isEmpty &&
+        _settlingAudio.isEmpty) {
+      return;
+    }
+    _settlingReleaseScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _settlingReleaseScheduled = false;
+      if (!mounted) return;
+      if (_releaseSettlingPending(timeline)) setState(() {});
+    });
+  }
   StreamSubscription<String>? _pendingUploadsSub;
   // Progress-only ticks ride this instead of setState — see the subscription in
   // initState. The upload bubbles rebuild themselves off it; the timeline rows
@@ -1295,7 +1634,12 @@ class _ChatScreenState extends State<ChatScreen>
     }
     b.write('|');
     for (final a in _pendingAudio) {
-      b..write(a.id)..write(',');
+      // Т2.5: «не отправлено» меняет вид пузыря — нужна полная перерисовка.
+      b..write(a.id)..write(a.failed ? '!' : '')..write(',');
+    }
+    b.write('|');
+    for (final a in _pendingPhotoAlbums) {
+      if (a.failed) b..write(a.id)..write('!,');
     }
     return b.toString();
   }
@@ -1380,13 +1724,16 @@ class _ChatScreenState extends State<ChatScreen>
 
   VoiceTranscriptionController _voiceTxFor(
     String eventId,
-    AttachmentEventV1 attachment,
-  ) => _voiceTx.putIfAbsent(
+    AttachmentEventV1 attachment, {
+    bool incoming = false,
+  }) => _voiceTx.putIfAbsent(
     eventId,
     () => VoiceTranscriptionController(
       eventId: eventId,
       appController: widget.controller,
       resolveAudioFile: () => _ensureAttachmentFile(attachment),
+      // Чужие — кандидаты на автоматическую расшифровку (29.11.2026).
+      incoming: incoming,
     ),
   );
   // Telegram-style floating day chip: while the timeline scrolls, a small date
@@ -1473,6 +1820,17 @@ class _ChatScreenState extends State<ChatScreen>
   Timer? _retentionTimer;
   List<_PinnedMessage> _pinnedMessages = const <_PinnedMessage>[];
   int _visiblePinnedMessageIndex = 0;
+
+  /// Плашка закреплённых (30.11.2026): какое показано — по id, а не по
+  /// номеру, и в каком направлении сменилось (для движения текста).
+  String? _shownPinId;
+  bool _pinTowardsOlder = true;
+
+  /// Мини-фото, автор, дата, текст закреплённых — из ленты или из базы.
+  final Map<String, _PinInfo> _pinInfo = {};
+  final Map<String, int> _pinInfoRetryAt = {};
+  bool _pinInfoBusy = false;
+  Timer? _pinScrollSync;
   // Room-wide pin sync: timestamp of the newest pin-sync control message we've
   // applied. Lets us ignore stale/duplicate broadcasts (latest-wins).
   int _appliedPinSyncAtMs = 0;
@@ -1575,7 +1933,12 @@ class _ChatScreenState extends State<ChatScreen>
 
   /// Счётчик отправок — капля коротко сжимается до 0,8.
   final ValueNotifier<int> _composerSendPulse = ValueNotifier<int>(0);
+
+
+
+
   OverlayEntry? _voiceOverlay;
+  Timer? _voiceOverlayLinger;
   OverlayEntry? _voiceHintEntry;
   Timer? _voiceHintTimer;
   static const int _voiceWaveformBars = 48;
@@ -1632,6 +1995,9 @@ class _ChatScreenState extends State<ChatScreen>
   // чат помечался прочитанным, и первое непрочитанное терялось.
   static const String _prefsChatScrollAnchorPrefix = 'chat_scroll_anchor_v1_';
   bool _openPositionPending = kOpenAtFirstUnread;
+
+  /// Номер своей отметки «открыт чат» (см. `setActiveConversation`).
+  int _activeConvoToken = 0;
   bool _openInterruptedByUser = false;
 
   /// Строка первого непрочитанного, с которого открыт чат (плашка над ней).
@@ -1640,6 +2006,10 @@ class _ChatScreenState extends State<ChatScreen>
   /// До какого времени отправителя уже помечено прочитанным при листании.
   int _readThroughMs = 0;
   final GlobalKey _composerOverlayKey = GlobalKey();
+
+  /// Настоящая высота панели ввода (с её нижним отступом) — по ней стрелка
+  /// «к последним» встаёт ровно над полем (29.11.2026).
+  final ValueNotifier<double> _composerLiveHeight = ValueNotifier<double>(0);
 
   /// Чат под листом скрепки — картинкой (см. [StillUnderSheet]).
   final StillUnderSheetController _underSheet = StillUnderSheetController();
@@ -1955,6 +2325,12 @@ class _ChatScreenState extends State<ChatScreen>
   @override
   void initState() {
     super.initState();
+    // Замер плавности ленты — только сборка с SECRETLY_SCROLL_PROBE.
+    if (kScrollProbe) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => ScrollProbe.attach(_scroll),
+      );
+    }
     _replyThumbLoader = widget.controller.cachedAttachmentFile;
     unawaited(ViewOnceStore.load());
     _viewOnceOpener = (ctx, att) => unawaited(
@@ -1974,7 +2350,7 @@ class _ChatScreenState extends State<ChatScreen>
     _islandCallManager = CallManager.instance;
     _islandCallMinimized = _callIslandVisibleNow();
     _islandCallManager?.state.addListener(_onCallStateForIslands);
-    widget.controller.setActiveConversation(widget.convoId);
+    _activeConvoToken = widget.controller.setActiveConversation(widget.convoId);
     widget.controller.chatFocusRequest.addListener(_onChatFocusRequest);
     unawaited(_ensureReactionSeenStateReady());
     unawaited(_acknowledgeMissedCallsForConversation());
@@ -2067,6 +2443,38 @@ class _ChatScreenState extends State<ChatScreen>
       onInactive: () => unawaited(_persistDraft()),
       onHide: () => unawaited(_persistDraft()),
     );
+    // 29.11.2026 (владелец: «фон моргает при входе в чат»): выбор обоев этого
+    // чата — уже в первом кадре, если настройки прочитаны. Раньше кадр 1 шёл с
+    // обоями по умолчанию, кадр 2 — с обоями чата. Асинхронное чтение ниже
+    // остаётся и поправит, если здесь не вышло.
+    final cachedPrefs = widget.controller.prefsIfLoaded;
+    final savedRaw = cachedPrefs?.getString(_wallpaperPrefKey())?.trim();
+    // Старые живые обои (до 29.11.2026) — под новыми ключами.
+    final savedWallpaper = savedRaw == null || savedRaw.isEmpty
+        ? null
+        : normalizeChatWallpaperId(savedRaw);
+    if (savedWallpaper != null && isValidChatWallpaperId(savedWallpaper)) {
+      _chatWallpaperSelectionId = savedWallpaper;
+    }
+    // Закреплённые — тоже с первого кадра, если настройки прочитаны: иначе
+    // плашка появлялась через мгновение и лента прыгала вниз (04.12.2026).
+    // Асинхронное чтение ниже сверит ревизию и поправит.
+    final cachedPins = _decodePinnedMessages(
+      cachedPrefs?.getString(_pinnedMessagesPrefKey()),
+    );
+    if (cachedPins.isNotEmpty) _pinnedMessages = cachedPins;
+    // Описание профиля собеседника — заранее: профиль откроется с ним.
+    final peerForWarm = (widget.peerProfileIdForSend ?? '').trim();
+    if (!_isGroupChat && !_isFavoritesChat && peerForWarm.isNotEmpty) {
+      unawaited(widget.controller.warmPeerProfile(peerForWarm));
+    }
+    if (_isGroupChat) {
+      final policy = _roomPolicyMemo[widget.convoId];
+      if (policy != null) {
+        _roomPolicyState = policy;
+        _roomPolicySig = _roomPolicySignature(policy);
+      }
+    }
     unawaited(_loadBundledWallpapers());
     unawaited(_restoreChatWallpaperSelection());
     unawaited(_restorePinnedMessages());
@@ -2078,7 +2486,13 @@ class _ChatScreenState extends State<ChatScreen>
     MessageTranslationService.settingsChanged.addListener(
       _onTranslationSettingsChanged,
     );
-    if (Platform.isAndroid) {
+    // Настройки расшифровки — заранее: замочек и автоматическая расшифровка
+    // в первом кадре знают выбор человека.
+    unawaited(VoiceTranscriptionPrefs.instance.load());
+    // 29.11.2026: только при включённой ДИКТОВКЕ. Расшифровке голосовых
+    // модель (~141 МБ) качается по нажатию на её кнопку — не молча при
+    // каждом открытии чата у всех.
+    if (Platform.isAndroid && kVoiceDictationAvailable) {
       // Pre-fetch the on-device voice model in the background so the first
       // dictation isn't blocked by the ~140 MB download. Idempotent + best-effort.
       unawaited(VoiceTranscriptionService.instance.warmUp());
@@ -2116,10 +2530,20 @@ class _ChatScreenState extends State<ChatScreen>
     // So: only the SET of uploads (add / finish / cancel) changes the list and
     // needs a rebuild. A pure progress tick just bumps a notifier that the
     // upload bubbles listen to on their own, and the timeline never hears it.
+    _prevLiveAlbums = List.of(
+      widget.controller.pendingPhotoAlbumUploadsFor(widget.convoId),
+    );
+    _prevLivePhotos = List.of(
+      widget.controller.pendingPhotoUploadsFor(widget.convoId),
+    );
+    _prevLiveAudio = List.of(
+      widget.controller.pendingAudioUploadsFor(widget.convoId),
+    );
     _pendingUploadsSub = widget.controller.pendingUploadsChanged.listen((
       convoId,
     ) {
       if (!mounted || convoId != widget.convoId) return;
+      _captureSettlingPending();
       final sig = _pendingUploadsSignature();
       if (sig != _lastPendingUploadsSignature) {
         _lastPendingUploadsSignature = sig;
@@ -2428,8 +2852,13 @@ class _ChatScreenState extends State<ChatScreen>
   void didUpdateWidget(covariant ChatScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.convoId != widget.convoId) {
-      widget.controller.clearActiveConversation(oldWidget.convoId);
-      widget.controller.setActiveConversation(widget.convoId);
+      widget.controller.clearActiveConversation(
+        oldWidget.convoId,
+        token: _activeConvoToken,
+      );
+      _activeConvoToken = widget.controller.setActiveConversation(
+        widget.convoId,
+      );
       // Drop the timeline memo so the new conversation never reuses the old
       // one's resolved entries, and run retention for the conversation we just
       // switched to.
@@ -2833,12 +3262,15 @@ class _ChatScreenState extends State<ChatScreen>
           ? 0
           : 1 + _roomTopics.indexWhere((t) => t.id == current);
       return SizedBox(
-        height: 44,
+        height: _kTopicBarSlot,
         child: GlassCategoryStrip(
           items: items,
           selected: selected <= 0 && current != null ? 0 : selected,
           height: 34,
-          margin: const EdgeInsets.fromLTRB(10, 4, 10, 6),
+          // v2: от шапки и до строк ниже — по 4 pt, как на главной.
+          margin: motionV2Active
+              ? const EdgeInsets.fromLTRB(10, 0, 10, 4)
+              : const EdgeInsets.fromLTRB(10, 4, 10, 6),
           onSelect: (i) {
             if (i == 0) {
               if (_currentTopicId != null) {
@@ -3523,8 +3955,17 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   bool _isNearLatestMessages() {
+    // Окно вокруг давнего сообщения: низ ленты — не последние сообщения.
+    if (_anchorUpperMs != null) return false;
     if (!_scroll.hasClients) return true;
-    return _scroll.offset <= 96;
+    return _distanceFromLatest <= 96;
+  }
+
+  /// Сколько до самого низа ленты. У ленты из двух кусков низ — ниже нуля
+  /// ([_splitMs]); у обычной — ноль, как всегда.
+  double get _distanceFromLatest {
+    final pos = _scroll.position;
+    return pos.pixels - pos.minScrollExtent;
   }
 
   void _handleScrollChanged() {
@@ -3542,6 +3983,20 @@ class _ChatScreenState extends State<ChatScreen>
     // Near the top of the loaded history → widen the timeline window
     // (Telegram-style older-page load). Guarded + debounced inside.
     _maybeGrowTimelineWindow();
+    // Вернулись к последним — окно ленты снова обычное (29.11.2026).
+    if (!show) _scheduleShrinkTimelineWindow();
+    // Окно вокруг давнего сообщения: за два экрана до его низа — подгрузить
+    // новее заранее (новые строки встают в нижний кусок и ничего не
+    // сдвигают, см. [_splitMs]).
+    if (_anchorUpperMs != null &&
+        _scroll.hasClients &&
+        _distanceFromLatest < _scroll.position.viewportDimension * 2) {
+      unawaited(_extendAnchoredWindowNewer());
+    }
+    // Догрузили до самых последних и дошли до низа — лента снова обычная.
+    if (_splitMs != null && _anchorUpperMs == null) _scheduleMergeSplitAtBottom();
+    // Плашка закреплённых — за местом в ленте, как у Telegram.
+    _schedulePinScrollSync();
     if (!show) {
       _scheduleMarkRead();
     }
@@ -3607,10 +4062,23 @@ class _ChatScreenState extends State<ChatScreen>
   /// «Где остановился»: строка вверху экрана и её сдвиг. Внизу чата — ничего
   /// не храним (откроется внизу). Только в «Основе»: чат всегда открывается
   /// в ней.
+  bool _scrollAnchorCleared = false;
+
   Future<void> _persistScrollAnchor() async {
     if (_openPositionPending || !mounted) return;
     if (_isGroupChat && _currentTopicId != null) return;
     final prefs = await SharedPreferences.getInstance();
+    // 🔴 03.12.2026 (владелец: «при возвращении лагает переход, потому что
+    // идёт возвращение на то место, где мы были»): на телефоне место не
+    // запоминается — чат открывается внизу или с первого непрочитанного.
+    if (kOpenAtBottomOnPhones) {
+      // Прежнее место стираем один раз за открытие, а не на каждую прокрутку.
+      if (!_scrollAnchorCleared) {
+        _scrollAnchorCleared = true;
+        unawaited(prefs.remove(_chatScrollAnchorKey));
+      }
+      return;
+    }
     // Прежний ключ в пикселях больше не нужен.
     unawaited(prefs.remove(_chatScrollOffsetKey));
     if (_isNearLatestMessages()) {
@@ -3709,6 +4177,9 @@ class _ChatScreenState extends State<ChatScreen>
           return;
         }
       }
+      // Телефон: без возврата к месту — подгрузка окна, прыжки и удержание
+      // строки 2,5 с шли прямо во время перехода и давали лаг (03.12.2026).
+      if (kOpenAtBottomOnPhones) return;
       final anchor = await _readScrollAnchor();
       if (anchor == null || !latest()) return;
       var found = _findRenderedRow(anchor.rowId);
@@ -3933,6 +4404,7 @@ class _ChatScreenState extends State<ChatScreen>
         rowTop: top,
         desiredTop: desired,
         maxExtent: _scroll.position.maxScrollExtent,
+        minExtent: _scroll.position.minScrollExtent,
       );
       if ((target - _scroll.offset).abs() < 0.5) break;
       _scroll.jumpTo(target);
@@ -3968,6 +4440,7 @@ class _ChatScreenState extends State<ChatScreen>
         rowTop: top,
         desiredTop: desired,
         maxExtent: _scroll.position.maxScrollExtent,
+        minExtent: _scroll.position.minScrollExtent,
       );
       if ((target - _scroll.offset).abs() >= 0.5) _scroll.jumpTo(target);
     }
@@ -4089,6 +4562,12 @@ class _ChatScreenState extends State<ChatScreen>
 
   String? _roomPolicySig;
 
+  /// Последние права по комнате: поле ввода «только админы» / «вы не
+  /// участник» видно с первого кадра, а не «Сообщение» на мгновение
+  /// (04.12.2026). Свежие права всё равно читаются при входе.
+  static final Map<String, RoomPolicyState> _roomPolicyMemo =
+      <String, RoomPolicyState>{};
+
   static String _roomPolicySignature(RoomPolicyState p) {
     final st = p.settings;
     return [
@@ -4121,6 +4600,7 @@ class _ChatScreenState extends State<ChatScreen>
     if (!mounted || widget.convoId != convoId) {
       return;
     }
+    _roomPolicyMemo[convoId] = policy;
     _scheduleRoomPolicyRefresh(policy);
     // Перерисовка всего экрана — только когда права/настройки комнаты
     // правда изменились (26.11.2026): раньше на КАЖДОЕ событие чата.
@@ -4691,8 +5171,34 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
+  /// Своё сообщение ушло, а лента поднята вверх — к низу, как в Telegram
+  /// (29.11.2026, владелец: «если я вверху чата и отправил — перемотать
+  /// вниз»). У самого низа ничего не делает.
+  void _scrollToLatestAfterOwnSend() {
+    if (!mounted || !_scroll.hasClients) return;
+    if (_distanceFromLatest <= 1) return;
+    unawaited(_scrollToLatest());
+  }
+
   Future<void> _scrollToLatest() async {
     if (!_scroll.hasClients) return;
+    // 🔴 27.11.2026 (владелец: «нажимаю стрелку вниз — чат дёргается, вниз
+    // не едет, с 5-го раза»). После открытия на первом непрочитанном
+    // [_holdRowAt] ещё 2,5 с каждый кадр возвращает строку на место, а
+    // прокрутка кодом — не палец, и [_openInterruptedByUser] не ставился.
+    // Нажатие — решение человека: выбор места открытия и удержание
+    // прекращаются до прокрутки (как переход к сообщению — новая попытка).
+    if (_openPositionPending) _openInterruptedByUser = true;
+    _jumpAttempts.begin();
+    // Как Telegram (29.11.2026): из окна вокруг давнего сообщения или
+    // издалека — сразу последние, новым списком. Прокрутка через сотни строк
+    // давала кадр 0,6 с.
+    if (_anchorUpperMs != null ||
+        _splitMs != null ||
+        _scroll.position.pixels > _scroll.position.viewportDimension * 6) {
+      _goLive();
+      return;
+    }
     if (kTelegramScrollToLatest) {
       // 23.11.2026, как у Telegram: издалека — мгновенный прыжок на полтора
       // экрана от низа, потом короткий доезд. Раньше 240 мс с ЛЮБОГО
@@ -4742,8 +5248,6 @@ class _ChatScreenState extends State<ChatScreen>
     if (counts == null) return null;
     final everyoneHasIt =
         otherMemberCount > 0 && counts.readCount >= otherMemberCount;
-    final everyoneGotIt =
-        otherMemberCount > 0 && counts.deliveredCount >= otherMemberCount;
     if (counts.readCount > 0) {
       if (everyoneHasIt) return null;
       // Read receipts render as a small eye + the count (no word). The count
@@ -4755,20 +5259,9 @@ class _ChatScreenState extends State<ChatScreen>
       // a new parameter through every bubble.
       return '$_kReadReceiptMarker${counts.readCount}';
     }
-    if (counts.deliveredCount > 0) {
-      if (everyoneGotIt) return null;
-      return chatText(
-        context,
-        ru: 'Доставлено: ${counts.deliveredCount}',
-        en: 'Delivered to ${counts.deliveredCount}',
-        uk: 'Доставлено: ${counts.deliveredCount}',
-        es: 'Entregado a ${counts.deliveredCount}',
-        pt: 'Entregue a ${counts.deliveredCount}',
-        ptBr: 'Entregue a ${counts.deliveredCount}',
-        fr: 'Remis à ${counts.deliveredCount}',
-        de: 'Zugestellt an ${counts.deliveredCount}',
-      );
-    }
+    // 28.11.2026 (владелец): слова «Доставлено: N» у галочек в комнатах не
+    // должно быть — только галочки, а число — у прочитавших (глаз + число).
+    // Доставку и так показывают две галочки.
     return null;
   }
 
@@ -4880,7 +5373,7 @@ class _ChatScreenState extends State<ChatScreen>
   Widget? _buildDictationSuffix(Color iconColor) {
     // Облегчённая сборка: диктовку на Android ведёт whisper, которого нет, —
     // кнопку не показываем вовсе, вместо немого нажатия.
-    if (!kVoiceTranscriptionAvailable) return null;
+    if (!kVoiceDictationAvailable) return null;
     return PressFeedback(child: IconButton(
       padding: EdgeInsets.zero,
       visualDensity: VisualDensity.compact,
@@ -5394,6 +5887,17 @@ class _ChatScreenState extends State<ChatScreen>
       return;
     }
     final blobId = attachment.blobId;
+    // Обложка из файла (04.12.2026) — отдельно от тегов: теги могли прийти
+    // в сообщении, а картинка есть только в самом файле.
+    if (kMusicBubbleV2 && !musicArtworkByBlobId.containsKey(blobId)) {
+      unawaited(
+        MusicArtworkReader.read(file.path).then((bytes) {
+          final had = musicArtworkByBlobId.containsKey(blobId);
+          musicArtworkByBlobId[blobId] = bytes;
+          if (mounted && !had && bytes != null) setState(() {});
+        }),
+      );
+    }
     if (_musicMetadataByBlobId.containsKey(blobId) ||
         _musicMetadataPendingBlobIds.contains(blobId) ||
         _musicMetadataMissBlobIds.contains(blobId) ||
@@ -5578,6 +6082,7 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   void _toggleSelection(String eventId) {
+    _unfocusForSelection();
     setState(() {
       if (_selectedEventIds.contains(eventId)) {
         _selectedEventIds.remove(eventId);
@@ -5672,9 +6177,54 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   void _startSelection(String eventId) {
+    _unfocusForSelection();
     setState(() {
       _selectedEventIds.add(eventId);
     });
+  }
+
+  /// v2: поле ввода при выделении остаётся в дереве (уезжает вниз), поэтому
+  /// клавиатуру закрываем сами — раньше она закрывалась, потому что поле
+  /// исчезало.
+  void _unfocusForSelection() {
+    if (!motionV2Active || _selectedEventIds.isNotEmpty) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+
+  /// v2: при выделении и поиске поле ввода не исчезает рывком — уезжает вниз за край
+  /// экрана по пружине стекла и возвращается с лёгким «желе». Пока оно
+  /// внизу, не рисуется и не принимает касаний; состояние поля (черновик,
+  /// ответ) сохраняется.
+  Widget _selectionSink(Widget composer) {
+    if (!motionV2Active) return composer;
+    // Поиск по чату тоже убирает поле вниз (его место занимает панель
+    // поиска), а не стирает его мгновенно.
+    final away = _selectionMode || _chatSearchOpen;
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(end: away ? 1.0 : 0.0),
+      duration: Springs.island.settle,
+      curve: Springs.island.curve,
+      child: composer,
+      builder: (context, v, child) {
+        final gone = away && v >= 0.995;
+        return IgnorePointer(
+          ignoring: away,
+          child: ExcludeSemantics(
+            excluding: away,
+            child: Visibility(
+              visible: !gone,
+              maintainState: true,
+              maintainAnimation: true,
+              maintainSize: true,
+              child: FractionalTranslation(
+                translation: Offset(0, v * 1.1),
+                child: child,
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _clearSelection() {
@@ -6908,6 +7458,8 @@ class _ChatScreenState extends State<ChatScreen>
 
   Future<void> _clearDraft() async {
     ChatListDrafts.set(widget.convoId, null);
+    // История «Студии текста» уходит вместе с черновиком.
+    unawaited(StudioDraftHistory(widget.convoId).clear());
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_draftPrefKey());
@@ -7205,7 +7757,7 @@ class _ChatScreenState extends State<ChatScreen>
     final saved = prefs.getString(_wallpaperPrefKey());
     final normalized = (saved == null || saved.trim().isEmpty)
         ? kGlobalChatWallpaperSelectionId
-        : saved.trim();
+        : normalizeChatWallpaperId(saved);
     if (!mounted) return;
     final next = isValidChatWallpaperId(normalized)
         ? normalized
@@ -8441,6 +8993,31 @@ class _ChatScreenState extends State<ChatScreen>
       return resolved;
     }
 
+    // Автор для записи пересылки: имя и профиль (29.11.2026). Своё —
+    // МОИМ ником и МОИМ профилем, а не словом «Вы»: получатель «Вы» читает
+    // как себя, а при повторной пересылке оно уходило дальше по цепочке.
+    Future<(String, String?)> forwardOrigin(
+      ChatEvent event,
+      String? sourceProfileId,
+    ) async {
+      if (widget.controller.isOwnDeviceId(event.senderDeviceId)) {
+        final nick = widget.controller.myNickname.trim();
+        final mine = widget.controller.profileId.trim();
+        return (
+          nick.isNotEmpty ? nick : selfAuthorLabel,
+          mine.isEmpty || mine == 'unknown' ? null : mine,
+        );
+      }
+      if (sourceProfileId != null && sourceProfileId.isNotEmpty) {
+        final name = await widget.controller.resolveConvoTitle(sourceProfileId);
+        return (
+          name.trim().isEmpty || name == sourceProfileId ? widget.title : name,
+          sourceProfileId,
+        );
+      }
+      return (widget.title, sourceProfileId);
+    }
+
     for (final event in events) {
       final sourceProfileId = await resolveSourceProfileId(
         event.senderDeviceId,
@@ -8463,20 +9040,31 @@ class _ChatScreenState extends State<ChatScreen>
             _isHiddenSystemCommandText(payload.text)) {
           continue;
         }
-        final author = widget.controller.isOwnDeviceId(event.senderDeviceId)
-            ? selfAuthorLabel
-            : sourceProfileId != null && sourceProfileId.isNotEmpty
-            ? await widget.controller.resolveConvoTitle(sourceProfileId)
-            : widget.title;
+        final origin = await forwardOrigin(event, sourceProfileId);
         // Пересланное пересылается с исходным автором и текстом, без обёртки
         // в обёртке.
         final fwd = parseForwardCommand(payload.text);
+        // Повторная пересылка: автор — исходный. Старая запись без профиля
+        // со словом «Вы» значит «тот, кто её прислал» — им и подписываем.
+        final legacySelf = fwd != null &&
+            (fwd.authorProfileId ?? '').trim().isEmpty &&
+            isLegacySelfForwardLabel(fwd.authorName);
+        final fwdPid = (fwd?.authorProfileId ?? '').trim();
+        // Запрет автора на пересылку проверяется по ИСХОДНОМУ автору.
+        if (fwdPid.isNotEmpty &&
+            fwdPid != widget.controller.profileId &&
+            !await widget.controller.canForwardFromProfile(fwdPid)) {
+          blockedCount += 1;
+          continue;
+        }
         items.add(
           ForwardDraftItem.text(
-            authorName: fwd?.authorName ?? author,
+            authorName: fwd == null || legacySelf
+                ? origin.$1
+                : fwd.authorName,
             text: fwd?.text ?? payload.text,
-            sourceProfileId: fwd == null
-                ? sourceProfileId
+            sourceProfileId: fwd == null || legacySelf
+                ? origin.$2
                 : fwd.authorProfileId,
             sourceConvoId: widget.convoId,
           ),
@@ -8496,14 +9084,10 @@ class _ChatScreenState extends State<ChatScreen>
         //
         // Черновику содержимое не нужно: файл требуется в момент отправки.
         // Список открывается мгновенно, файл берётся из кэша уже при отправке.
-        final author = widget.controller.isOwnDeviceId(event.senderDeviceId)
-            ? _selfAuthorLabel()
-            : sourceProfileId != null && sourceProfileId.isNotEmpty
-            ? await widget.controller.resolveConvoTitle(sourceProfileId)
-            : widget.title;
+        final origin = await forwardOrigin(event, sourceProfileId);
         items.add(
           ForwardDraftItem.attachment(
-            authorName: author,
+            authorName: origin.$1,
             mime: payload.mime ?? 'application/octet-stream',
             attachmentEvent: payload,
             // 🔴 Имя обязано пережить пересылку: без него получатель видит
@@ -8527,14 +9111,10 @@ class _ChatScreenState extends State<ChatScreen>
       }
       if (payload is StickerEventV1) {
         final sticker = SecretlyStickerCatalog.resolveEvent(payload);
-        final author = widget.controller.isOwnDeviceId(event.senderDeviceId)
-            ? selfAuthorLabel
-            : sourceProfileId != null && sourceProfileId.isNotEmpty
-            ? await widget.controller.resolveConvoTitle(sourceProfileId)
-            : widget.title;
+        final origin = await forwardOrigin(event, sourceProfileId);
         items.add(
           ForwardDraftItem.sticker(
-            authorName: author,
+            authorName: origin.$1,
             sticker: sticker,
             sourceProfileId: sourceProfileId,
             sourceConvoId: widget.convoId,
@@ -8948,33 +9528,27 @@ class _ChatScreenState extends State<ChatScreen>
         .toDouble()
         .clamp(160.0, pickerCap)
         .toDouble();
-    final expandedTotalHeight = reactionsHeight + panelGap + pickerHeight;
-    var expandedTop = anchor.dy - expandedTotalHeight - 10;
-    final expandedMaxTop = expandedBottomLimit - expandedTotalHeight;
-    if (expandedTop < minTop) {
-      // Prefer opening below the anchor; otherwise pin to the top safe-area.
-      final belowTop = anchor.dy + 10;
-      expandedTop = belowTop <= expandedMaxTop ? belowTop : minTop;
-    }
-    expandedTop = expandedTop.clamp(
-      minTop,
-      expandedMaxTop < minTop ? minTop : expandedMaxTop,
+    // 27.11.2026: раскрытое меню не прыгает — полоса реакций остаётся на
+    // месте, меню растёт вниз, а при нехватке места сдвигается вверх ровно
+    // на нехватку (см. reaction_menu_geometry.dart). Высота — того, что
+    // показано: короткая сетка или полный набор.
+    double expandedTopFor(double contentHeight) => reactionMenuExpandedTop(
+      collapsedTop: panelTop,
+      height: reactionsHeight + panelGap + contentHeight,
+      minTop: minTop,
+      bottomLimit: expandedBottomLimit,
     );
+    final fullPickerTop = expandedTopFor(pickerHeight);
 
     // --- Who-read expanded geometry (functions menu + inline reader list) --
     // Bounded to a fixed cap — long reader lists scroll internally instead of
     // growing the popup further — so this reposition is deterministic
     // regardless of how many people have read the message.
-    final whoReadTotalHeight = totalPanelHeight + _whoReadListMaxHeight;
-    var whoReadTop = anchor.dy - whoReadTotalHeight - 10;
-    final whoReadMaxTop = expandedBottomLimit - whoReadTotalHeight;
-    if (whoReadTop < minTop) {
-      final belowTop = anchor.dy + 10;
-      whoReadTop = belowTop <= whoReadMaxTop ? belowTop : minTop;
-    }
-    whoReadTop = whoReadTop.clamp(
-      minTop,
-      whoReadMaxTop < minTop ? minTop : whoReadMaxTop,
+    final whoReadTop = reactionMenuExpandedTop(
+      collapsedTop: panelTop,
+      height: totalPanelHeight + _whoReadListMaxHeight,
+      minTop: minTop,
+      bottomLimit: expandedBottomLimit,
     );
 
     // Сообщение остаётся резким в вырезе размытого фона (макет «Reactions
@@ -9346,7 +9920,13 @@ class _ChatScreenState extends State<ChatScreen>
                     curve: Motion.standard,
                     left: panelLeft,
                     top: expanded
-                        ? expandedTop
+                        ? (fullPicker
+                              ? fullPickerTop
+                              : expandedTopFor(
+                                  reactionCuratedGridHeight(
+                                    moreEmoji.length + 1,
+                                  ),
+                                ))
                         : (whoReadExpanded ? whoReadTop : panelTop),
                     width: panelWidth,
                     child: Column(
@@ -10039,18 +10619,47 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   _PinnedMessage? _resolvedPinnedMessage() {
-    final messages = _effectivePinnedMessages();
+    final messages = _pinsInChatOrder();
     if (messages.isEmpty) return null;
-    final index = _normalizedPinnedIndex(
-      _visiblePinnedMessageIndex,
-      messages.length,
+    final message = messages.firstWhere(
+      (m) => m.eventId == _shownPinId,
+      orElse: () => messages.first,
     );
-    final message = messages[index];
     return _pinnedMessageForEventId(
       message.eventId,
       previewText: message.previewText,
       pinnedAtMs: message.pinnedAtMs,
     );
+  }
+
+  /// «Открепить все» из списка (30.11.2026) — одним списком, как и одно.
+  Future<void> _clearAllPinnedMessages() async {
+    try {
+      if (_effectivePinnedMessages().isEmpty) return;
+      final hadServerPin = (_groupPinnedMessageEventId ?? '').trim().isNotEmpty;
+      final revision = await _broadcastSharedPins(const <_PinnedMessage>[]);
+      if (_isGroupChat && hadServerPin) {
+        unawaited(_setServerPinBestEffort(null));
+      }
+      if (!mounted) return;
+      _appliedPinSyncAtMs = revision;
+      setState(() {
+        _pinnedMessages = const <_PinnedMessage>[];
+        if (_isGroupChat) _groupPinnedMessageEventId = null;
+        _visiblePinnedMessageIndex = 0;
+        _shownPinId = null;
+      });
+      _pinSheetTick.value++;
+    } catch (e) {
+      if (!mounted) return;
+      final l10n = context.l10n;
+      final roomPolicyText = tryRoomPolicyErrorText(l10n, e);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SecretlySnackBar(
+          content: Text(roomPolicyText ?? l10n.actionFailed(e.toString())),
+        ),
+      );
+    }
   }
 
   Future<void> _clearPinnedMessage([_PinnedMessage? pinnedMessage]) async {
@@ -10092,6 +10701,7 @@ class _ChatScreenState extends State<ChatScreen>
           _effectivePinnedMessages().length,
         );
       });
+      _pinSheetTick.value++;
     } catch (e) {
       if (!mounted) return;
       final l10n = context.l10n;
@@ -10140,45 +10750,43 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   Future<void> _handlePinnedMessageTap(_PinnedMessage pinnedMessage) async {
-    final shown = await _scrollToReply(
-      pinnedMessage.eventId,
-      pin: pinnedMessage,
-    );
+    // 🔴 03.12.2026 (владелец: «при нажатии перекидывает на это
+    // закреплённое, а в закреплённых должно показывать уже следующее, а не
+    // это же самое»). Как у Telegram: нажатие всегда ведёт к ПОКАЗАННОМУ, а
+    // когда лента доехала — плашка сменяется на следующее, более давнее
+    // (после самого давнего — снова последнее). Плашка меняется только
+    // после прибытия (30.11.2026: не раньше ленты).
+    final order = _pinsInChatOrder();
+    final shown = await _scrollToReply(pinnedMessage.eventId, pin: pinnedMessage);
     if (!mounted) return;
-    // Д-1: не нашли — плашка остаётся на этом закреплённом (раньше она
-    // переключалась на следующее и выглядело «ничего не происходит»).
+    // Д-1: не нашли — плашка остаётся на этом закреплённом.
     if (!shown) return;
-    final messages = _effectivePinnedMessages();
-    if (messages.length <= 1) return;
-    final currentIndex = messages.indexWhere(
-      (message) => message.eventId == pinnedMessage.eventId,
-    );
-    final baseIndex = currentIndex >= 0
-        ? currentIndex
-        : _normalizedPinnedIndex(_visiblePinnedMessageIndex, messages.length);
-    setState(() {
-      _visiblePinnedMessageIndex = (baseIndex + 1) % messages.length;
-    });
+    if (order.length < 2) return;
+    final at = order.indexWhere((m) => m.eventId == pinnedMessage.eventId);
+    final next = order[at < 0 ? 0 : (at + 1) % order.length];
+    // Пока пользователь сам не прокрутил ленту, сверка с прокруткой не
+    // возвращает плашку к только что открытому.
+    _pinTapLandedOffset = _scroll.hasClients ? _scroll.offset : null;
+    _setShownPin(next.eventId);
   }
 
+  /// Где остановилась лента после перехода по плашке: до ручной прокрутки
+  /// дальше ~24 pt плашка держит «следующее» (03.12.2026).
+  double? _pinTapLandedOffset;
+
+
   Future<void> _openPinnedMessageFromSheet(_PinnedMessage pinnedMessage) async {
-    final messages = _effectivePinnedMessages();
-    final targetIndex = messages.indexWhere(
-      (message) => message.eventId == pinnedMessage.eventId,
-    );
-    if (targetIndex >= 0 && mounted) {
-      setState(() => _visiblePinnedMessageIndex = targetIndex);
-    }
+    _setShownPin(pinnedMessage.eventId);
     await _scrollToReply(pinnedMessage.eventId, pin: pinnedMessage);
   }
 
   Future<void> _showPinnedMessagesSheet() async {
-    final messages = _effectivePinnedMessages();
-    if (messages.isEmpty) return;
+    if (_effectivePinnedMessages().isEmpty) return;
+    unawaited(_loadPinInfos());
     final canUnpin =
         !_isGroupChat || (_roomPolicyState?.canPinMessages ?? false);
     await showModalBottomSheet<void>(
-  sheetAnimationStyle: appSheetAnimationStyle,
+      sheetAnimationStyle: appSheetAnimationStyle,
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
@@ -10194,107 +10802,568 @@ class _ChatScreenState extends State<ChatScreen>
           child: SafeArea(
             top: false,
             child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: media.size.height * 0.68),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(4, 4, 4, 10),
-                      child: Text(
-                        chatText(
-                          context,
-                          ru: 'Закрепленные',
-                          en: 'Pinned messages',
-                          uk: 'Закріплені повідомлення',
-                          es: 'Mensajes fijados',
-                          pt: 'Mensagens fixadas',
-                          fr: 'Messages épinglés',
-                          de: 'Angeheftete Nachrichten',
-                        ),
-                        style: Theme.of(sheetContext).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    Flexible(
-                      child: ListView.separated(
-                        shrinkWrap: true,
-                        itemCount: messages.length,
-                        separatorBuilder: (_, __) => Divider(
-                          height: 1,
-                          color: cs.outlineVariant.withValues(alpha: 0.24),
-                        ),
-                        itemBuilder: (context, index) {
-                          final message = _pinnedMessageForEventId(
-                            messages[index].eventId,
-                            previewText: messages[index].previewText,
-                            pinnedAtMs: messages[index].pinnedAtMs,
-                          );
-                          return InkWell(
-                            borderRadius: BorderRadius.circular(12),
-                            onTap: () {
-                              Navigator.of(sheetContext).pop();
-                              unawaited(_openPinnedMessageFromSheet(message));
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 8,
+              constraints: BoxConstraints(maxHeight: media.size.height * 0.72),
+              // Слушает экран: открепили или догрузили мини-фото — список
+              // перестраивается сам.
+              child: ListenableBuilder(
+                listenable: _pinSheetTick,
+                builder: (sheetContext, _) {
+                  // Сверху — последнее, как плашка листает: от новых к давним.
+                  final order = _pinsInChatOrder();
+                  if (order.isEmpty) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (Navigator.of(sheetContext).canPop()) {
+                        Navigator.of(sheetContext).pop();
+                      }
+                    });
+                    return const SizedBox(height: 120);
+                  }
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
+                          child: Row(
+                            children: [
+                              Text(
+                                chatText(
+                                  sheetContext,
+                                  ru: 'Закреплённые',
+                                  en: 'Pinned messages',
+                                  uk: 'Закріплені',
+                                  es: 'Fijados',
+                                  pt: 'Fixadas',
+                                  fr: 'Épinglés',
+                                  de: 'Angeheftet',
+                                ),
+                                style: Theme.of(sheetContext)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w700),
                               ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    AppIcons.pin,
-                                    size: 18,
-                                    color: cs.primary,
+                              const SizedBox(width: 8),
+                              AnimatedSwitcher(
+                                duration: kPinSwap,
+                                switchInCurve: kPinSpring,
+                                transitionBuilder: (c, a) =>
+                                    ScaleTransition(scale: a, child: c),
+                                child: Container(
+                                  key: ValueKey<int>(order.length),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
                                   ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      message.previewText,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(
-                                        sheetContext,
-                                      ).textTheme.bodyMedium,
-                                    ),
+                                  decoration: BoxDecoration(
+                                    color: cs.primary.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(10),
                                   ),
-                                  if (canUnpin)
-                                    PressFeedback(child: IconButton(
-                                      visualDensity: VisualDensity.compact,
-                                      constraints:
-                                          const BoxConstraints.tightFor(
-                                            width: 30,
-                                            height: 30,
-                                          ),
-                                      padding: EdgeInsets.zero,
-                                      tooltip: context.l10n.unpin,
-                                      onPressed: () {
-                                        Navigator.of(sheetContext).pop();
-                                        unawaited(_clearPinnedMessage(message));
-                                      },
-                                      icon: const Icon(
-                                        AppIcons.close,
-                                        size: 17,
-                                      ),
-                                    )),
-                                ],
+                                  child: Text(
+                                    '${order.length}',
+                                    style: Theme.of(sheetContext)
+                                        .textTheme
+                                        .labelMedium
+                                        ?.copyWith(
+                                          color: cs.primary,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Flexible(
+                          child: ListView.builder(
+                            shrinkWrap: true,
+                            itemCount: order.length,
+                            itemBuilder: (context, index) => _pinSheetRow(
+                              sheetContext,
+                              order[index],
+                              index: index,
+                              canUnpin: canUnpin,
+                            ),
+                          ),
+                        ),
+                        if (canUnpin && order.length > 1) ...[
+                          const SizedBox(height: 6),
+                          PressFeedback(
+                            child: TextButton.icon(
+                              style: TextButton.styleFrom(
+                                foregroundColor: cs.error,
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
+                              ),
+                              onPressed: () async {
+                                final ok = await _confirmUnpinAll(sheetContext);
+                                if (!ok) return;
+                                await _clearAllPinnedMessages();
+                              },
+                              icon: const Icon(AppIcons.pin, size: 18),
+                              label: Text(
+                                chatText(
+                                  sheetContext,
+                                  ru: 'Открепить все',
+                                  en: 'Unpin all',
+                                  uk: 'Відкріпити всі',
+                                  es: 'Desfijar todos',
+                                  pt: 'Desafixar todas',
+                                  fr: 'Tout désépingler',
+                                  de: 'Alle loslösen',
+                                ),
                               ),
                             ),
-                          );
-                        },
-                      ),
+                          ),
+                        ],
+                      ],
                     ),
-                  ],
-                ),
+                  );
+                },
               ),
             ),
           ),
         );
       },
     );
+  }
+
+  /// Строка списка закреплённых: мини-фото (или значок), автор, дата, две
+  /// строки текста. Влево — открепить. Строки въезжают по очереди с
+  /// пружиной.
+  Widget _pinSheetRow(
+    BuildContext sheetContext,
+    _PinnedMessage pin, {
+    required int index,
+    required bool canUnpin,
+  }) {
+    final cs = Theme.of(sheetContext).colorScheme;
+    final text = Theme.of(sheetContext).textTheme;
+    final info = _pinInfoOf(pin.eventId);
+    final message = _pinnedMessageForEventId(
+      pin.eventId,
+      previewText: pin.previewText,
+      pinnedAtMs: pin.pinnedAtMs,
+    );
+    final accent = info == null || info.authorSeed.isEmpty
+        ? cs.primary
+        : AvatarInitials.nicknameColor(seed: info.authorSeed);
+    final Widget visual = switch (info) {
+      _PinInfo(media: final m?) => FittedBox(
+        child: _ReplyMediaThumb(
+          attachment: m,
+          loadCachedFile: _replyThumbLoader ?? (_) async => null,
+        ),
+      ),
+      _ => DecoratedBox(
+        decoration: BoxDecoration(
+          color: cs.primary.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Center(
+          child: Icon(info?.kindIcon ?? AppIcons.pin, size: 20, color: cs.primary),
+        ),
+      ),
+    };
+    final row = InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: () {
+        Navigator.of(sheetContext).pop();
+        unawaited(_openPinnedMessageFromSheet(message));
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+        child: Row(
+          children: [
+            SizedBox(width: 44, height: 44, child: visual),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          info?.authorName ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: text.labelLarge?.copyWith(
+                            color: accent,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      if (info != null && info.createdAtMs > 0)
+                        Text(
+                          _pinDateLabel(sheetContext, info.createdAtMs),
+                          style: text.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    info?.text ?? message.previewText,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.bodyMedium,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    final swipeable = !canUnpin
+        ? row
+        : Dismissible(
+            key: ValueKey<String>('pin-row:${pin.eventId}'),
+            direction: DismissDirection.endToStart,
+            background: Container(
+              alignment: Alignment.centerRight,
+              padding: const EdgeInsets.only(right: 20),
+              decoration: BoxDecoration(
+                color: cs.error.withValues(alpha: 0.9),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Icon(AppIcons.pin, color: cs.onError),
+            ),
+            confirmDismiss: (_) async {
+              final before = _effectivePinnedMessages().length;
+              await _clearPinnedMessage(message);
+              return _effectivePinnedMessages().length < before;
+            },
+            child: row,
+          );
+    // Въезд по очереди: каждая следующая чуть позже, с отскоком.
+    final delay = index < 8 ? index : 8;
+    return TweenAnimationBuilder<double>(
+      key: ValueKey<String>('pin-in:${pin.eventId}'),
+      tween: Tween<double>(begin: 0, end: 1),
+      duration: Duration(milliseconds: 360 + delay * 45),
+      curve: Interval(delay * 0.06, 1, curve: kPinSpring),
+      builder: (context, t, child) => Opacity(
+        opacity: t.clamp(0.0, 1.0),
+        child: Transform.translate(
+          offset: Offset(0, (1 - t) * 22),
+          child: child,
+        ),
+      ),
+      child: swipeable,
+    );
+  }
+
+  Future<bool> _confirmUnpinAll(BuildContext ctx) async {
+    final ok = await showAppDialog<bool>(
+      context: ctx,
+      builder: (dialogContext) => SecretlyAlertDialog(
+        title: Text(
+          chatText(
+            dialogContext,
+            ru: 'Открепить все сообщения?',
+            en: 'Unpin all messages?',
+            uk: 'Відкріпити всі повідомлення?',
+            es: '¿Desfijar todos los mensajes?',
+            pt: 'Desafixar todas as mensagens?',
+            fr: 'Désépingler tous les messages ?',
+            de: 'Alle Nachrichten loslösen?',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(chatText(dialogContext, ru: 'Отмена', en: 'Cancel')),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(
+              chatText(dialogContext, ru: 'Открепить', en: 'Unpin'),
+            ),
+          ),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  /// Сигнал шторке списка: закреплённые или их данные изменились.
+  final ValueNotifier<int> _pinSheetTick = ValueNotifier<int>(0);
+
+  /// Закреплённые в порядке ленты: сверху последнее по времени сообщения.
+  /// Время ещё не известно — по времени закрепления.
+  List<_PinnedMessage> _pinsInChatOrder() {
+    final pins = _effectivePinnedMessages();
+    if (pins.length < 2) return pins;
+    int key(_PinnedMessage p) {
+      final at = _pinInfoOf(p.eventId)?.createdAtMs ?? 0;
+      return at > 0 ? at : p.pinnedAtMs;
+    }
+
+    final indexed = [for (var i = 0; i < pins.length; i++) (i, pins[i])];
+    indexed.sort((a, b) {
+      final c = key(b.$2).compareTo(key(a.$2));
+      return c != 0 ? c : a.$1.compareTo(b.$1);
+    });
+    return [for (final e in indexed) e.$2];
+  }
+
+  /// Показать на плашке [id]; направление движения — по месту в ленте.
+  void _setShownPin(String id) {
+    if (!mounted || id == _shownPinId) return;
+    final order = _pinsInChatOrder();
+    final was = order.indexWhere((m) => m.eventId == _shownPinId);
+    final now = order.indexWhere((m) => m.eventId == id);
+    setState(() {
+      _pinTowardsOlder = was < 0 || now > was;
+      _shownPinId = id;
+    });
+  }
+
+  void _schedulePinScrollSync() {
+    if (_effectivePinnedMessages().length < 2) return;
+    _pinScrollSync?.cancel();
+    _pinScrollSync = Timer(const Duration(milliseconds: 140), _syncShownPinToScroll);
+  }
+
+  /// Как у Telegram: плашка показывает ближайшее закреплённое ВЫШЕ того,
+  /// что посередине экрана. Во время перехода не вмешивается.
+  void _syncShownPinToScroll() {
+    if (!mounted || _jumpInProgress || !_scroll.hasClients) return;
+    final landed = _pinTapLandedOffset;
+    if (landed != null) {
+      if ((_scroll.offset - landed).abs() < 24) return;
+      _pinTapLandedOffset = null;
+    }
+    final order = _pinsInChatOrder();
+    if (order.length < 2) return;
+    final rows = _memoVisibleTimeline;
+    if (rows == null) return;
+    final size = MediaQuery.sizeOf(context);
+    final mid = (_timelineVisibleTop + size.height) / 2;
+    int? centerMs;
+    var best = double.infinity;
+    for (final e in rows) {
+      final key = _eventRowKeys[timelineRowId(e.payloadEventId, e.event.eventId)];
+      final box = key?.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final top = box.localToGlobal(Offset.zero).dy;
+      final bottom = top + box.size.height;
+      final d = mid < top ? top - mid : (mid > bottom ? mid - bottom : 0.0);
+      if (d < best) {
+        best = d;
+        centerMs = e.event.createdAtMs;
+        if (d == 0) break;
+      }
+    }
+    if (centerMs == null) return;
+    // Закреплённое видно на экране — плашка показывает его (ближайшее к
+    // середине): плашка всегда о том, что перед глазами.
+    _PinnedMessage? pick;
+    var pickDist = double.infinity;
+    final pinIds = {for (final p in order) p.eventId: p};
+    for (final e in rows) {
+      final rowId = timelineRowId(e.payloadEventId, e.event.eventId);
+      final pin = pinIds[rowId] ?? pinIds[e.event.eventId];
+      if (pin == null) continue;
+      final box = _eventRowKeys[rowId]?.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final top = box.localToGlobal(Offset.zero).dy;
+      final bottom = top + box.size.height;
+      if (bottom <= _timelineVisibleTop + 8 || top >= size.height * 0.85) {
+        continue;
+      }
+      final d = ((top + bottom) / 2 - mid).abs();
+      if (d < pickDist) {
+        pickDist = d;
+        pick = pin;
+      }
+    }
+    if (pick == null) {
+      // Не видно ни одного — ближайшее выше середины (как у Telegram).
+      for (final p in order) {
+        final at = _pinInfoOf(p.eventId)?.createdAtMs ?? 0;
+        if (at <= 0) return; // порядок ещё не известен — не гадаем
+        if (at <= centerMs) {
+          pick = p;
+          break;
+        }
+      }
+    }
+    // Выше всех закреплённых — показываем самое давнее (ближайшее ниже).
+    pick ??= order.last;
+    _setShownPin(pick.eventId);
+  }
+
+  /// Данные закреплённого: из ленты (если оно в окне) или из уже
+  /// загруженного; иначе — заказать загрузку из базы.
+  _PinInfo? _pinInfoOf(String id) {
+    final entry = _timelineEntryForEventId(id);
+    if (entry != null) {
+      final fresh = _pinInfoFromEntry(entry);
+      _pinInfo[id] = fresh;
+      return fresh;
+    }
+    final cached = _pinInfo[id];
+    if (cached == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_loadPinInfos());
+      });
+    }
+    return cached;
+  }
+
+  _PinInfo _pinInfoFromEntry(_TimelineEntry e) {
+    final a = e.attachment ??
+        (e.imageAttachments?.isNotEmpty ?? false
+            ? e.imageAttachments!.first
+            : null);
+    final mime = (a?.mime ?? '').toLowerCase();
+    final visual = a != null && (_isImageMime(mime) || _isVideoMediaMime(mime));
+    IconData? kind;
+    if (!visual) {
+      if (e.stickerEvent != null) {
+        kind = AppIcons.emoji;
+      } else if (e.pollData != null) {
+        kind = AppIcons.poll;
+      } else if (e.eventData != null) {
+        kind = AppIcons.calendar;
+      } else if (a != null) {
+        kind = (a.waveform?.isNotEmpty ?? false) || mime.startsWith('audio/')
+            ? AppIcons.mic
+            : AppIcons.fileOutline;
+      }
+    }
+    return _PinInfo(
+      createdAtMs: e.event.createdAtMs,
+      authorName: e.isMe ? _selfAuthorLabel() : e.authorName,
+      authorSeed: e.event.senderDeviceId,
+      text: e.previewText,
+      media: visual ? a : null,
+      kindIcon: kind,
+    );
+  }
+
+  /// Загрузить из базы данные закреплённых, которых нет в окне ленты.
+  Future<void> _loadPinInfos() async {
+    if (_pinInfoBusy || !mounted) return;
+    _pinInfoBusy = true;
+    var changed = false;
+    try {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      for (final pin in List<_PinnedMessage>.of(_effectivePinnedMessages())) {
+        final id = pin.eventId;
+        if (_pinInfo.containsKey(id)) continue;
+        if (_timelineEntryForEventId(id) != null) continue;
+        if ((_pinInfoRetryAt[id] ?? 0) > now) continue;
+        _PinInfo? info;
+        try {
+          final event = await widget.controller.chatEventForPayloadId(
+            widget.convoId,
+            id,
+          );
+          final payload = event == null
+              ? null
+              : await widget.controller.payloadEventForChatEvent(event);
+          if (event != null && payload != null) {
+            final own = widget.controller.isOwnDeviceId(event.senderDeviceId);
+            String text = pin.previewText;
+            AttachmentEventV1? media;
+            IconData? kind;
+            if (payload is MsgEventV1) {
+              text = stripChatFormattingMarkers(visibleMessageText(payload.text));
+            } else if (payload is AttachmentEventV1) {
+              final mime = (payload.mime ?? '').toLowerCase();
+              final caption = (payload.caption ?? '').trim();
+              text = caption.isNotEmpty
+                  ? caption
+                  : _attachmentPreviewLabel(payload.mime, waveform: payload.waveform);
+              if (_isImageMime(mime) || _isVideoMediaMime(mime)) {
+                media = payload;
+              } else {
+                kind = (payload.waveform?.isNotEmpty ?? false) ||
+                        mime.startsWith('audio/')
+                    ? AppIcons.mic
+                    : AppIcons.fileOutline;
+              }
+            } else if (payload is StickerEventV1) {
+              kind = AppIcons.emoji;
+            }
+            info = _PinInfo(
+              createdAtMs: event.createdAtMs,
+              authorName: own
+                  ? _selfAuthorLabel()
+                  : (_isGroupChat
+                        ? _authorFallbackFromDevice(event.senderDeviceId)
+                        : widget.title),
+              authorSeed: event.senderDeviceId,
+              text: _trimPreview(text.trim().isEmpty ? pin.previewText : text),
+              media: media,
+              kindIcon: kind,
+            );
+          }
+        } catch (_) {}
+        if (!mounted) return;
+        if (info != null) {
+          _pinInfo[id] = info;
+          _pinInfoRetryAt.remove(id);
+          changed = true;
+        } else {
+          _pinInfoRetryAt[id] = now + 60000;
+        }
+      }
+    } finally {
+      _pinInfoBusy = false;
+    }
+    if (changed && mounted) {
+      setState(() {});
+      _pinSheetTick.value++;
+    }
+  }
+
+  String _pinTitle(BuildContext context, int position, int count) {
+    if (count <= 1) {
+      return chatText(
+        context,
+        ru: 'Закреплённое сообщение',
+        en: 'Pinned message',
+        uk: 'Закріплене повідомлення',
+        es: 'Mensaje fijado',
+        pt: 'Mensagem fixada',
+        fr: 'Message épinglé',
+        de: 'Angeheftete Nachricht',
+      );
+    }
+    final k = position + 1;
+    return chatText(
+      context,
+      ru: 'Закреплённое $k из $count',
+      en: 'Pinned $k of $count',
+      uk: 'Закріплене $k з $count',
+      es: 'Fijado $k de $count',
+      pt: 'Fixada $k de $count',
+      fr: 'Épinglé $k sur $count',
+      de: 'Angeheftet $k von $count',
+    );
+  }
+
+  String _pinDateLabel(BuildContext context, int ms) {
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    final ml = MaterialLocalizations.of(context);
+    final time = ml.formatTimeOfDay(
+      TimeOfDay.fromDateTime(d),
+      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+    );
+    final now = DateTime.now();
+    if (d.year == now.year && d.month == now.month && d.day == now.day) {
+      return time;
+    }
+    return '${ml.formatShortMonthDay(d)}, $time';
   }
 
   /// [merged] = this strip is a ROW inside a shared glass group (see
@@ -10305,7 +11374,6 @@ class _ChatScreenState extends State<ChatScreen>
     _PinnedMessage pinnedMessage, {
     bool merged = false,
   }) {
-    final l10n = context.l10n;
     // If the pinned message is a `scheduled` ("send later") placeholder, mark it
     // with the same minimalist time+date badge used in the bubble.
     final pinnedEntry = _timelineEntryForEventId(pinnedMessage.eventId);
@@ -10313,86 +11381,64 @@ class _ChatScreenState extends State<ChatScreen>
         pinnedEntry?.event.localState == MessageLocalState.scheduled
             ? pinnedEntry?.event.scheduledAtMs
             : null;
-    final canUnpin =
-        !_isGroupChat || (_roomPolicyState?.canPinMessages ?? false);
-    final canShowAll = _effectivePinnedMessages().length > 1;
-    const radius = _kChatIslandRadius;
-    final br = BorderRadius.circular(radius);
-    // Same glass island as the chat header / main islands (dense light fill +
-    // specular highlight + outer shadow in light theme), instead of a separate
-    // fainter plate. The height is PINNED to the shared island height: it used
-    // to be content-driven, so it rendered shorter than the fixed-height music
-    // island next to it and left slack inside the AppBar's reserved slot.
-    final content = Material(
-      color: Colors.transparent,
-      child: InkWell(
-        // Merged rows must not round their own ink: the group clips the outer
-        // corners and the inner seams are square.
-        borderRadius: merged ? null : br,
-        onTap: () => unawaited(_handlePinnedMessageTap(pinnedMessage)),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
-          child: Row(
-              children: [
-                Icon(
-                  AppIcons.pin,
-                  size: 18,
-                  color: Theme.of(context).colorScheme.primary,
+    // v2: одна плашка закреплённых — капсула (50 / 2); полоска-указатель
+    // (10 pt от края) и мини-фото (21 pt) в скругление не попадают.
+    final radius = motionV2Active
+        ? _kChatPinnedIslandHeight / 2
+        : _kChatIslandRadius;
+    // 30.11.2026: плашка как у Telegram, в нашем стекле, с движением —
+    // [PinnedBar]. Крестика нет (слово владельца): открепляют из меню
+    // сообщения или из списка (значок справа или долгое нажатие).
+    final order = _pinsInChatOrder();
+    final count = order.isEmpty ? 1 : order.length;
+    final at = order.indexWhere((m) => m.eventId == pinnedMessage.eventId);
+    // Номер по ленте: 1 — самое давнее, [count] — последнее.
+    final position = at < 0 ? count - 1 : count - 1 - at;
+    final info = _pinInfoOf(pinnedMessage.eventId);
+    final content = PressFeedback(
+      child: PinnedBar(
+        data: PinnedBarData(
+          id: pinnedMessage.eventId,
+          title: _pinTitle(context, position, count),
+          text: info?.text ?? pinnedMessage.previewText,
+          thumb: info?.media == null
+              ? null
+              : _ReplyMediaThumb(
+                  attachment: info!.media!,
+                  loadCachedFile: _replyThumbLoader ?? (_) async => null,
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    pinnedMessage.previewText,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                ),
-                if (pinnedScheduledAtMs != null && pinnedScheduledAtMs > 0) ...[
-                  const SizedBox(width: 8),
-                  _ScheduledTimeBadge(
-                    scheduledAtMs: pinnedScheduledAtMs,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ],
-                if (canShowAll)
-                  PressFeedback(child: IconButton(
-                    visualDensity: VisualDensity.compact,
-                    constraints: const BoxConstraints.tightFor(
-                      width: 30,
-                      height: 30,
-                    ),
-                    padding: EdgeInsets.zero,
-                    tooltip: chatText(
-                      context,
-                      ru: 'Показать все',
-                      en: 'Show all',
-                    ),
-                    onPressed: () => unawaited(_showPinnedMessagesSheet()),
-                    icon: const Icon(AppIcons.menu, size: 18),
-                  )),
-                if (canUnpin)
-                  PressFeedback(child: IconButton(
-                    visualDensity: VisualDensity.compact,
-                    constraints: const BoxConstraints.tightFor(
-                      width: 30,
-                      height: 30,
-                    ),
-                    padding: EdgeInsets.zero,
-                    tooltip: l10n.unpin,
-                    onPressed: () =>
-                        unawaited(_clearPinnedMessage(pinnedMessage)),
-                    icon: const Icon(AppIcons.close, size: 17),
-                  )),
-              ],
-            ),
-          ),
+          kindIcon: info?.kindIcon,
         ),
-      );
+        count: count,
+        position: position,
+        towardsOlder: _pinTowardsOlder,
+        pinIcon: AppIcons.pin,
+        listIcon: AppIcons.menu,
+        listTooltip: chatText(
+          context,
+          ru: 'Все закреплённые',
+          en: 'All pinned',
+          uk: 'Усі закріплені',
+          es: 'Todos los fijados',
+          pt: 'Todas as fixadas',
+          fr: 'Tous les épinglés',
+          de: 'Alle angehefteten',
+        ),
+        onTap: () => unawaited(_handlePinnedMessageTap(pinnedMessage)),
+        onLongPress: () => unawaited(_showPinnedMessagesSheet()),
+        onList: () => unawaited(_showPinnedMessagesSheet()),
+        trailing: pinnedScheduledAtMs != null && pinnedScheduledAtMs > 0
+            ? _ScheduledTimeBadge(
+                scheduledAtMs: pinnedScheduledAtMs,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              )
+            : null,
+      ),
+    );
     if (merged) return content;
     return _frostedHeaderIsland(
       radius: radius,
-      height: _kChatIslandHeight,
+      height: _kChatPinnedIslandHeight,
       child: content,
     );
   }
@@ -10929,6 +11975,9 @@ class _ChatScreenState extends State<ChatScreen>
 
   @override
   void dispose() {
+    if (kScrollProbe) ScrollProbe.detach(_scroll);
+    _frozenGlass.dispose();
+    _islandGroupLinger?.cancel();
     _islandCallManager?.state.removeListener(_onCallStateForIslands);
     MessageTranslationService.settingsChanged.removeListener(
       _onTranslationSettingsChanged,
@@ -10938,13 +11987,19 @@ class _ChatScreenState extends State<ChatScreen>
     _draftLifecycle?.dispose();
     _roomReceiptsTimer?.cancel();
     unawaited(_persistDraft());
-    widget.controller.clearActiveConversation(widget.convoId);
+    // Только свою отметку: чат, открытый из уведомления поверх этого же
+    // чата, уже поставил новую (27.11.2026).
+    widget.controller.clearActiveConversation(
+      widget.convoId,
+      token: _activeConvoToken,
+    );
     // M1: do NOT cancel in-flight uploads on dispose — they now live in the
     // controller and MUST keep running (and stay visible) when the user leaves
     // and re-enters the chat. Cancelling here is exactly what used to make the
     // file "disappear" on re-entry. Cancellation is now explicit (the ✕ button).
     chatRouteObserver.unsubscribe(this);
     unawaited(_pendingUploadsSub?.cancel());
+    _settlingTimer?.cancel();
     unawaited(_attachmentUploadErrorSub?.cancel());
     widget.controller.sharedAudioPlayback.removeListener(
       _handleSharedAudioPlaybackChanged,
@@ -10955,6 +12010,7 @@ class _ChatScreenState extends State<ChatScreen>
     _voiceHintEntry?.remove();
     _voiceHintEntry = null;
     _voice.phase.removeListener(_onVoicePhase);
+    _voiceOverlayLinger?.cancel();
     _removeVoiceOverlay();
     // Видео-заметка: камера закрывается, снятое удаляется.
     _videoNote.phase.removeListener(_onVideoNotePhase);
@@ -11008,6 +12064,17 @@ class _ChatScreenState extends State<ChatScreen>
     _messageInputFocusNode.dispose();
     _sendButtonFocusNode.dispose();
     _composerSendPulse.dispose();
+    _studioCurve.dispose();
+    _studioGeom.dispose();
+    _composerLift.dispose();
+    _composerLiveHeight.dispose();
+    _studioAnim.dispose();
+    _studioTools?.dispose();
+    _composerUndo.dispose();
+    _composerScroll.dispose();
+    _mergeSplitTimer?.cancel();
+    _pinScrollSync?.cancel();
+    _pinSheetTick.dispose();
     _text.removeListener(_onComposerTextChanged);
     _text.dispose();
     _linkPreviewDraft.dispose();
@@ -11054,7 +12121,9 @@ class _ChatScreenState extends State<ChatScreen>
       timestampMs: null,
       now: DateTime.now(),
     );
-    const chatToolbarHeight = 64.0;
+    // v2 (03.12.2026, «как у Telegram»): полоса 56 и острова 44 — как на
+    // главной: верх острова в 6 pt от строки состояния на всех экранах.
+    final chatToolbarHeight = motionV2Active ? kToolbarHeight : 64.0;
     final cs = Theme.of(context).colorScheme;
     final visuals = Theme.of(context).extension<ChatVisualsThemeExtension>();
     final topBarTop = visuals?.topBarTop ?? cs.surface;
@@ -11109,7 +12178,9 @@ class _ChatScreenState extends State<ChatScreen>
               : const SizedBox.shrink(),
           // Selection mode now floats glass islands over the wallpaper, exactly
           // like the normal chat header — so it uses the same leading width.
-          leadingWidth: isRequest ? null : 60,
+          // 8 слева + круг + 4: зазор до острова имени (с titleSpacing 4) —
+          // 8 pt и при круге 48, и при 44 (v2).
+          leadingWidth: isRequest ? null : 12 + _kHeaderIslandHeight,
           leading: isRequest
               ? null
               // Persistent leading island: the frosted circle never pops in/out
@@ -11119,9 +12190,17 @@ class _ChatScreenState extends State<ChatScreen>
                   alignment: Alignment.centerLeft,
                   child: Padding(
                     padding: const EdgeInsets.only(left: 8),
-                    child: PressFeedback(child: _frostedHeaderIsland(
+                    child: CapsulePulse(
+                      trigger: _selectionMode,
+                      // v2: весь круг — стеклянная кнопка (рост, блик,
+                      // «желе»); иначе — прежний PressFeedback.
+                      child: GlassTouch(
+                        shape: const CircleBorder(),
+                        fallback: (c) => PressFeedback(child: c),
+                        child: _frostedHeaderIsland(
                       radius: _kHeaderIslandRadius,
                       grouped: true,
+                      heroTag: 'top.leading',
                       child: SizedBox(
                         width: _kHeaderIslandHeight,
                         height: _kHeaderIslandHeight,
@@ -11134,7 +12213,25 @@ class _ChatScreenState extends State<ChatScreen>
                                 : () => Navigator.of(context).maybePop(),
                             radius: 26,
                             child: Center(
-                              child: TweenAnimationBuilder<double>(
+                              // Движение v2: стрелка «перетекает» в крестик
+                              // — сжатие, поворот, размытие, приход пружиной.
+                              // 04.12.2026: «<» пружинно перетекает в «×»
+                              // (плечи стрелки становятся диагоналями).
+                              child: motionV2Active
+                                  ? Builder(
+                                      builder: (context) => MarmaladeIcon(
+                                        MarmaladeKind.back,
+                                        size: 28,
+                                        color: IconTheme.of(context).color ??
+                                            Theme.of(context)
+                                                .colorScheme
+                                                .onSurface,
+                                        open: _selectionMode,
+                                        strokeScale:
+                                            chatHeaderBackStrokeScale,
+                                      ),
+                                    )
+                                  : TweenAnimationBuilder<double>(
                                 tween: Tween<double>(
                                   end: _selectionMode ? 1.0 : 0.0,
                                 ),
@@ -11173,11 +12270,57 @@ class _ChatScreenState extends State<ChatScreen>
                           ),
                         ),
                       ),
-                    )),
+                    ))),
                   ),
                 ),
-          bottom:
-              (!_selectionMode && !isRequest && _hasHeaderBottom)
+          // v2: нижняя часть шапки есть ВСЕГДА (пусть нулевой высоты).
+          // Иначе AppBar при её появлении и уходе (закрепили, выделение,
+          // музыка) перестраивает строку шапки с нуля — левый и правый
+          // острова создаются заново и не анимируются (владелец, 03.12.2026:
+          // «островки не анимируются, если есть закреплённое»). В выделении
+          // строки остаются (без касаний): шапка не меняет высоту, лента не
+          // прыгает. Содержимое может быть выше слота, пока строка
+          // втягивается, — оно рисуется ниже, а не сплющивает шапку.
+          // Строки поднимаются на kTopIslandInset: от острова шапки до
+          // закреплённого / музыки / звонка — 4 pt, как на главной.
+          bottom: motionV2Active && !isRequest
+              ? PreferredSize(
+                  preferredSize: Size.fromHeight(
+                    _hasHeaderBottom
+                        ? _headerBottomHeight() - kTopIslandInset
+                        : 0,
+                  ),
+                  child: SizedBox(
+                    height: _hasHeaderBottom
+                        ? _headerBottomHeight() - kTopIslandInset
+                        : 0,
+                    child: OverflowBox(
+                      alignment: Alignment.topCenter,
+                      minHeight: 0,
+                      maxHeight: double.infinity,
+                      child: Transform.translate(
+                        offset: Offset(0, -kTopIslandInset),
+                        child: IgnorePointer(
+                        ignoring: _selectionMode,
+                        child: KeyedSubtree(
+                    key: _headerBottomKey,
+                    child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // Topic switcher first, then the secondary strips.
+                      if (_shouldShowTopicBar) _buildTopicBar(),
+                      ..._buildSecondaryIslandStack(),
+                      // Search no longer unrolls below the header — it morphs
+                      // out of the header island in place (see the title slot).
+                    ],
+                  ),
+                  ),
+                      ),
+                      ),
+                    ),
+                  ),
+                )
+              :               (!_selectionMode && !isRequest && _hasHeaderBottom)
               ? PreferredSize(
                   preferredSize: Size.fromHeight(_headerBottomHeight()),
                   child: KeyedSubtree(
@@ -11207,33 +12350,10 @@ class _ChatScreenState extends State<ChatScreen>
           // used to setState() the entire _ChatScreenState per frame).
           title: KeyedSubtree(
             key: _headerTitleKey,
-            child: AnimatedBuilder(
-            animation: _chatSearchRevealController,
-            builder: (context, _) => TweenAnimationBuilder<double>(
-            tween: Tween<double>(end: _selectionMode ? 1.0 : 0.0),
-            duration: const Duration(milliseconds: 280),
-            curve: Motion.pop,
-            builder: (context, selRaw, _) {
-              final selO = selRaw.clamp(0.0, 1.0);
-              // 0 = idle, 1 = search field fully revealed (same curve as
-              // chats_screen's `_searchReveal`).
-              final s = _chatSearchReveal;
-              return _frostedHeaderIsland(
-                radius: _kHeaderIslandRadius,
-                height: _kHeaderIslandHeight,
-                grouped: true,
-                // Symmetric avatar inset: left gap == top/bottom gap
-                // ((islandHeight - avatarSize) / 2 = (48 - 42) / 2 = 3).
-                padding: const EdgeInsets.fromLTRB(3, 0, 12, 0),
-                child: Stack(
-                  alignment: Alignment.centerLeft,
-                  children: [
-                    // Identity layer — fades out as selection OR search engages.
-                    Opacity(
-                      opacity: ((1 - selO) * (1 - s)).clamp(0.0, 1.0),
-                      child: IgnorePointer(
-                        ignoring: selO > 0.5 || s > 0.5,
-                        child: StreamBuilder<void>(
+            child: Builder(builder: (context) {
+  // Имя и аватар — один раз, не каждый кадр перехода (внутри
+  // запрос к базе; движение v2, 02.12.2026).
+  final identityLayer = StreamBuilder<void>(
                           stream: widget.controller.changed,
                           builder: (context, _) {
                             return FutureBuilder<Conversation?>(
@@ -11286,24 +12406,24 @@ class _ChatScreenState extends State<ChatScreen>
                                     widget.controller.isConversationTyping(
                                       widget.convoId,
                                     );
-                                final peerOnlineFuture =
-                                    (!_isFavoritesChat && !_isGroupChat)
-                                    ? widget.controller
-                                          .isConversationPeerOnline(
-                                            widget.convoId,
-                                          )
-                                    : Future<bool>.value(false);
                                 final headerProfileId =
                                     peerProfileId ?? widget.requestProfileId;
                                 return FutureBuilder<List<Object?>>(
-                                  future: Future.wait<Object?>([
-                                    peerOnlineFuture,
-                                    _isGroupChat
-                                        ? widget.controller.getCachedRoomCall(
-                                            widget.convoId,
-                                          )
-                                        : Future<CachedRoomCall?>.value(null),
-                                  ]),
+                                  future: _headerStatusFuture(),
+                                  initialData:
+                                      _headerStatusLast ??
+                                      <Object?>[
+                                        widget.controller
+                                            .isConversationPeerOnlineCached(
+                                              widget.convoId,
+                                            ),
+                                        _isGroupChat
+                                            ? widget.controller
+                                                  .cachedRoomCallSync(
+                                                    widget.convoId,
+                                                  )
+                                            : null,
+                                      ],
                                   builder: (context, onlineSnapshot) {
                                     final isPeerOnline =
                                         (onlineSnapshot.data?[0] as bool?) ??
@@ -11419,6 +12539,14 @@ class _ChatScreenState extends State<ChatScreen>
                                                                   _formatGroupRoomCallHeaderStatus,
                                                               formatLastSeen:
                                                                   _formatLastSeen,
+                                                              lastSeenFuture:
+                                                                  _headerLastSeenFuture,
+                                                              lastSeenInitial:
+                                                                  _headerLastSeenLast ??
+                                                                  widget.controller
+                                                                      .peerLastSeenMsCached(
+                                                                        widget.convoId,
+                                                                      ),
                                                             ),
                                                     ),
                                                     if (conversation?.muted ==
@@ -11431,7 +12559,8 @@ class _ChatScreenState extends State<ChatScreen>
                                                             .colorScheme
                                                             .onSurface
                                                             .withValues(
-                                                              alpha: 0.6,
+                                                              alpha:
+                                                                  chatHeaderMarkAlpha,
                                                             ),
                                                       ),
                                                     ],
@@ -11448,19 +12577,75 @@ class _ChatScreenState extends State<ChatScreen>
                               },
                             );
                           },
-                        ),
+                        );
+  return AnimatedBuilder(
+            animation: _chatSearchRevealController,
+            builder: (context, _) => TweenAnimationBuilder<double>(
+            tween: Tween<double>(end: _selectionMode ? 1.0 : 0.0),
+            // v2: пружина островов (0,416 с, отскок 0,39).
+            duration: motionV2Active
+                ? Springs.island.settle
+                : const Duration(milliseconds: 280),
+            curve: motionV2Active ? Springs.island.curve : Motion.pop,
+            builder: (context, selRaw, _) {
+              final selO = selRaw.clamp(0.0, 1.0);
+              // 0 = idle, 1 = search field fully revealed (same curve as
+              // chats_screen's `_searchReveal`).
+              final s = _chatSearchReveal;
+              return CapsulePulse(
+                trigger: _selectionMode,
+                child: _frostedHeaderIsland(
+                radius: _kHeaderIslandRadius,
+                height: _kHeaderIslandHeight,
+                grouped: true,
+                // Средний остров (фото и имя) перетекает из «Чатов» главной.
+                heroTag: 'top.center',
+                heroFlight: HeroMode(enabled: false, child: identityLayer),
+                // Symmetric avatar inset: left gap == top/bottom gap
+                // ((islandHeight - avatarSize) / 2 = (48 - 42) / 2 = 3; v2: (44 - 38) / 2).
+                padding: const EdgeInsets.fromLTRB(3, 0, 12, 0),
+                child: Stack(
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    // Identity layer — fades out as selection OR search engages.
+                    // v2: уходит в 0,2 с размытием, как пары в капсуле Telegram.
+                    GlassMatch(
+                      progress: 1 - selRaw,
+                      opacity: 1 - s,
+                      alignment: Alignment.centerLeft,
+                      child: IgnorePointer(
+                        ignoring: selO > 0.5 || s > 0.5,
+                        child: identityLayer,
                       ),
                     ),
                     // Selection-count layer — fades in over the identity.
-                    Opacity(
-                      opacity: selO,
+                    GlassMatch(
+                      progress: selRaw,
+                      alignment: Alignment.centerLeft,
                       child: IgnorePointer(
                         ignoring: selO < 0.5,
                         child: Align(
                           alignment: Alignment.centerLeft,
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 8),
-                            child: Text(
+                            child: motionV2Active
+ ? RollingText(
+chatText(
+                                context,
+                                ru: 'Выбрано ${_selectedEventIds.length}',
+                                en: '${_selectedEventIds.length} selected',
+                                uk: 'Вибрано ${_selectedEventIds.length}',
+                                es: '${_selectedEventIds.length} seleccionados',
+                                pt: '${_selectedEventIds.length} selecionadas',
+                                fr: '${_selectedEventIds.length} sélectionnés',
+                                de: '${_selectedEventIds.length} ausgewählt',
+                              ),
+ style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 16,
+                              ),
+ )
+ : Text(
                               chatText(
                                 context,
                                 ru: 'Выбрано ${_selectedEventIds.length}',
@@ -11532,10 +12717,12 @@ class _ChatScreenState extends State<ChatScreen>
                     ),
                   ],
                 ),
+              ),
               );
             },
           ),
-          ),
+          );
+}),
           ),
           actions: isRequest
               ? [
@@ -11571,46 +12758,11 @@ class _ChatScreenState extends State<ChatScreen>
                     // Same narrow-scope AnimatedBuilder as the title island —
                     // ticks _chatSearchRevealController without rebuilding
                     // the rest of the chat screen.
-                    child: AnimatedBuilder(
-                      animation: _chatSearchRevealController,
-                      builder: (context, _) => TweenAnimationBuilder<double>(
-                      tween: Tween<double>(end: _selectionMode ? 1.0 : 0.0),
-                      duration: const Duration(milliseconds: 280),
-                      curve: Motion.pop,
-                      builder: (context, selRaw, _) {
-                        final selO = selRaw.clamp(0.0, 1.0);
-                        // As search opens, collapse this island to zero width and
-                        // fade it out so the title island grows to fill the header
-                        // and the search field appears to morph out in place —
-                        // same width-lerp + cross-fade as chats_screen.
-                        final s = _chatSearchReveal;
-                        return ClipRect(
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            widthFactor: (1 - s).clamp(0.0, 1.0),
-                            child: Opacity(
-                              opacity: (1 - s).clamp(0.0, 1.0),
-                              child: IgnorePointer(
-                                ignoring: s > 0.5,
-                                child: _frostedHeaderIsland(
-                                  radius: _kHeaderIslandRadius,
-                                  height: _kHeaderIslandHeight,
-                                  // Одно общее размытие с соседними островками
-                                  // шапки (они не перекрываются).
-                                  grouped: true,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 2,
-                                  ),
-                                  child: Stack(
-                                    alignment: Alignment.centerRight,
-                                    children: [
-                                      // Normal actions — fade out as selection
-                                      // engages.
-                                      Opacity(
-                                        opacity: 1 - selO,
-                                        child: IgnorePointer(
-                                          ignoring: selO > 0.5,
-                                          child: Row(
+                    child: Builder(builder: (context) {
+  // Ряды строятся один раз, а не каждый кадр перехода: внутри них
+  // запросы к базе (FutureBuilder) — покадровая перестройка давала
+  // рывки шапки при выделении (движение v2, 02.12.2026).
+  final actionsRowA = Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
                                               PressFeedback(child: IconButton(
@@ -11655,6 +12807,11 @@ class _ChatScreenState extends State<ChatScreen>
                                                           .getCachedRoomCall(
                                                             widget.convoId,
                                                           ),
+                                                      initialData: widget
+                                                          .controller
+                                                          .cachedRoomCallSync(
+                                                            widget.convoId,
+                                                          ),
                                                       builder: (context, snapshot) {
                                                         final activeRoomCall =
                                                             snapshot.data;
@@ -11684,9 +12841,13 @@ class _ChatScreenState extends State<ChatScreen>
                                                               onPressed:
                                                                   _openRoomCallScreen,
                                                             )),
-                                                            PressFeedback(child: IconButton(
-                                                              key:
-                                                                  _roomMenuButtonKey,
+                                                            // Ключ — только у настоящей кнопки, не у
+                                                            // копии в полёте (IslandFlightCopy).
+                                                            Builder(builder: (context) => PressFeedback(child: IconButton(
+                                                              key: IslandFlightCopy.keyFor(
+                                                                context,
+                                                                _roomMenuButtonKey,
+                                                              ),
                                                               tooltip: chatText(
                                                                 context,
                                                                 ru: 'Комната',
@@ -11699,7 +12860,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                               ),
                                                               onPressed:
                                                                   _openRoomActionsMenu,
-                                                            )),
+                                                            ))),
                                                           ],
                                                         );
                                                       },
@@ -11755,15 +12916,8 @@ class _ChatScreenState extends State<ChatScreen>
                                                   },
                                                 ),
                                             ],
-                                          ),
-                                        ),
-                                      ),
-                                      // Selection actions — fade in.
-                                      Opacity(
-                                        opacity: selO,
-                                        child: IgnorePointer(
-                                          ignoring: selO < 0.5,
-                                          child: Row(
+                                          );
+  final actionsRowB = Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
                                               PressFeedback(child: IconButton(
@@ -11803,9 +12957,9 @@ class _ChatScreenState extends State<ChatScreen>
                                                 onPressed:
                                                     _deleteSelectedMessages,
                                               )),
-                                              if (_selectedDownloadableAttachmentCount >
-                                                  0)
-                                                AppPopupMenuButton<String>(
+                                              GlassPresence(
+ visible: _selectedDownloadableAttachmentCount > 0,
+ child: AppPopupMenuButton<String>(
                                                   tooltip: chatText(
                                                     context,
                                                     ru: 'Еще',
@@ -11845,25 +12999,112 @@ class _ChatScreenState extends State<ChatScreen>
                                                       ),
                                                     ),
                                                   ],
-                                                ),
+                                                )),
                                             ],
-                                          ),
+                                          );
+  return AnimatedBuilder(
+                      animation: _chatSearchRevealController,
+                      builder: (context, _) => TweenAnimationBuilder<double>(
+                      tween: Tween<double>(end: _selectionMode ? 1.0 : 0.0),
+                      duration: motionV2Active
+                          ? Springs.island.settle
+                          : const Duration(milliseconds: 280),
+                      curve: motionV2Active
+                          ? Springs.island.curve
+                          : Motion.pop,
+                      builder: (context, selRaw, _) {
+                        final selO = selRaw.clamp(0.0, 1.0);
+                        // As search opens, collapse this island to zero width and
+                        // fade it out so the title island grows to fill the header
+                        // and the search field appears to morph out in place —
+                        // same width-lerp + cross-fade as chats_screen.
+                        final s = _chatSearchReveal;
+                        return ClipRect(
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            widthFactor: (1 - s).clamp(0.0, 1.0),
+                            child: Opacity(
+                              opacity: (1 - s).clamp(0.0, 1.0),
+                              child: IgnorePointer(
+                                ignoring: s > 0.5,
+                                child: CapsulePulse(
+                                  trigger: _selectionMode,
+                                  child: _frostedHeaderIsland(
+                                  radius: _kHeaderIslandRadius,
+                                  height: _kHeaderIslandHeight,
+                                  // Одно общее размытие с соседними островками
+                                  // шапки (они не перекрываются).
+                                  grouped: true,
+                                  heroTag: 'top.trailing',
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 2,
+                                  ),
+                                  child: motionV2Active
+    // v2: капсула перетекает по ширине между рядами (CrossWidth).
+    ? CrossWidth(
+ t: selRaw,
+ from: GlassMatch(
+                                        progress: 1 - selRaw,
+                                        alignment: Alignment.centerRight,
+                                        child: IgnorePointer(
+                                          ignoring: selO > 0.5,
+                                          child: actionsRowA,
                                         ),
                                       ),
-                                    ],
-                                  ),
-                                ),
+ to: GlassMatch(
+                                        progress: selRaw,
+                                        alignment: Alignment.centerRight,
+                                        child: IgnorePointer(
+                                          ignoring: selO < 0.5,
+                                          child: actionsRowB,
+                                        ),
+                                      ),
+ )
+    : Stack(
+ alignment: Alignment.centerRight,
+ children: [
+GlassMatch(
+                                        progress: 1 - selRaw,
+                                        alignment: Alignment.centerRight,
+                                        child: IgnorePointer(
+                                          ignoring: selO > 0.5,
+                                          child: actionsRowA,
+                                        ),
+                                      ),
+GlassMatch(
+                                        progress: selRaw,
+                                        alignment: Alignment.centerRight,
+                                        child: IgnorePointer(
+                                          ignoring: selO < 0.5,
+                                          child: actionsRowB,
+                                        ),
+                                      ),
+ ],
+ ),
+                                )),
                               ),
                             ),
                           ),
                         );
                       },
                     ),
-                    ),
+                    );
+}),
                   ),
                 ],
         );
-    return BackdropGroup(
+    // ТЗ PERF Э2: острова шапки рисуют готовое размытие, пока под ними
+    // ничего не меняется. Только тёмная тема и матовые панели (иначе живое).
+    _frozenGlass
+      ..enabled =
+          kPerfFrozenGlass &&
+          widget.controller.perfFrozenGlassOn &&
+          widget.controller.frostedPanelsEnabled &&
+          Theme.of(context).brightness == Brightness.dark
+      ..background = Theme.of(context).scaffoldBackgroundColor;
+    return FrozenGlassScope(
+      controller: _frozenGlass,
+      child: BackdropGroup(
       // Lets the grouped chat-header islands (leading + title) share ONE
       // backdrop read instead of one blur each (2026-07-23 perf audit). The
       // shared backdrop is captured at the first grouped filter — the header —
@@ -11876,8 +13117,11 @@ class _ChatScreenState extends State<ChatScreen>
         extendBody: true,
         extendBodyBehindAppBar: true,
         resizeToAvoidBottomInset: false,
-        appBar: chatAppBar,
-        body: Builder(
+        // «Студия текста»: развёрнутая панель ввода встаёт ПОВЕРХ верхних
+        // островков — шапка (её Flutter рисует над телом) гаснет и чуть
+        // уходит вверх, пока панель растёт.
+        appBar: _StudioFadingAppBar(animation: _studioCurve, child: chatAppBar),
+        body: _frozenGlassBody(Builder(
           builder: (context) {
             // PERF(keyboard): this builder must NOT depend on viewInsets —
             // they change EVERY FRAME of the keyboard show/hide animation, and
@@ -11938,7 +13182,10 @@ class _ChatScreenState extends State<ChatScreen>
                 (_replyTo == null && _editingTarget == null ? 106.0 : 168.0) +
                 roomPolicyBannerHeight +
                 (_forwardDraft != null ? 52.0 : 0.0);
-            final inputOverlayHeight = _selectionMode
+            // v2: при выделении поле ввода уезжает вниз, а отступ ленты
+            // остаётся его высотой — сообщения не прыгают вниз на ~90 pt
+            // от первого же выделенного (владелец, 02.12.2026).
+            final inputOverlayHeight = _selectionMode && !motionV2Active
                 ? 20.0
                 : (isRequest
                       ? 54.0
@@ -12078,6 +13325,7 @@ class _ChatScreenState extends State<ChatScreen>
                                       _warmTimelineByConvo[widget.convoId] ??
                                       const <_TimelineEntry>[];
                                   _lastTimeline = timeline;
+                                  _scheduleSettlingRelease(timeline);
                                   final suppressedPayloadIds = <String>{
                                     ..._pendingPhotoAlbums
                                         .expand(
@@ -12171,6 +13419,7 @@ class _ChatScreenState extends State<ChatScreen>
                                           t,
                                     ];
                                     _memoVisibleTimeline = deduped;
+                                    if (kFrameStats) _perfNoteTimelineShown(deduped);
                                     _memoReactionIds = deduped
                                         .map(
                                           (t) =>
@@ -12183,7 +13432,8 @@ class _ChatScreenState extends State<ChatScreen>
                                     _memoSuppressedPayloadIds =
                                         suppressedPayloadIds;
                                   }
-                                  final visibleTimeline = _memoVisibleTimeline!;
+                                  final visibleTimeline =
+                                      _withInstantSends(_memoVisibleTimeline!);
                                   final reactionIds = _memoReactionIds!;
                                   // WAVE FIX (2026-07-17): the wave
                                   // placeholder keys off the VISIBLE timeline,
@@ -12275,6 +13525,20 @@ class _ChatScreenState extends State<ChatScreen>
                                       // Переход к сообщению считает индекс
                                       // в показанном списке (Д-4).
                                       _lastRowIndexOffset = rowIndexOffset;
+                                      // Лента из двух кусков: нижний —
+                                      // строки отправки, плашки и всё новее
+                                      // точки отсчёта ([_splitMs]).
+                                      int? newerCount;
+                                      final splitMs = _splitMs;
+                                      if (splitMs != null) {
+                                        var k = 0;
+                                        while (k < visibleTimeline.length &&
+                                            visibleTimeline[k].event.createdAtMs >
+                                                splitMs) {
+                                          k++;
+                                        }
+                                        newerCount = rowIndexOffset + k;
+                                      }
                                       final rowIndexByKey = <Key, int>{};
                                       for (
                                         var t = 0;
@@ -12343,10 +13607,20 @@ class _ChatScreenState extends State<ChatScreen>
                                                   appBarViewportTopInset,
                                             ),
                                         blendMode: BlendMode.dstIn,
-                                        child: NotificationListener<ScrollNotification>(
+                                        child: EmojiPanelDismissListener(
+                                          // Нажатие или палец вниз по ленте
+                                          // закрывает панель эмодзи (27.11.2026).
+                                          isPanelShown: _inlineEmojiPanelShown,
+                                          onDismiss: _closeInlineEmojiPanel,
+                                          child: NotificationListener<ScrollNotification>(
                                           onNotification:
                                               _handleChatSearchSwipe,
-                                          child: ListView.builder(
+                                          child: buildTimelineScrollView(
+                                            // Новое окно ленты (переход,
+                                            // «вниз») — список с нуля: без
+                                            // раскладки тысячи строк между.
+                                            key: ValueKey<int>(_listEpoch),
+                                            newerCount: newerCount,
                                             controller: _scroll,
                                             reverse: true,
                                             // 🔴 The timeline carried NO
@@ -12472,6 +13746,15 @@ class _ChatScreenState extends State<ChatScreen>
                                                                 item.id,
                                                               );
                                                         },
+                                                        onRetry: album.failed
+                                                            ? () => widget
+                                                                  .controller
+                                                                  .retryPhotoAlbumUpload(
+                                                                    widget
+                                                                        .convoId,
+                                                                    album.id,
+                                                                  )
+                                                            : null,
                                                       ),
                                                 );
                                               }
@@ -12569,6 +13852,16 @@ class _ChatScreenState extends State<ChatScreen>
                                                         _pendingPhotoAlbums
                                                             .length -
                                                         _pendingPhotos.length];
+                                                final sentEventId =
+                                                    a.payloadEventId;
+                                                if (sentEventId != null &&
+                                                    !a.isVoice) {
+                                                  // Обложка переходит к
+                                                  // пузырю «ушло» без мигания.
+                                                  musicArtworkPathByEventId[
+                                                          sentEventId] =
+                                                      a.filePath;
+                                                }
                                                 return _SlideUpEntrance(
                                                   isOutgoing: true,
                                                   child: _PendingAudioBubble(
@@ -12594,6 +13887,13 @@ class _ChatScreenState extends State<ChatScreen>
                                                             a.id,
                                                           );
                                                     },
+                                                    onRetry: a.failed
+                                                        ? () => widget.controller
+                                                              .retryAudioUpload(
+                                                                widget.convoId,
+                                                                a.id,
+                                                              )
+                                                        : null,
                                                   ),
                                                 );
                                               }
@@ -12715,6 +14015,8 @@ class _ChatScreenState extends State<ChatScreen>
                                                   child:
                                                       _wrapSelectableEventItem(
                                                         event: entry.event,
+                                                        outgoing: true,
+                                                        centered: true,
                                                         onTapAction: (_) {},
                                                         onDoubleTapAction: null,
                                                         child:
@@ -12736,6 +14038,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                   isOutgoing: entry.isMe,
                                                   child: _wrapSelectableEventItem(
                                                     event: entry.event,
+                                                    outgoing: entry.isMe,
                                                     onTapAction: (_) {},
                                                     onDoubleTapAction: null,
                                                     child: _CallEventBubble(
@@ -12771,6 +14074,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                     isOutgoing: entry.isMe,
                                                     child: _wrapSelectableEventItem(
                                                       event: entry.event,
+                                                      outgoing: entry.isMe,
                                                       longPressOpensMenu: true,
                                                       onTapAction: (tapPosition) =>
                                                           _handleEventTapAction(
@@ -12780,9 +14084,11 @@ class _ChatScreenState extends State<ChatScreen>
                                                             tapPosition:
                                                                 tapPosition,
                                                           ),
-                                                      onDoubleTapAction: () => unawaited(
-                                                        _doubleTapReact(entry, reactionEventId),
-                                                      ),
+                                                      // 29.11.2026 (владелец: «задержка между нажатием
+                                                      // и открытием медиа»): двойное касание держало
+                                                      // одиночное 300 мс. Фото и видео открываются сразу;
+                                                      // реакция — долгим нажатием.
+                                                      onDoubleTapAction: null,
                                                       child: _ImageGroupBubble(
                                                         attachments: entry
                                                             .imageAttachments!,
@@ -12878,6 +14184,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                     isOutgoing: entry.isMe,
                                                     child: _wrapSelectableEventItem(
                                                       event: entry.event,
+                                                      outgoing: entry.isMe,
                                                       longPressOpensMenu: true,
                                                       onTapAction: (tapPosition) =>
                                                           _handleEventTapAction(
@@ -12887,9 +14194,11 @@ class _ChatScreenState extends State<ChatScreen>
                                                             tapPosition:
                                                                 tapPosition,
                                                           ),
-                                                      onDoubleTapAction: () => unawaited(
-                                                        _doubleTapReact(entry, reactionEventId),
-                                                      ),
+                                                      // 29.11.2026 (владелец: «задержка между нажатием
+                                                      // и открытием медиа»): двойное касание держало
+                                                      // одиночное 300 мс. Фото и видео открываются сразу;
+                                                      // реакция — долгим нажатием.
+                                                      onDoubleTapAction: null,
                                                       child: _ImageAttachmentBubble(
                                                         attachment:
                                                             entry.attachment!,
@@ -13020,6 +14329,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                     isOutgoing: entry.isMe,
                                                     child: _wrapSelectableEventItem(
                                                       event: entry.event,
+                                                      outgoing: entry.isMe,
                                                       longPressOpensMenu: true,
                                                       // The video note owns its
                                                       // own single tap (enlarge +
@@ -13104,6 +14414,44 @@ class _ChatScreenState extends State<ChatScreen>
                                                                   ),
                                                                 )
                                                               : null,
+                                                          // Расшифровка кружка, как у
+                                                          // голосовых (29.11.2026).
+                                                          sideAffordance:
+                                                              VoiceTranscriptionIconButton(
+                                                                tx: _voiceTxFor(
+                                                                  reactionEventId,
+                                                                  attachment,
+                                                                  incoming:
+                                                                      !entry.isMe,
+                                                                ),
+                                                                color: Theme.of(context)
+                                                                    .colorScheme
+                                                                    .onSurface,
+                                                              ),
+                                                          transcript:
+                                                              VoiceTranscriptionBody(
+                                                                tx: _voiceTxFor(
+                                                                  reactionEventId,
+                                                                  attachment,
+                                                                  incoming:
+                                                                      !entry.isMe,
+                                                                ),
+                                                                color: entry.isMe
+                                                                    ? Colors.white
+                                                                    : Theme.of(context)
+                                                                        .colorScheme
+                                                                        .onSurface,
+                                                                background: entry.isMe
+                                                                    ? Theme.of(context)
+                                                                        .colorScheme
+                                                                        .primary
+                                                                    : Theme.of(context)
+                                                                        .colorScheme
+                                                                        .surface
+                                                                        .withValues(
+                                                                          alpha: 0.94,
+                                                                        ),
+                                                              ),
                                                           footer: _BubbleMetaFooter(
                                                             timestampMs: entry
                                                                 .event
@@ -13204,7 +14552,11 @@ class _ChatScreenState extends State<ChatScreen>
                                                       )
                                                     : null;
                                                 if (isAudioAttachment &&
-                                                    !entry.isMe) {
+                                                    (!entry.isMe ||
+                                                        (kMusicBubbleV2 &&
+                                                            isMusicAttachment))) {
+                                                  // Своя песня тоже: обложка
+                                                  // читается из файла.
                                                   _scheduleAudioAttachmentPrefetch(
                                                     attachment,
                                                   );
@@ -13223,6 +14575,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                     isOutgoing: entry.isMe,
                                                     child: _wrapSelectableEventItem(
                                                       event: entry.event,
+                                                      outgoing: entry.isMe,
                                                       longPressOpensMenu: true,
                                                       onTapAction: (tapPosition) =>
                                                           _handleEventTapAction(
@@ -13399,6 +14752,8 @@ class _ChatScreenState extends State<ChatScreen>
                                                                 tx: _voiceTxFor(
                                                                   reactionEventId,
                                                                   attachment,
+                                                                  incoming:
+                                                                      !entry.isMe,
                                                                 ),
                                                                 color:
                                                                     _chatBubbleForegroundColor(
@@ -13414,6 +14769,8 @@ class _ChatScreenState extends State<ChatScreen>
                                                                 tx: _voiceTxFor(
                                                                   reactionEventId,
                                                                   attachment,
+                                                                  incoming:
+                                                                      !entry.isMe,
                                                                 ),
                                                                 color:
                                                                     _chatBubbleForegroundColor(
@@ -13429,6 +14786,17 @@ class _ChatScreenState extends State<ChatScreen>
                                                         musicArtist:
                                                             resolvedMusic
                                                                 ?.artist,
+                                                        musicArtwork:
+                                                            isMusicAttachment &&
+                                                                kMusicBubbleV2
+                                                            ? cachedMusicArtwork(
+                                                                blobId: attachment
+                                                                    .blobId,
+                                                                payloadEventId:
+                                                                    entry
+                                                                        .payloadEventId,
+                                                              )
+                                                            : null,
                                                         onMusicMenuRequested:
                                                             isMusicAttachment
                                                             ? (
@@ -13512,6 +14880,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                     isOutgoing: entry.isMe,
                                                     child: _wrapSelectableEventItem(
                                                       event: entry.event,
+                                                      outgoing: entry.isMe,
                                                       longPressOpensMenu: true,
                                                       // Касание стикера — пакет,
                                                       // долгое по нему — меню.
@@ -13676,6 +15045,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                   isOutgoing: entry.isMe,
                                                   child: _wrapSelectableEventItem(
                                                     event: entry.event,
+                                                    outgoing: entry.isMe,
                                                     // Solo emoji: tap replays animation
                                                     // (handled inside _SoloEmojiMessage);
                                                     // no context menu should appear.
@@ -14301,7 +15671,7 @@ class _ChatScreenState extends State<ChatScreen>
                                               ));
                                             },
                                           ),
-                                        ),
+                                        )),
                                       )));
                                     },
                                   );
@@ -14445,7 +15815,27 @@ class _ChatScreenState extends State<ChatScreen>
                         ),
                       ),
                     ),
-                  if (!isRequest && !_selectionMode && !_chatSearchOpen)
+                  // «Студия текста»: под развёрнутой панелью чат притухает;
+                  // касание по нему сворачивает панель.
+                  if (kTextStudio && !isRequest && !_selectionMode && !_chatSearchOpen)
+                    Positioned.fill(
+                      child: AnimatedBuilder(
+                        animation: _studioCurve,
+                        builder: (context, _) {
+                          final v = _studioT.clamp(0.0, 1.0);
+                          if (v <= 0.001) return const SizedBox.shrink();
+                          return GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: _collapseComposer,
+                            child: ColoredBox(
+                              color: Colors.black.withValues(alpha: 0.42 * v),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  if (!isRequest &&
+                      ((!_selectionMode && !_chatSearchOpen) || motionV2Active))
                     Positioned(
                       left: 0,
                       right: 0,
@@ -14453,9 +15843,18 @@ class _ChatScreenState extends State<ChatScreen>
                       // PERF(keyboard): the anchor (not the Positioned) tracks
                       // the keyboard, so per-frame inset changes relayout this
                       // subtree without rebuilding the composer widgets.
-                      child: _KeyboardInsetAnchor(
+                      child: _selectionSink(KeyedSubtree(
+                        key: _composerAnchorKey,
+                        child: _KeyboardInsetAnchor(
                         panelInset: _inlineEmojiPanel?.inset,
                         dropSafeAreaUnderPanel: true,
+                        publishInsetSync: _composerLift,
+                        child: _ReportHeight(
+                        onHeight: (h) {
+                          if ((_composerLiveHeight.value - h).abs() > 0.5) {
+                            _composerLiveHeight.value = h;
+                          }
+                        },
                         child: SafeArea(
                         key: _composerOverlayKey,
                         top: false,
@@ -14580,23 +15979,57 @@ class _ChatScreenState extends State<ChatScreen>
                                         final ios = drop.glass;
                                         final fieldFont = ios ? 17.0 : 16.0;
                                         return Expanded(
-                                          child: Row(
+                                          // Перерисовка на каждом кадре
+                                          // разворачивания панели.
+                                          child: AnimatedBuilder(
+                                            // И на высоту клавиатуры/панели
+                                            // эмодзи: развёрнутая капля их
+                                            // повторяет.
+                                            // Только когда развёрнута: в обычном
+                                            // виде клавиатура ряд не перестраивает.
+                                            animation: _studioExpanded
+                                                ? Listenable.merge(<Listenable?>[
+                                                    _studioCurve,
+                                                    _composerLift,
+                                                    _studioGeom,
+                                                  ])
+                                                : _studioCurve,
+                                            builder: (context, _) => Row(
                                             crossAxisAlignment:
                                                 CrossAxisAlignment.end,
                                             children: [
-                                              if (!_voiceRecording) ...[
-                                                ComposerAttachDrop(
-                                                  style: drop,
-                                                  tooltip: l10n.attach,
-                                                  onTap: canAttachNow
-                                                      ? _attach
-                                                      : null,
+                                              if (!_voiceRecording)
+                                                // «+» уходит влево, капля поля
+                                                // занимает всю ширину.
+                                                _studioAside(
+                                                  Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      ComposerAttachDrop(
+                                                        style: drop,
+                                                        tooltip: l10n.attach,
+                                                        onTap: canAttachNow
+                                                            ? _attach
+                                                            : null,
+                                                      ),
+                                                      const SizedBox(width: 8),
+                                                    ],
+                                                  ),
+                                                  left: true,
                                                 ),
-                                                const SizedBox(width: 8),
-                                              ],
                                               Expanded(
                                                 child: ComposerFieldDrop(
                                                   style: drop,
+                                                  // «Студия текста»: капля
+                                                  // разворачивается на весь экран.
+                                                  expand: _studioT,
+                                                  expandedTop: _studioExpanded &&
+                                                          !_studioSpace(context).compact
+                                                      ? _studioTopArea(drop)
+                                                      : null,
+                                                  expandedBottom: _studioExpanded
+                                                      ? _studioBottomStrip(drop)
+                                                      : null,
                                                   header: _voiceRecording
                                                       ? null
                                                       : _composerAttachedContext(
@@ -14604,8 +16037,14 @@ class _ChatScreenState extends State<ChatScreen>
                                                         ),
                                                   trailing: _voiceRecording
                                                       ? null
-                                                      // «Что нового 1.9»: перо вокруг кнопки эмодзи.
-                                                      : PenMark(
+                                                      // «Студия текста» (29.11.2026, владелец): карандаш —
+                                                      // прямо в капле поля, над кнопкой эмодзи.
+                                                      : Column(
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            _studioPencil(drop, value.text),
+                                                            // «Что нового 1.9»: перо вокруг кнопки эмодзи.
+                                                            PenMark(
                                                           hint: PenHint.emoji,
                                                           round: true,
                                                           child: ComposerEmojiDrop(
@@ -14636,7 +16075,9 @@ class _ChatScreenState extends State<ChatScreen>
                                                                 ),
                                                         ),
                                                         ),
-                                                  child: Stack(
+                                                          ],
+                                                        ),
+                                                  child: _studioTextBox(context, Stack(
                                                     fit: StackFit.passthrough,
                                                     alignment: Alignment.bottomLeft,
                                                     children: [
@@ -14655,12 +16096,22 @@ class _ChatScreenState extends State<ChatScreen>
                                                               'composer-text-field',
                                                             ),
                                                             controller: _text,
+                                                            undoController: _composerUndo,
+                                                            scrollController: _composerScroll,
+                                                            // Пока умные правки думают — только чтение.
+                                                            readOnly: _studioTools?.aiBusy ?? false,
                                                             // Во время записи поле невидимо, но в фокусе — набор
                                                             // на клавиатуре не должен молча менять текст.
                                                             inputFormatters: [
                                                               TextInputFormatter.withFunction(
                                                                 (old, next) => _voiceRecording ? old : next,
                                                               ),
+                                                              // Развёрнутая панель: списки
+                                                              // продолжаются, вставка чистится.
+                                                              if (_studioExpanded) ...[
+                                                                StudioListContinuation(),
+                                                                StudioPasteCleanup(),
+                                                              ],
                                                             ],
                                                             focusNode:
                                                                 _messageInputFocusNode,
@@ -14688,8 +16139,12 @@ class _ChatScreenState extends State<ChatScreen>
                                                                 _buildComposerContextMenu,
                                                             // Красная волнистая линия под ошибками
                                                             // на всех языках человека (23.11.2026).
-                                                            spellCheckConfiguration:
-                                                                composerSpellCheckConfiguration(),
+                                                            // В развёрнутой панели — выключено: с ним
+                                                            // Flutter рисует текст сам и разметка
+                                                            // пропадает при первой же опечатке.
+                                                            spellCheckConfiguration: _studioExpanded
+                                                                ? const SpellCheckConfiguration.disabled()
+                                                                : composerSpellCheckConfiguration(),
                                                             contentInsertionConfiguration:
                                                                 ContentInsertionConfiguration(
                                                                   allowedMimeTypes:
@@ -14705,8 +16160,12 @@ class _ChatScreenState extends State<ChatScreen>
                                                                         );
                                                                       },
                                                                 ),
-                                                            minLines: 1,
-                                                            maxLines: 6,
+                                                            minLines: _studioExpanded ? null : 1,
+                                                            maxLines: _studioExpanded ? null : 6,
+                                                            expands: _studioExpanded,
+                                                            textAlignVertical: _studioExpanded
+                                                                ? TextAlignVertical.top
+                                                                : null,
                                                             // Макет: 17/22 на
                                                             // iPhone, 16/22 на
                                                             // Android.
@@ -14894,7 +16353,7 @@ class _ChatScreenState extends State<ChatScreen>
                                                             ),
                                                   ),
                                                     ],
-                                                  ),
+                                                  )),
                                                 ),
                                               ),
                                               const SizedBox(width: 8),
@@ -14903,7 +16362,11 @@ class _ChatScreenState extends State<ChatScreen>
                                               // удержание — запись), с текстом
                                               // — отправка (удержание —
                                               // отложить).
-                                              (_voiceRecording ||
+                                              // «Студия текста» (29.11.2026): островок с
+                                              // карандашом — над «Отправить», в одной
+                                              // колонке с ней.
+                                              _studioAside(
+                                                (_voiceRecording ||
                                                       !showsSendButton)
                                                   ? _buildVoiceComposerButton(
                                                       enabled:
@@ -14978,9 +16441,9 @@ class _ChatScreenState extends State<ChatScreen>
                                                           ),
                                                         ),
                                                       ),
-                                                    ),
+                                                    ), left: false),
                                             ],
-                                          ),
+                                          )),
                                         );
                                       },
                                     ),
@@ -14990,8 +16453,8 @@ class _ChatScreenState extends State<ChatScreen>
                             ),
                           ),
                         ),
-                        ),
-                      ),
+                        ))),
+                      )),
                     )
                   else if (!_chatSearchOpen)
                     Positioned(
@@ -15029,7 +16492,7 @@ class _ChatScreenState extends State<ChatScreen>
                   // drag crosses the near-bottom threshold — it must appear
                   // and vanish ALONE, not pull the whole chat subtree through
                   // a mid-swipe rebuild (see _showJumpToLatest).
-                  if (!isRequest && !_selectionMode)
+                  if (!isRequest && !_selectionMode && !_studioExpanded)
                     ValueListenableBuilder<bool>(
                       valueListenable: _showJumpToLatest,
                       builder: (context, showJump, _) {
@@ -15037,94 +16500,56 @@ class _ChatScreenState extends State<ChatScreen>
                         // the whole Stack to 0×0 (see the day-chip note above).
                         if (!showJump) {
                           return const Positioned(
-                            right: 14,
+                            right: 8,
                             bottom: 0,
                             child: SizedBox.shrink(),
                           );
                         }
+                        // 29.11.2026 (владелец: «стрелка высоко и не на одной
+                        // линии с отправкой»): ровно над панелью ввода (по её
+                        // настоящей высоте, +8) и тем же краем справа, что
+                        // капля «Отправить» (отступ панели 8 или безопасная зона).
                         return Positioned(
-                          right: 14,
+                          right: max(MediaQuery.viewPaddingOf(context).right, 8.0),
                           bottom: 0,
-                          child: _KeyboardInsetAnchor(
-                            extraBottom: mediaViewPadding.bottom + 96,
-                            panelInset: _inlineEmojiPanel?.inset,
+                          child: ValueListenableBuilder<double>(
+                            valueListenable: _composerLiveHeight,
+                            builder: (context, composerH, child) => _KeyboardInsetAnchor(
+                              extraBottom: composerH > 0
+                                  ? composerH + 8
+                                  : mediaViewPadding.bottom + 66,
+                              panelInset: _inlineEmojiPanel?.inset,
+                              child: child!,
+                            ),
                             child: MountEntrance(
                               offset: const Offset(0, 12),
                               scaleFrom: 0.8,
                               alignment: Alignment.bottomRight,
-                              child: _FrostedGlass(
-                              borderRadius: BorderRadius.circular(22),
-                              sigmaX: 24,
-                              sigmaY: 24,
-                              backgroundColor: Theme.of(
-                                context,
-                              ).colorScheme.surface.withValues(alpha: 0.28),
-                              child: Material(
-                                type: MaterialType.transparency,
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(22),
-                                  onTap: () => unawaited(_scrollToLatest()),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const Icon(
-                                          AppIcons.chevronDown,
-                                          size: 18,
-                                        ),
-                                        ValueListenableBuilder<int>(
-                                          valueListenable: _jumpUnreadCount,
-                                          builder: (context, unread, _) {
-                                            if (unread <= 0) {
-                                              return const SizedBox.shrink();
-                                            }
-                                            return Padding(
-                                              padding: const EdgeInsets.only(
-                                                left: 8,
-                                              ),
-                                              child: Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 8,
-                                                      vertical: 2,
-                                                    ),
-                                                decoration: BoxDecoration(
-                                                  color: Theme.of(context)
-                                                      .colorScheme
-                                                      .primary
-                                                      .withValues(alpha: 0.9),
-                                                  borderRadius:
-                                                      BorderRadius.circular(10),
-                                                ),
-                                                child: Text(
-                                                  unread > 999
-                                                      ? '999+'
-                                                      : unread.toString(),
-                                                  style: Theme.of(context)
-                                                      .textTheme
-                                                      .labelSmall
-                                                      ?.copyWith(
-                                                        color: Theme.of(context)
-                                                            .colorScheme
-                                                            .onPrimary,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                      ),
-                                                ),
-                                              ),
-                                            );
-                                          },
-                                        ),
-                                      ],
-                                    ),
-                                  ),
+                              // 28.11.2026: круглая капля в стиле островков
+                              // поля ввода (стекло iPhone / тон Android),
+                              // счётчик — плашкой над кругом.
+                              // 🔴 04.12.2026 (владелец: «листаю вверх у низа —
+                              // верхние островки на долю секунды прозрачные,
+                              // виден текст»): своя группа размытия. В общей
+                              // группе шапки капля рисуется раньше островов, и
+                              // общий снимок фона брался внутри её слоя
+                              // появления (прозрачность < 1) — пустым; шапка
+                              // на время появления кнопки теряла размытие.
+                              child: BackdropGroup(child: ComposerJumpDrop(
+                                style: _composerDropStyle(context),
+                                tooltip: chatText(
+                                  context,
+                                  ru: 'К последним сообщениям',
+                                  en: 'Jump to latest',
+                                  uk: 'До останніх повідомлень',
+                                  es: 'Ir a los últimos mensajes',
+                                  pt: 'Ir para as últimas mensagens',
+                                  fr: 'Aller aux derniers messages',
+                                  de: 'Zu den neuesten Nachrichten',
                                 ),
-                              ),
-                            )
+                                unread: _jumpUnreadCount,
+                                onTap: () => unawaited(_scrollToLatest()),
+                              )),
                             ),
                           ),
                         );
@@ -15153,9 +16578,9 @@ class _ChatScreenState extends State<ChatScreen>
               ),
             );
           },
-        ),
+        )),
       ),
-    )));
+    ))));
   }
 
   /// Пауза перед повтором после [count] сбоев подряд: 15 с, 1 мин, 5 мин.
@@ -15324,9 +16749,13 @@ class _ChatScreenState extends State<ChatScreen>
     bool ownsTap = false,
     bool longPressOpensMenu = false,
     ValueChanged<Offset?>? menuAction,
+    bool outgoing = false,
+    bool centered = false,
   }) {
     final selected = _selectedEventIds.contains(event.eventId);
     return _SelectableEventWrapper(
+      outgoing: outgoing,
+      centered: centered,
       selectionMode: _selectionMode,
       selected: selected,
       passThrough: _textSelectEventId == event.eventId,
@@ -15375,6 +16804,9 @@ class _ChatScreenState extends State<ChatScreen>
             _toggleSelection(event.eventId);
           }
         } else {
+          // 04.12.2026 (владелец): отклик на первое выделенное сообщение —
+          // как на главной при выделении первого чата.
+          Haptics.confirm();
           _startSelection(event.eventId);
         }
       },
@@ -15677,6 +17109,27 @@ class _ChatScreenState extends State<ChatScreen>
     }
     final target = targetPayloadId.trim();
     if (target.isEmpty || !mounted) return false;
+    final perfJump = kFrameStats ? (Stopwatch()..start()) : null;
+    void perf(String what) {
+      if (perfJump != null) {
+        FrameStats.mark('jump.$what t=${perfJump.elapsedMilliseconds} '
+            'window=$_timelineLoadLimit rows=${_memoVisibleTimeline?.length ?? 0}');
+      }
+    }
+    perf('start pin=${pin != null}');
+    _jumpInProgress = true;
+    try {
+      return await _scrollToReplyInner(target, pin, perf);
+    } finally {
+      _jumpInProgress = false;
+    }
+  }
+
+  Future<bool> _scrollToReplyInner(
+    String target,
+    _PinnedMessage? pin,
+    void Function(String) perf,
+  ) async {
     final attempt = _jumpAttempts.begin();
     bool latest() => mounted && _jumpAttempts.isLatest(attempt);
     _highlightTimer?.cancel();
@@ -15688,12 +17141,15 @@ class _ChatScreenState extends State<ChatScreen>
     }
     // Д-1: не в окне ленты — есть ли в базе; есть — расширить окно.
     if (found == null && latest()) {
+      perf('not_in_window');
       final exists = await widget.controller.chatEventExists(
         convoId: widget.convoId,
         eventId: target,
       );
+      perf('exists=$exists');
       if (exists && latest()) {
         found = await _growTimelineUntilRendered(target, latest);
+        perf('grown found=${found != null}');
       }
     }
     if (!latest()) return false;
@@ -15705,14 +17161,20 @@ class _ChatScreenState extends State<ChatScreen>
     final rowId = found.rowId;
     setState(() => _highlightedPayloadId = rowId);
     final rowIndex = _findRenderedRow(target)?.index ?? found.index;
+    perf('scroll_begin index=$rowIndex');
     final ctx = await scrollUntilRowBuilt(
       controller: _scroll,
       targetIndex: rowIndex,
       targetContext: () => _eventRowKeys[rowId]?.currentContext,
       builtRange: _builtRowRange,
       keepGoing: latest,
+      // 29.11.2026 (замер: кадр 0,55 с на прыжке через сотни строк):
+      // не дальше двух с половиной экранов за кадр — быстрая прокрутка.
+      maxFrames: 240,
+      maxStepViewports: 2.5,
     );
     if (!latest()) return ctx != null;
+    perf('row_built ok=${ctx != null}');
     if (ctx != null && ctx.mounted) {
       await Scrollable.ensureVisible(
         ctx,
@@ -15721,6 +17183,7 @@ class _ChatScreenState extends State<ChatScreen>
         alignment: 0.5,
       );
     }
+    perf('done');
     if (!latest()) return true;
     _highlightTimer?.cancel();
     _highlightTimer = Timer(const Duration(milliseconds: 900), () {
@@ -15834,6 +17297,86 @@ class _ChatScreenState extends State<ChatScreen>
     String target,
     bool Function() keepGoing,
   ) async {
+    // 🔴 29.11.2026: сначала — одним шагом ровно до цели. База знает, сколько
+    // событий новее неё; раньше окно росло по 400 с пересборкой на каждом
+    // шаге (замер: 400 → 800 → 1200, 0,8 с и кадр 0,67 с).
+    // 🔴 Как Telegram: давнее сообщение — окно ВОКРУГ него (25 новее +
+    // старше), список с нуля. Цель сразу почти внизу — ни раскладки сотен
+    // строк, ни долгой прокрутки.
+    final targetMs = await widget.controller.chatEventCreatedAtMs(
+      convoId: widget.convoId,
+      eventId: target,
+    );
+    if (!keepGoing()) return null;
+    if (targetMs != null) {
+      final upper = await widget.controller.chatNewerBoundMs(
+        convoId: widget.convoId,
+        afterMs: targetMs,
+        newer: 25,
+      );
+      if (!keepGoing()) return null;
+      if (upper != null) {
+        if (kFrameStats) {
+          FrameStats.mark('jump.anchored window=$_timelineLoadLimitStep');
+        }
+        setState(() {
+          _anchorUpperMs = upper;
+          _splitMs = upper;
+          _timelineLoadLimit = _timelineLoadLimitStep;
+          _timelineMaybeHasMore = true;
+          _eventsFuture = null;
+          _listEpoch++;
+        });
+        final found = await _waitForRenderedRow(target, keepGoing);
+        if (found != null) return found;
+        if (!keepGoing()) return null;
+      }
+    }
+    // 🔴 30.11.2026 (владелец: «два закреплённых в разных местах: первое
+    // открылось, на второе — „сообщение не существует“»). После перехода к
+    // первому лента — окно ВОКРУГ него; второе, если оно среди последних 25,
+    // окна вокруг себя не получает (upper == null), а ниже окно росло всё
+    // так же привязанным к первому и второе в него не попадало никогда.
+    // Поиск ниже считает от самых новых — значит, и лента должна быть
+    // обычной, от самых новых.
+    if (_anchorUpperMs != null || _splitMs != null) {
+      if (kFrameStats) FrameStats.mark('jump.leave_anchor');
+      setState(() {
+        _anchorUpperMs = null;
+        _splitMs = null;
+        _timelineLoadLimit = _timelineLoadLimitStep;
+        _timelineMaybeHasMore = true;
+        _eventsFuture = null;
+        _listEpoch++;
+      });
+      final found = await _waitForRenderedRow(target, keepGoing);
+      if (found != null) return found;
+      if (!keepGoing()) return null;
+    }
+    final needed = await widget.controller.chatEventWindowNeeded(
+      convoId: widget.convoId,
+      eventId: target,
+    );
+    if (!keepGoing()) return null;
+    if (needed != null && needed > _timelineLoadLimit) {
+      final limit = needed + 40 > _pinJumpWindowCeiling
+          ? _pinJumpWindowCeiling
+          : needed + 40;
+      if (kFrameStats) {
+        FrameStats.mark('jump.one_step needed=$needed window=$limit');
+      }
+      setState(() {
+        _timelineLoadLimit = limit;
+        _eventsFuture = null;
+      });
+      final found = await _waitForRenderedRow(
+        target,
+        keepGoing,
+        windowLimit: limit,
+      );
+      if (found != null) return found;
+      if (!keepGoing()) return null;
+    }
     while (keepGoing()) {
       final next = nextPinJumpWindowLimit(
         current: _timelineLoadLimit,
@@ -15845,6 +17388,7 @@ class _ChatScreenState extends State<ChatScreen>
         _timelineLoadLimit = next;
         _eventsFuture = null;
       });
+      if (kFrameStats) FrameStats.mark('jump.grow_step window=$next');
       final found = await _waitForRenderedRow(
         target,
         keepGoing,
@@ -15990,11 +17534,16 @@ class _ChatScreenState extends State<ChatScreen>
       _timelineMaybeHasMore = true;
       _timelineGrowInFlight = false;
     }
+    if (widget.convoId != _eventsFutureConvoId) {
+      _anchorUpperMs = null;
+      _splitMs = null;
+    }
     final cached = _eventsFuture;
     if (cached != null &&
         version == _eventsFutureVersion &&
         widget.convoId == _eventsFutureConvoId &&
-        _timelineLoadLimit == _eventsFutureLimit) {
+        _timelineLoadLimit == _eventsFutureLimit &&
+        _anchorUpperMs == _eventsFutureAnchor) {
       return cached;
     }
     // 🔴 23.11.2026 (журнал Xiaomi: из уведомления чат 10 с стоял пустым):
@@ -16007,14 +17556,26 @@ class _ChatScreenState extends State<ChatScreen>
     if (inFlight != null &&
         identical(inFlight, cached) &&
         widget.convoId == _eventsFutureConvoId &&
-        _timelineLoadLimit == _eventsFutureLimit) {
+        _timelineLoadLimit == _eventsFutureLimit &&
+        _anchorUpperMs == _eventsFutureAnchor) {
       _eventsReloadAfterInFlight = true;
       return inFlight;
     }
     final requestedLimit = _timelineLoadLimit;
+    final requestedAnchor = _anchorUpperMs;
+    final perfLoad = kFrameStats ? (Stopwatch()..start()) : null;
     final fut = widget.controller
-        .loadEvents(widget.convoId, applyRetention: false, limit: requestedLimit)
+        .loadEvents(
+          widget.convoId,
+          applyRetention: false,
+          limit: requestedLimit,
+          atOrBeforeMs: requestedAnchor,
+        )
         .then((events) {
+          if (perfLoad != null) {
+            FrameStats.mark('timeline.load limit=$requestedLimit '
+                'got=${events.length} ms=${perfLoad.elapsedMilliseconds}');
+          }
           // A short page means the DB has no more history than this — stop
           // growing. (>= keeps paging when albums/receipts pad the count.)
           _timelineMaybeHasMore = events.length >= requestedLimit;
@@ -16029,6 +17590,7 @@ class _ChatScreenState extends State<ChatScreen>
     _eventsFutureVersion = version;
     _eventsFutureConvoId = widget.convoId;
     _eventsFutureLimit = requestedLimit;
+    _eventsFutureAnchor = requestedAnchor;
     _eventsInFlight = fut;
     fut.whenComplete(() {
       if (identical(_eventsInFlight, fut)) _eventsInFlight = null;
@@ -16065,9 +17627,168 @@ class _ChatScreenState extends State<ChatScreen>
   bool _timelineMaybeHasMore = true;
   bool _timelineGrowInFlight = false;
   int _eventsFutureLimit = 0;
+  int? _eventsFutureAnchor;
+
+  /// 🔴 Лента как у Telegram (29.11.2026, замер: переход к закреплённому и
+  /// «вниз» из глубины — рывки и кадр 0,6 с). Список Flutter не умеет
+  /// перепрыгнуть через строки разной высоты — ему приходится разложить ВСЕ
+  /// между точками. Поэтому переход к давнему сообщению показывает окно
+  /// ВОКРУГ него (сообщение + 25 новее + старше), а не тысячу от самого
+  /// нового; «вниз» и отправка — сразу последние. `null` — обычное окно от
+  /// самого нового. Список при смене окна строится заново ([_listEpoch]).
+  int? _anchorUpperMs;
+  int _listEpoch = 0;
+  bool _extendNewerInFlight = false;
+
+  /// 🔴 Лента из двух кусков (29.11.2026, владелец: «после перехода к
+  /// закреплённому листаю вниз — прыгает в самый низ, потом вверх, с 3–4
+  /// раза перестаёт»). Перевёрнутый список растёт только вверх: новее
+  /// подгруженные строки вставали В НАЧАЛО списка, их высоты Flutter не
+  /// знал и при прокрутке вниз каждый раз поправлял положение рывком,
+  /// пока не разложил их все. Теперь у окна вокруг давнего сообщения точка
+  /// отсчёта — его верх при переходе: старое и само окно растут вверх от
+  /// неё, а догруженное новее — ВНИЗ, отдельным куском. Добавление с края не
+  /// сдвигает ничего на экране (так ленту держит Telegram). `null` — обычная
+  /// лента из одного куска.
+  int? _splitMs;
+  Timer? _mergeSplitTimer;
+
+  /// Дошли до самого низа ленты из двух кусков — снова один кусок: у низа
+  /// оба вида выглядят одинаково, а обычной ленте снова верны «низ — ноль»,
+  /// новые сообщения снизу и короткое окно.
+  void _scheduleMergeSplitAtBottom() {
+    if (!_scroll.hasClients || _distanceFromLatest > 1) {
+      _mergeSplitTimer?.cancel();
+      return;
+    }
+    if (_mergeSplitTimer?.isActive ?? false) return;
+    _mergeSplitTimer = Timer(const Duration(milliseconds: 160), () {
+      if (!mounted || _splitMs == null || _anchorUpperMs != null) return;
+      if (!_scroll.hasClients || _distanceFromLatest > 1) return;
+      if (_scroll.position.isScrollingNotifier.value) {
+        _scheduleMergeSplitAtBottom();
+        return;
+      }
+      _goLive();
+    });
+  }
+
+  /// Сразу к последним сообщениям: новое окно от самого нового, список с
+  /// нуля — без прокрутки через всю историю.
+  void _goLive() {
+    if (!mounted) return;
+    if (kFrameStats) {
+      FrameStats.mark('timeline.go_live from_anchor=${_anchorUpperMs != null} '
+          'window=$_timelineLoadLimit');
+    }
+    _shrinkWindowTimer?.cancel();
+    _mergeSplitTimer?.cancel();
+    setState(() {
+      _anchorUpperMs = null;
+      _splitMs = null;
+      _timelineLoadLimit = _timelineLoadLimitStep;
+      _timelineMaybeHasMore = true;
+      _eventsFuture = null;
+      _highlightedPayloadId = null;
+      _listEpoch++;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _scroll.hasClients && _scroll.offset != 0) {
+        _scroll.jumpTo(0);
+      }
+      _scheduleMarkRead();
+    });
+  }
+
+  /// У низа окна вокруг давнего сообщения — подгрузить ещё новее, не сдвигая
+  /// то, что на экране. Новее не осталось — окно становится обычным.
+  Future<void> _extendAnchoredWindowNewer() async {
+    final upper = _anchorUpperMs;
+    if (upper == null || _extendNewerInFlight || _jumpInProgress) return;
+    _extendNewerInFlight = true;
+    try {
+      const step = 60;
+      final next = await widget.controller.chatNewerBoundMs(
+        convoId: widget.convoId,
+        afterMs: upper,
+        newer: step,
+      );
+      final added = next == null
+          ? await widget.controller.chatEventsNewerCount(
+              convoId: widget.convoId,
+              afterMs: upper,
+            )
+          : step;
+      if (!mounted || _anchorUpperMs != upper) return;
+      final memoBefore = _memoVisibleTimeline;
+      setState(() {
+        _anchorUpperMs = next;
+        _timelineLoadLimit += added;
+        _eventsFuture = null;
+      });
+      if (kFrameStats) {
+        FrameStats.mark('timeline.extend_newer added=$added live=${next == null}');
+      }
+      // Ждём, пока новое окно показано (до ~2 с), — следующая догрузка не
+      // раньше. Поправлять место не нужно: новые строки встают в нижний
+      // кусок, с края ([_splitMs]).
+      for (var i = 0; i < 120; i++) {
+        await SchedulerBinding.instance.endOfFrame;
+        if (!mounted) return;
+        if (!identical(_memoVisibleTimeline, memoBefore)) break;
+      }
+    } finally {
+      _extendNewerInFlight = false;
+    }
+  }
+
+  /// 🔴 29.11.2026 (замер на Xiaomi, чат с Женей): после перехода к давнему
+  /// закреплённому окно ленты оставалось на 1400 событиях до смены чата, и
+  /// каждая отправка пересобирала всю тысячу строк — пузырь появлялся через
+  /// 1,2–1,35 с вместо 0,12–0,17 с. Вернулись к последним — окно снова
+  /// [_timelineLoadLimitStep]: старое уходит за верх ленты, позиция внизу не
+  /// двигается (лента перевёрнута, якорь — самое новое). Вверх — растёт, как
+  /// раньше.
+  Timer? _shrinkWindowTimer;
+  bool _jumpInProgress = false;
+
+  void _scheduleShrinkTimelineWindow({bool now = false}) {
+    if (_timelineLoadLimit <= _timelineLoadLimitStep) return;
+    if (now) {
+      _shrinkWindowTimer?.cancel();
+      _shrinkTimelineWindow();
+      return;
+    }
+    if (_shrinkWindowTimer?.isActive ?? false) return;
+    _shrinkWindowTimer = Timer(const Duration(milliseconds: 600), () {
+      if (_isNearLatestMessages()) _shrinkTimelineWindow();
+    });
+  }
+
+  void _shrinkTimelineWindow() {
+    if (!mounted || _jumpInProgress) return;
+    // Лента из двух кусков сжимается, только став снова обычной.
+    if (_splitMs != null) return;
+    // Окно выросло ради темы комнаты — ею и управляется.
+    if (_topicGrowFor != null) return;
+    if (_highlightedPayloadId != null) return;
+    if (_timelineLoadLimit <= _timelineLoadLimitStep) return;
+    if (kFrameStats) {
+      FrameStats.mark('timeline.shrink from=$_timelineLoadLimit');
+    }
+    setState(() {
+      _timelineLoadLimit = _timelineLoadLimitStep;
+      _timelineMaybeHasMore = true;
+      _eventsFuture = null;
+    });
+  }
 
   void _maybeGrowTimelineWindow() {
     if (!mounted || _timelineGrowInFlight || !_timelineMaybeHasMore) return;
+    // Во время перехода к сообщению окно растит сам переход: прокрутка мимо
+    // верха не должна запускать ещё одно чтение и пересборку (замер 29.11:
+    // +0,7 с посреди прокрутки).
+    if (_jumpInProgress) return;
     if (!_scroll.hasClients) return;
     final position = _scroll.position;
     if (!position.hasContentDimensions) return;
@@ -16132,6 +17853,9 @@ class _ChatScreenState extends State<ChatScreen>
   /// the [events] signature actually changes. Reused across the redundant
   /// `controller.changed` ticks (typing / presence / peer receipts) that don't
   /// alter our event rows.
+  Future<List<_TimelineEntry>>? _timelineEntriesInFlight;
+  bool _timelineEntriesRebuildAfter = false;
+
   Future<List<_TimelineEntry>> _timelineEntriesFutureFor(
     List<ChatEvent> events,
   ) {
@@ -16147,6 +17871,7 @@ class _ChatScreenState extends State<ChatScreen>
     // Список тем тоже входит в подпись: фильтр считает неизвестную ветку
     // «Основой», и переименование или удаление ветки меняет раскладку ленты,
     // не трогая ни одного события.
+    final perfSig = kFrameStats ? (Stopwatch()..start()) : null;
     final sig =
         '${_timelineSignatureFor(events)}'
         '|${_currentTopicId ?? ''}'
@@ -16166,10 +17891,41 @@ class _ChatScreenState extends State<ChatScreen>
       });
     }
     final cached = _timelineEntriesFuture;
+    if (perfSig != null && perfSig.elapsedMicroseconds > 2000) {
+      FrameStats.mark('timeline.signature events=${events.length} '
+          'ms=${(perfSig.elapsedMicroseconds / 1000).toStringAsFixed(1)}');
+    }
     if (cached != null && sig == _timelineEntriesSignature) {
       return cached;
     }
+    // 🔴 29.11.2026 (замер): одна отправка давала три чтения ленты и две
+    // ПАРАЛЛЕЛЬНЫЕ пересборки по 0,5–1 с — они делили процессор, и строка
+    // появлялась позже обеих. Пока сборка идёт, новая не начинается: идущая
+    // доводится и показывается, следующая — сразу после неё, с последними
+    // данными.
+    final inFlight = _timelineEntriesInFlight;
+    if (inFlight != null && identical(inFlight, cached)) {
+      _timelineEntriesRebuildAfter = true;
+      return inFlight;
+    }
+    final perfBuild = kFrameStats ? (Stopwatch()..start()) : null;
     final fut = _buildTimelineEntries(events);
+    _timelineEntriesInFlight = fut;
+    fut.whenComplete(() {
+      if (identical(_timelineEntriesInFlight, fut)) {
+        _timelineEntriesInFlight = null;
+      }
+      if (_timelineEntriesRebuildAfter) {
+        _timelineEntriesRebuildAfter = false;
+        if (mounted) setState(() {});
+      }
+    }).ignore();
+    if (perfBuild != null) {
+      fut.then((rows) {
+        FrameStats.mark('timeline.resolve events=${events.length} '
+            'rows=${rows.length} ms=${perfBuild.elapsedMilliseconds}');
+      }).ignore();
+    }
     _timelineEntriesSignature = sig;
     _timelineEntriesFuture = fut;
     return fut;
@@ -16190,6 +17946,10 @@ class _ChatScreenState extends State<ChatScreen>
     _resolvedTimelineCacheByEventId.removeWhere(
       (eventId, _) => !liveEventIds.contains(eventId),
     );
+    _unresolvedTimelineRetry.removeWhere(
+      (eventId, _) => !liveEventIds.contains(eventId),
+    );
+    final perfPhase = kFrameStats ? (Stopwatch()..start()) : null;
 
     final resolved = <_ResolvedTimelineItem>[];
     final isRu = chatLocaleIsRussian(context);
@@ -16198,6 +17958,8 @@ class _ChatScreenState extends State<ChatScreen>
     final roomInviteCardCache = <String, _RoomInviteCardData>{};
     // Avatar paths for forwarded-message authors, resolved once per profile id.
     final forwardAvatarCache = <String, String?>{};
+    // Имя автора пересланного по его профилю — из моих контактов (29.11.2026).
+    final forwardNameCache = <String, String>{};
     // PERF: each event resolves independently (decrypt + preview text), but
     // this used to await them ONE BY ONE — ~200 sequential crypto round-trips
     // was the multi-second "wallpaper only" hang on chat open. Resolve in
@@ -16207,6 +17969,15 @@ class _ChatScreenState extends State<ChatScreen>
       final cached = _resolvedTimelineCacheByEventId[event.eventId];
       if (cached != null && cached.cacheKey == cacheKey) {
         return cached.item;
+      }
+      // Не расшифровалось недавно — не чаще раза в 10 с (29.11.2026): в
+      // длинной переписке такие строки расшифровывались заново на КАЖДОЙ
+      // пересборке. Повтор по-прежнему идёт — просто не на каждом кадре.
+      final failed = _unresolvedTimelineRetry[event.eventId];
+      if (failed != null &&
+          failed.cacheKey == cacheKey &&
+          DateTime.now().millisecondsSinceEpoch < failed.retryAtMs) {
+        return failed.item;
       }
 
       final payload = await widget.controller.payloadEventForChatEvent(event);
@@ -16258,6 +18029,7 @@ class _ChatScreenState extends State<ChatScreen>
           isRu: isRu,
           result: payload.result,
           direction: payload.direction,
+          endReason: payload.endReason,
           isVideo: payload.hadVideo,
           durationMs: payload.durationMs,
         );
@@ -16285,6 +18057,13 @@ class _ChatScreenState extends State<ChatScreen>
       if (!_isUnresolvedPlaceholderText(payload, text)) {
         _resolvedTimelineCacheByEventId[event.eventId] =
             _ResolvedTimelineCacheEntry(cacheKey: cacheKey, item: item);
+        _unresolvedTimelineRetry.remove(event.eventId);
+      } else {
+        _unresolvedTimelineRetry[event.eventId] = (
+          cacheKey: cacheKey,
+          item: item,
+          retryAtMs: DateTime.now().millisecondsSinceEpoch + 10000,
+        );
       }
       return item;
     }
@@ -16297,6 +18076,10 @@ class _ChatScreenState extends State<ChatScreen>
       resolved.addAll(
         await Future.wait(events.sublist(i, end).map(resolveOne)),
       );
+    }
+    if (perfPhase != null) {
+      FrameStats.mark('timeline.phase decrypt ms=${perfPhase.elapsedMilliseconds} '
+          'events=${events.length}');
     }
 
     // Room-wide pin sync: pick up the newest pin-sync control message and, if
@@ -16551,6 +18334,9 @@ class _ChatScreenState extends State<ChatScreen>
       );
     }
 
+    if (perfPhase != null) {
+      FrameStats.mark('timeline.phase meta ms=${perfPhase.elapsedMilliseconds}');
+    }
     final editedPayloadIds = await widget.controller.editedPayloadIds(
       widget.convoId,
     );
@@ -16568,11 +18354,12 @@ class _ChatScreenState extends State<ChatScreen>
     };
     // Уже найденные — из памяти; за один проход ищем не больше 40 новых.
     final toFetch = <String>[];
+    final replyNowMs = DateTime.now().millisecondsSinceEpoch;
     for (final id in missingReplyIds) {
       final cached = _olderReplySnippets[id];
       if (cached != null) {
         previewByPayloadId[id] = cached;
-      } else {
+      } else if ((_olderReplyMissRetryAtMs[id] ?? 0) <= replyNowMs) {
         toFetch.add(id);
       }
     }
@@ -16615,10 +18402,13 @@ class _ChatScreenState extends State<ChatScreen>
           );
         }
       } catch (_) {}
-      // Не найденное не запоминается: оно может прийти позже.
+      // Не найденное может прийти позже — спросим снова через минуту.
       if (snippet != null) {
         _olderReplySnippets[id] = snippet;
+        _olderReplyMissRetryAtMs.remove(id);
         previewByPayloadId[id] = snippet;
+      } else {
+        _olderReplyMissRetryAtMs[id] = replyNowMs + 60000;
       }
     }
 
@@ -16975,11 +18765,33 @@ class _ChatScreenState extends State<ChatScreen>
           roomInviteCard == null) {
         final fwd = parseForwardCommand(msg.text);
         if (fwd != null) {
-          forwardedFrom = fwd.authorName;
+          final pid = fwd.authorProfileId?.trim() ?? '';
+          final fromMe =
+              widget.controller.isOwnDeviceId(item.event.senderDeviceId);
+          // Кто прислал ЭТО сообщение — он и автор, если старый клиент
+          // записал вместо имени «Вы» (пересылал своё).
+          final senderName = fromMe
+              ? _selfAuthorLabel()
+              : _isGroupChat
+              ? (authorByDeviceId[item.event.senderDeviceId]?.name ?? '')
+              : widget.title;
+          String? knownName;
+          if (pid.isNotEmpty && pid != widget.controller.profileId) {
+            knownName = forwardNameCache[pid] ??=
+                await widget.controller.resolveConvoTitle(pid);
+          }
+          forwardedFrom = resolveForwardAuthorName(
+            authorName: fwd.authorName,
+            authorProfileId: pid,
+            myProfileId: widget.controller.profileId,
+            selfLabel: _selfAuthorLabel(),
+            eventSenderName: senderName,
+            unknownLabel: fwd.authorName,
+            knownNameForPid: knownName,
+          );
           forwardedFromProfileId = fwd.authorProfileId;
           forwardedFromSourceConvoId = fwd.sourceConvoId;
           resolvedMessageText = fwd.text;
-          final pid = fwd.authorProfileId?.trim() ?? '';
           if (pid.isNotEmpty) {
             if (forwardAvatarCache.containsKey(pid)) {
               forwardedFromAvatarPath = forwardAvatarCache[pid];
@@ -18098,6 +19910,14 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
+  /// Панель эмодзи / стикеров / GIF на экране (открыта или доезжает).
+  bool _inlineEmojiPanelShown() {
+    final c = _inlineEmojiPanel;
+    return c != null && (c.isOpen.value || c.height.value > 0);
+  }
+
+  void _closeInlineEmojiPanel() => _inlineEmojiPanel?.close();
+
   /// Поле ввода пропало (выбор, поиск) — панель закрывается после кадра.
   Widget _closeInlineEmojiPanelLater() {
     final c = _inlineEmojiPanel;
@@ -18923,6 +20743,7 @@ class _ChatScreenState extends State<ChatScreen>
     required SecretlyStickerDescriptor sticker,
   }) async {
     if (targetId.isEmpty) return;
+    _scrollToLatestAfterOwnSend();
     try {
       if (mounted) setState(() => _sendingAttachment = true);
       await widget.controller.sendSticker(
@@ -19034,6 +20855,7 @@ class _ChatScreenState extends State<ChatScreen>
   }) async {
     if (targetId.isEmpty) return;
     final replyToPayloadEventId = _replyTo?.payloadEventId;
+    _scrollToLatestAfterOwnSend();
     try {
       if (mounted) setState(() => _sendingAttachment = true);
       final resp = await _downloadGifWithRetry(gifUrl);
@@ -19435,7 +21257,7 @@ class _ChatScreenState extends State<ChatScreen>
       if (pinned != null)
         LiquidIslandRow(
           id: 'pinned',
-          height: _kChatIslandHeight,
+          height: _kChatPinnedIslandHeight,
           child: _buildPinnedMessageBanner(pinned, merged: true),
         ),
       if (_activeNowPlayingItem != null)
@@ -19465,11 +21287,37 @@ class _ChatScreenState extends State<ChatScreen>
   List<Widget> _buildSecondaryIslandStack() {
     if (_kMergeHeaderIslands) {
       final rows = _secondaryIslandRows();
-      if (rows.isEmpty) return const [];
+      if (rows.isEmpty) {
+        // v2: последняя строка не исчезает мгновенно — группа живёт, пока
+        // строка втягивается (LiquidIslandRows, 240 мс), потом уходит.
+        if (motionV2Active && _islandGroupShown) {
+          _islandGroupLinger ??= Timer(const Duration(milliseconds: 320), () {
+            _islandGroupLinger = null;
+            if (!mounted) return;
+            setState(() => _islandGroupShown = false);
+          });
+          return [
+            Padding(
+              padding: _kChatIslandMargin,
+              child: _buildHeaderIslandGroup(rows, allowEmpty: true),
+            ),
+          ];
+        }
+        _islandGroupShown = false;
+        _islandGroupWasEmpty = true;
+        return const [];
+      }
+      _islandGroupLinger?.cancel();
+      _islandGroupLinger = null;
+      _islandGroupShown = true;
       return [
         Padding(
           padding: _kChatIslandMargin,
-          child: _buildHeaderIslandGroup(rows),
+          // v2: группа, возникшая посреди открытого чата, вытекает.
+          child: _buildHeaderIslandGroup(
+            rows,
+            animateFirst: motionV2Active && _islandGroupWasEmpty,
+          ),
         ),
       ];
     }
@@ -19500,20 +21348,27 @@ class _ChatScreenState extends State<ChatScreen>
   /// [_buildSecondaryIslandStack] actually renders: any slack pools at the
   /// AppBar's bottom edge.
   double _headerBottomHeight() {
-    final topic = _shouldShowTopicBar ? 44.0 : 0.0;
+    final topic = _shouldShowTopicBar ? _kTopicBarSlot : 0.0;
     if (_kMergeHeaderIslands) {
-      final strips = _secondaryIslandRows().length;
+      final rows = _secondaryIslandRows();
+      final strips = rows.length;
       if (strips == 0) return topic;
-      // One pill: N rows + the hairlines between them + ONE bottom gap.
+      // One pill: the rows (each its own height) + the hairlines between
+      // them + ONE bottom gap.
+      var sum = 0.0;
+      for (final r in rows) {
+        sum += r.height;
+      }
       return topic +
-          strips * _kChatIslandHeight +
+          sum +
           (strips - 1) * _kChatIslandSeam +
           _kChatIslandGap;
     }
-    final strips =
-        (_resolvedPinnedMessage() != null ? 1 : 0) +
-        (_activeNowPlayingItem != null ? 1 : 0);
-    return topic + strips * _kChatIslandSlot;
+    return topic +
+        (_resolvedPinnedMessage() != null
+            ? _kChatPinnedIslandHeight + _kChatIslandGap
+            : 0) +
+        (_activeNowPlayingItem != null ? _kChatIslandSlot : 0);
   }
 
   /// Glues the secondary header strips into ONE glass pill — the Telegram
@@ -19522,21 +21377,40 @@ class _ChatScreenState extends State<ChatScreen>
   /// so the strips inside have no rounding, no highlight and no edge of their
   /// own: an inner seam is just a hairline. Rows come and go liquidly
   /// ([LiquidIslandRows]).
-  Widget _buildHeaderIslandGroup(List<LiquidIslandRow> rows) {
-    if (rows.isEmpty) return const SizedBox.shrink();
+  /// v2: группа строк под шапкой видна (или ещё втягивает последнюю).
+  bool _islandGroupShown = false;
+
+  /// v2: в открытом чате строк под шапкой не было — следующая группа
+  /// вытекает, а не появляется сразу.
+  bool _islandGroupWasEmpty = false;
+  Timer? _islandGroupLinger;
+
+  Widget _buildHeaderIslandGroup(
+    List<LiquidIslandRow> rows, {
+    bool allowEmpty = false,
+    bool animateFirst = false,
+  }) {
+    if (rows.isEmpty && !allowEmpty) return const SizedBox.shrink();
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final seamColor = isDark
         ? Colors.white.withValues(alpha: 0.10)
         : Colors.black.withValues(alpha: 0.07);
     return _frostedHeaderIsland(
-      radius: _kChatIslandRadius,
+      radius: _chatIslandRadius,
       child: LiquidIslandRows(
         rows: rows,
         seamColor: seamColor,
         seam: _kChatIslandSeam,
+        animateFirst: animateFirst,
       ),
     );
   }
+
+  /// ТЗ PERF Э2: тело чата — граница, с которой снимается фон островов
+  /// шапки. С выключателем `kPerfFrozenGlass = false` — как было.
+  Widget _frozenGlassBody(Widget child) => kPerfFrozenGlass
+      ? FrozenGlassBody(controller: _frozenGlass, child: child)
+      : child;
 
   Widget _frostedHeaderIsland({
     required Widget child,
@@ -19551,7 +21425,35 @@ class _ChatScreenState extends State<ChatScreen>
     // ancestor `.grouped` falls back to a normal BackdropFilter (null key), so
     // passing this is always safe.
     bool grouped = false,
+    // 04.12.2026: остров перетекает в такой же остров соседней страницы
+    // ([IslandHero]: `top.leading` / `top.center` / `top.trailing`).
+    String? heroTag,
+    // Что показать в полёте вместо [child] (без полей ввода и Hero).
+    Widget? heroFlight,
   }) {
+    if (heroTag != null) {
+      return IslandHero(
+        tag: heroTag,
+        radius: radius,
+        padding: padding,
+        flight: heroFlight,
+        // Острова чата всегда матовые: переход перетекает в мат плавно.
+        matte: true,
+        // Средний (аватар и имя) разворачивается из аватара при возврате
+        // из профиля собеседника или сведений о комнате.
+        unfoldOnReturn: heroTag == 'top.center',
+        plate: (content) => _frostedHeaderIsland(
+          child: content,
+          radius: radius,
+          height: height,
+          padding: padding,
+          showHighlight: showHighlight,
+          transparentFill: transparentFill,
+          grouped: grouped,
+        ),
+        child: child,
+      );
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     // Telegram-style glass:
     //  1) big backdrop blur (matte — content behind stays recognizable but
@@ -19581,11 +21483,16 @@ class _ChatScreenState extends State<ChatScreen>
     final solidFill = opaquePanelFill(context);
     final fillTop = !panelsFrosted
         ? solidFill
+        : isDark && kTelegramIslandTone && !transparentFill
+        // Серый Telegram (frosted_header_island.dart, kTelegramIslandTone).
+        ? MatteIslandLook.fillTop(true)
         : isDark
         ? Colors.white.withValues(alpha: transparentFill ? 0.015 : 0.06)
         : Colors.white.withValues(alpha: 0.65);
     final fillBottom = !panelsFrosted
         ? solidFill
+        : isDark && kTelegramIslandTone && !transparentFill
+        ? MatteIslandLook.fillBottom(true)
         : isDark
         ? Colors.white.withValues(alpha: transparentFill ? 0.0 : 0.03)
         : Colors.white.withValues(alpha: 0.55);
@@ -19608,13 +21515,24 @@ class _ChatScreenState extends State<ChatScreen>
     // With the setting off we keep the same plate, fill and shadow and simply
     // do not blur: the layout, colours and geometry are untouched, so nothing
     // moves — the background behind the plate just stays sharp.
-    final blurAllowed = widget.controller.frostedPanelsEnabled;
+    final blurAllowed =
+        widget.controller.frostedPanelsEnabled && !PerfOverrides.noBackdrop;
     Widget island = ClipRRect(
       borderRadius: br,
       child: !blurAllowed
           ? blurChild
           : grouped
-          ? BackdropFilter.grouped(filter: blurFilter, child: blurChild)
+          ? (kPerfFrozenGlass
+                // ТЗ PERF Э2: то же размытие, но пока под островами ничего
+                // не меняется — готовой картинкой (только тёмная тема: в
+                // светлой перед островом рисуется его тень).
+                ? FrozenGlassBackdrop(
+                    filter: blurFilter,
+                    grouped: true,
+                    freezable: isDark,
+                    child: blurChild,
+                  )
+                : BackdropFilter.grouped(filter: blurFilter, child: blurChild))
           : BackdropFilter(filter: blurFilter, child: blurChild),
     );
     // Optional specular highlight (off by default — the soft top-lighter
@@ -19646,12 +21564,20 @@ class _ChatScreenState extends State<ChatScreen>
         child: island,
       );
     }
+    // Движение v2: остров «отвечает» на нажатия кнопок внутри — растёт,
+    // тянется за пальцем, светится, как стекло Telegram iOS 26.
+    island = GlassTouch(
+      listen: false,
+      shape: RoundedRectangleBorder(borderRadius: br),
+      child: island,
+    );
     return height == null ? island : SizedBox(height: height, child: island);
   }
 
   // Shared geometry so the three chat-header islands stay identical in size.
-  static const double _kHeaderIslandHeight = 48;
-  static const double _kHeaderIslandRadius = 24;
+  // v2: 44 — общий размер верхних островов приложения (kTopIslandHeight).
+  static double get _kHeaderIslandHeight => kTopIslandHeight;
+  static double get _kHeaderIslandRadius => kTopIslandRadius;
 
 
 
@@ -19688,6 +21614,409 @@ class _ChatScreenState extends State<ChatScreen>
   );
 
   /// Оформление капель поля ввода (стекло iPhone / тон Android, цвет темы).
+  /// Карандаш «Студии текста» — в самой капле поля, над эмодзи: с 3-го
+  /// абзаца или длинного текста. Длиннее одного сообщения — янтарный.
+  Widget _studioPencil(ComposerDropStyle drop, String text) {
+    final show = kTextStudio &&
+        !_studioExpanded &&
+        (countParagraphs(text) >= 3 || text.runes.length >= 420);
+    final over = text.runes.length > kTextStudioSoftLimit;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 260),
+      curve: const IosSpringCurve(),
+      alignment: Alignment.bottomCenter,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 240),
+        switchInCurve: const IosSpringCurve(),
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, a) => FadeTransition(
+          opacity: a,
+          child: ScaleTransition(scale: Tween<double>(begin: 0.6, end: 1).animate(a), child: child),
+        ),
+        child: !show
+            ? const SizedBox(key: ValueKey('studio-pencil-none'), width: 0, height: 0)
+            : ComposerEmojiDrop(
+                key: const ValueKey('studio-pencil'),
+                style: drop,
+                tooltip: chatText(
+                  context,
+                  ru: 'Развернуть поле',
+                  en: 'Expand editor',
+                  uk: 'Розгорнути поле',
+                  es: 'Ampliar el editor',
+                  pt: 'Expandir o editor',
+                  fr: 'Agrandir l’éditeur',
+                  de: 'Editor vergrößern',
+                ),
+                onTap: _expandComposer,
+                child: Icon(
+                  AdaptiveIcons.text_studio,
+                  size: drop.glass ? 23 : 24,
+                  color: over ? const Color(0xFFE0A030) : drop.icon,
+                ),
+              ),
+      ),
+    );
+  }
+
+  /// Насколько панель ввода развёрнута (0…1, пружина).
+  double get _studioT => _studioExpanded ? _studioCurve.value : 0;
+
+  /// Развернуть панель ввода на весь экран. Фокус и клавиатура НЕ
+  /// трогаются: была открыта — остаётся, была скрыта — остаётся скрытой.
+  void _expandComposer() {
+    if (_studioExpanded || !mounted) return;
+    final textBox = _composerTextBoxKey.currentContext?.findRenderObject();
+    final overlay = _composerOverlayKey.currentContext?.findRenderObject();
+    if (textBox is RenderBox && textBox.hasSize) _studioText0 = textBox.size.height;
+    if (overlay is RenderBox && overlay.hasSize) {
+      _studioTBuilt = 0;
+      _studioTopFix = 0;
+      _studioMeasure(notify: false);
+    }
+    _studioTools ??= TextStudioTools(
+      controller: _text,
+      undo: _composerUndo,
+      vsync: this,
+      context: () => context,
+      convoId: widget.convoId,
+      recipientName: () => widget.title,
+      fieldKey: _composerTextBoxKey,
+      smartEdits: textStudioSmartEdits(
+        unlocked: () => FeatureGate.isUnlocked(
+          widget.controller.entitlementStateNow,
+          GatedFeature.voiceToText,
+        ),
+      ),
+    );
+    HapticFeedback.lightImpact();
+    setState(() {
+      _studioExpanded = true;
+      _text.liveMarkup = true;
+    });
+    _studioTools!.onExpanded();
+    _studioAnim.forward();
+    // «Назад» (Android, жест iOS) сначала сворачивает панель.
+    final entry = LocalHistoryEntry(onRemove: () {
+      _studioHistoryEntry = null;
+      if (_studioExpanded) _collapseComposer();
+    });
+    _studioHistoryEntry = entry;
+    ModalRoute.of(context)?.addLocalHistoryEntry(entry);
+  }
+
+  /// Свернуть панель обратно (фокус и клавиатура — как были).
+  void _collapseComposer() {
+    if (!_studioExpanded || !mounted) return;
+    final entry = _studioHistoryEntry;
+    _studioHistoryEntry = null;
+    if (entry != null) entry.remove();
+    if (_studioAnim.status == AnimationStatus.reverse) return;
+    _studioAnim.reverse().whenComplete(() {
+      if (!mounted || _studioAnim.value > 0) return;
+      setState(() {
+        _studioExpanded = false;
+        _text.liveMarkup = false;
+      });
+      _studioTools?.onCollapsed();
+    });
+  }
+
+  /// Боковая капля («+» слева, «Отправить» справа) уходит в сторону, пока
+  /// панель разворачивается: капля поля занимает всю ширину.
+  Widget _studioAside(Widget child, {required bool left}) {
+    final t = _studioT.clamp(0.0, 1.0);
+    if (t <= 0) return child;
+    return ClipRect(
+      child: Align(
+        alignment: left ? Alignment.centerLeft : Alignment.centerRight,
+        widthFactor: 1 - t,
+        child: Opacity(opacity: (1 - t * 1.6).clamp(0.0, 1.0), child: child),
+      ),
+    );
+  }
+
+  static const double _studioTopH = 44;
+  static const double _studioBottomH = 52;
+
+  /// Нижний системный отступ под каплей при подъёме [lift] — так же, как его
+  /// считают Flutter (`viewPadding − viewInsets`) и якорь поля под панелью
+  /// эмодзи; не меньше 8 (минимум SafeArea поля ввода).
+  static double _studioSafeBottom(double lift, EdgeInsets viewPad) =>
+      max(8.0, max(0.0, viewPad.bottom - lift));
+
+  /// Высота выезжающих строк развёрнутой панели (без доли анимации).
+  double _studioRevealH(bool compact) =>
+      (compact ? 0.0 : _studioTopH) +
+      _studioBottomH +
+      (!compact && (_studioTools?.findOpen ?? false) ? 108.0 : 0.0);
+
+  /// Место под развёрнутую панель (30.11.2026, по замерам): от низа места
+  /// под поле ввода минус клавиатура/панель эмодзи до линии под строкой
+  /// состояния (вырез, «островок», часы). [text] — высота текста при
+  /// полном развороте. Тесно (телефон боком, большая клавиатура) — верхней
+  /// строки нет, «свернуть» переезжает в нижнюю строку: тексту остаётся
+  /// место хотя бы на несколько строк.
+  ({double available, double text, bool compact}) _studioSpace(BuildContext _) {
+    // 🔴 29.11.2026 (журнал 809): размеры и отступы — ТОЛЬКО из контекста
+    // самого экрана. Сюда передавали контекст изнутри панели ввода, а там
+    // Scaffold и SafeArea уже сняли верхний и нижний отступы (viewPadding
+    // 0): верх панели целился в 2 px от края экрана — ровно за камеру (−48
+    // на Xiaomi), а без клавиатуры ещё и нижний отступ терялся (−87).
+    final size = MediaQuery.sizeOf(context);
+    final pad = MediaQuery.viewPaddingOf(context);
+    // Подъём — тот же, что якорь панели применил В ЭТОМ кадре
+    // ([_composerLift]): канал градиента пишется после кадра и отставал на
+    // кадр, отсюда «прыжок наверх и назад» при показе и скрытии клавиатуры.
+    final lift = _composerLift.value;
+    // Верх капли — на 8 ниже безопасной зоны; у SafeArea поля сверху 6.
+    final topLine = pad.top + 2;
+    final bottom = size.height - _studioBodyGap - lift;
+    final available = max(0.0, bottom - topLine);
+    final base = available - _studioCore - _studioSafeBottom(lift, pad);
+    final compact = base - _studioRevealH(false) - _studioTopFix < 96;
+    final text = base - _studioRevealH(compact) - _studioTopFix;
+    return (available: available, text: text, compact: compact);
+  }
+
+  /// Замер после кадра: где на самом деле низ места под поле ввода и сколько
+  /// занимает обвязка капли. Изменилось — панель пересчитывается в следующем
+  /// кадре (без setState всего чата).
+  void _studioMeasure({bool notify = true}) {
+    final anchor = _composerAnchorKey.currentContext?.findRenderObject();
+    final overlay = _composerOverlayKey.currentContext?.findRenderObject();
+    final textBox = _composerTextBoxKey.currentContext?.findRenderObject();
+    if (anchor is! RenderBox || !anchor.hasSize || !anchor.attached) return;
+    if (overlay is! RenderBox || !overlay.hasSize || !overlay.attached) return;
+    if (textBox is! RenderBox || !textBox.hasSize) return;
+    final screenH = MediaQuery.sizeOf(context).height;
+    final bodyGap = (screenH - anchor.localToGlobal(Offset(0, anchor.size.height)).dy)
+        .clamp(0.0, screenH / 2);
+    final padBottom = overlay is RenderPadding
+        ? overlay.padding.resolve(TextDirection.ltr).bottom
+        : 8.0;
+    final compact = _studioExpanded && _studioSpace(context).compact;
+    final reveal = _studioExpanded ? _studioTBuilt.clamp(0.0, 1.0) * _studioRevealH(compact) : 0.0;
+    final core = (overlay.size.height - padBottom - textBox.size.height - reveal)
+        .clamp(0.0, 600.0);
+    var changed = (bodyGap - _studioBodyGap).abs() > 0.5 ||
+        (core - _studioCore).abs() > 0.5;
+    // 🔴 Замкнутая петля (29.11.2026, владелец: «окно залазит за камеру,
+    // кнопки не работают, без клавиатуры ещё выше» — на 802–808, после
+    // расчёта по замерам a306416d). Расчёт предсказывает высоту, но верх
+    // капли на экране он не проверял. Теперь после кадра меряется НАСТОЯЩИЙ
+    // верх, и если он выше линии под строкой состояния (или ниже её), текст
+    // подрезается (растёт) ровно на разницу — что бы ни было причиной.
+    final pad = MediaQuery.viewPaddingOf(context);
+    final overlayTop = overlay.localToGlobal(Offset.zero).dy;
+    final wantTop = pad.top + 2;
+    final liftNow = _composerLift.value;
+    final liftStable = (liftNow - _studioLastLift).abs() < 0.5;
+    _studioLastLift = liftNow;
+    // Пока клавиатура едет, не поправляем: петля с запаздыванием на кадр
+    // раскачивалась (журнал 809). Расчёт теперь точный — петля только
+    // страховка на покое.
+    if (_studioExpanded && _studioTBuilt >= 0.999 && liftStable) {
+      final err = wantTop - overlayTop;
+      if (err.abs() > 0.5) {
+        _studioTopFix = (_studioTopFix + err).clamp(-400.0, 1200.0);
+        changed = true;
+      }
+    }
+    if (kFrameStats && (changed || (overlayTop - _studioLoggedTop).abs() > 2)) {
+      _studioLoggedTop = overlayTop;
+      FrameStats.mark(
+        'studio.geom t=${_studioTBuilt.toStringAsFixed(2)} '
+        'screenH=${screenH.toStringAsFixed(0)} '
+        'padTop=${pad.top.toStringAsFixed(0)} padBottom=${pad.bottom.toStringAsFixed(0)} '
+        'lift=${_composerLift.value.toStringAsFixed(0)} '
+        'bodyGap=${bodyGap.toStringAsFixed(0)} core=${core.toStringAsFixed(0)} '
+        'overlayPadBottom=${padBottom.toStringAsFixed(0)} '
+        'textH=${textBox.size.height.toStringAsFixed(0)} '
+        'overlayTop=${overlayTop.toStringAsFixed(0)} want=${wantTop.toStringAsFixed(0)} '
+        'fix=${_studioTopFix.toStringAsFixed(0)}',
+      );
+    }
+    if (!changed) return;
+    _studioBodyGap = bodyGap;
+    _studioCore = core;
+    if (notify) _studioGeom.value++;
+  }
+
+  /// Поправка петли к высоте текста (см. [_studioMeasure]); сбрасывается при
+  /// каждом разворачивании.
+  double _studioTopFix = 0;
+  double _studioLoggedTop = -1;
+
+  /// Поле ввода: в развёрнутой панели — заданной высоты, растёт вместе с
+  /// каплей до верха экрана (над клавиатурой или панелью эмодзи).
+  Widget _studioTextBox(BuildContext context, Widget child) {
+    // Одна и та же форма дерева в обоих видах (SizedBox всегда): поле не
+    // пересоздаётся — фокус и клавиатура не дёргаются.
+    final keyed = KeyedSubtree(key: _composerTextBoxKey, child: child);
+    if (!_studioExpanded) return SizedBox(child: keyed);
+    final t = _studioT;
+    _studioTBuilt = t;
+    if (!_studioMeasureQueued) {
+      _studioMeasureQueued = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _studioMeasureQueued = false;
+        if (mounted && _studioExpanded) _studioMeasure();
+      });
+    }
+    final space = _studioSpace(context);
+    final h = (_studioText0 + (space.text - _studioText0) * t)
+        .clamp(_studioText0 < 36 ? _studioText0 : 36.0, 4000.0);
+    return SizedBox(height: h, child: keyed);
+  }
+
+  /// Верх развёрнутой капли: «свернуть», счётчик, отмена/повтор, «⋯»;
+  /// под ним — «найти и заменить».
+  Widget _studioTopArea(ComposerDropStyle drop) {
+    final tools = _studioTools!;
+    return ListenableBuilder(
+      listenable: tools,
+      builder: (context, _) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: _studioTopH,
+            child: StudioTopRow(
+              tools: tools,
+              iconColor: drop.icon,
+              onCollapse: _collapseComposer,
+            ),
+          ),
+          if (tools.findOpen) StudioFindBar(tools: tools),
+        ],
+      ),
+    );
+  }
+
+  /// Низ развёрнутой капли: иконки редактора строкой, эмодзи и «Отправить».
+  Widget _studioBottomStrip(ComposerDropStyle drop) {
+    final tools = _studioTools!;
+    final cs = Theme.of(context).colorScheme;
+    final canSend = _text.text.trim().isNotEmpty && _roomCanSendTextNow();
+    return SizedBox(
+      height: _studioBottomH,
+      child: Row(
+        children: [
+          // Тесно — верхней строки нет: «свернуть» здесь.
+          if (_studioSpace(context).compact)
+            IconButton(
+              tooltip: chatText(context, ru: 'Свернуть', en: 'Collapse', uk: 'Згорнути'),
+              onPressed: _collapseComposer,
+              icon: Icon(AdaptiveIcons.collapse_rounded, color: drop.icon, size: 22),
+            ),
+          Expanded(
+            child: StudioToolStrip(
+              tools: tools,
+              iconColor: drop.icon,
+              appear: _studioCurve.value,
+              height: _studioBottomH,
+            ),
+          ),
+          PressFeedback(
+            child: IconButton(
+              tooltip: context.l10n.composerEmoji,
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                final panel = _inlineEmojiPanel;
+                if (panel != null) {
+                  panel.toggle();
+                } else {
+                  unawaited(_openEmojiPanel());
+                }
+              },
+              icon: Icon(ComposerDropIcons.mood, color: drop.icon),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(2, 0, 6, 0),
+            child: PressFeedback(
+              enabled: canSend,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: canSend ? () => unawaited(_sendFromStudio()) : null,
+                onLongPress: canSend ? _onSendLongPress : null,
+                child: AnimatedOpacity(
+                  duration: const Duration(milliseconds: 160),
+                  opacity: canSend ? 1 : 0.4,
+                  child: Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: drop.glass
+                          ? LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: drop.accentColors,
+                            )
+                          : null,
+                      color: drop.glass ? null : cs.primary,
+                    ),
+                    child: Icon(
+                      drop.glass ? ComposerDropIcons.sendIos : ComposerDropIcons.sendAndroid,
+                      size: 20,
+                      color: drop.glass ? drop.accentInk : drop.androidOnAccent,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Отправка из развёрнутой панели: длинный текст — частями (с вопросом),
+  /// потом панель сворачивается.
+  Future<void> _sendFromStudio() async {
+    final text = _text.text.trim();
+    if (text.isEmpty) return;
+    List<String>? parts;
+    if (text.runes.length > kTextStudioSoftLimit) {
+      final split = splitForSending(text, limit: kTextStudioSoftLimit);
+      final ok = await showAdaptiveDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog.adaptive(
+          title: Text(chatText(ctx, ru: 'Длинное сообщение', en: 'Long message', uk: 'Довге повідомлення')),
+          content: Text(chatText(
+            ctx,
+            ru: 'Отправить ${split.length} частями? Текст разделится по абзацам.',
+            en: 'Send in ${split.length} parts? The text will be split by paragraphs.',
+            uk: 'Надіслати ${split.length} частинами? Текст розділиться за абзацами.',
+          )),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(chatText(ctx, ru: 'Отмена', en: 'Cancel', uk: 'Скасувати'))),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: Text(chatText(ctx, ru: 'Отправить', en: 'Send', uk: 'Надіслати'))),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+      parts = split;
+    }
+    Haptics.confirm();
+    _composerSendPulse.value++;
+    if (parts == null) {
+      unawaited(_send());
+    } else {
+      // Все части встают в очередь отправок сразу: `_send` забирает текст из
+      // поля до первого ожидания, очередь держит порядок.
+      for (final part in parts) {
+        _text.value = TextEditingValue(
+          text: part,
+          selection: TextSelection.collapsed(offset: part.length),
+        );
+        unawaited(_send());
+      }
+    }
+    _collapseComposer();
+  }
+
   ComposerDropStyle _composerDropStyle(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
@@ -20170,10 +22499,12 @@ class _ChatScreenState extends State<ChatScreen>
   Widget _buildVoiceComposerButton({bool enabled = true}) {
     // «Капля» (1a): та же капля, что под отправкой (ключ общий) — микрофон,
     // кружок и стрелка перетекают друг в друга.
-    Widget button({required bool send}) => ValueListenableBuilder<int>(
+    Widget button({required bool send, bool pressable = true}) =>
+        ValueListenableBuilder<int>(
       valueListenable: _composerSendPulse,
       builder: (context, pulse, _) => ComposerActionDropView(
         key: _composerActionDropKey,
+        pressable: pressable,
         style: _composerDropStyle(context),
         action: send
             ? ComposerDropAction.send
@@ -20215,6 +22546,10 @@ class _ChatScreenState extends State<ChatScreen>
                 phase == VideoNotePhase.locked ||
                 phase == VideoNotePhase.paused ||
                 phase == VideoNotePhase.preview,
+            // Пока палец ведёт запись — капля не вздувается за ним.
+            pressable:
+                phase != VideoNotePhase.arming &&
+                phase != VideoNotePhase.holding,
           ),
         ),
       ));
@@ -20231,6 +22566,8 @@ class _ChatScreenState extends State<ChatScreen>
         valueListenable: _voice.phase,
         builder: (context, phase, _) => button(
           send: phase == VoicePhase.locked || phase == VoicePhase.preview,
+          pressable:
+              phase != VoicePhase.arming && phase != VoicePhase.holding,
         ),
       ),
     ));
@@ -20273,6 +22610,7 @@ class _ChatScreenState extends State<ChatScreen>
       onSend: (take) async {
         final targetId = _voiceTargetId();
         if (!mounted || targetId.isEmpty) return;
+        _scrollToLatestAfterOwnSend();
         await _enqueuePendingAudioFile(
           targetId: targetId,
           filePath: take.path,
@@ -20300,7 +22638,17 @@ class _ChatScreenState extends State<ChatScreen>
     final active = _voice.phase.value != VoicePhase.idle;
     _syncCaptureActive();
     if (active) {
+      _voiceOverlayLinger?.cancel();
+      _voiceOverlayLinger = null;
       _ensureVoiceOverlay();
+    } else if (motionV2Active && _voiceOverlay != null) {
+      // Движение v2: круг с аурой успевает уйти в кнопку, слой снимается
+      // следом.
+      _voiceOverlayLinger?.cancel();
+      _voiceOverlayLinger = Timer(const Duration(milliseconds: 260), () {
+        _voiceOverlayLinger = null;
+        if (_voice.phase.value == VoicePhase.idle) _removeVoiceOverlay();
+      });
     } else {
       _removeVoiceOverlay();
     }
@@ -20382,6 +22730,7 @@ class _ChatScreenState extends State<ChatScreen>
       },
       onSend: (result) async {
         if (!mounted) return;
+        _scrollToLatestAfterOwnSend();
         await _sendVideoNote(result);
       },
       onHint: (hint) {
@@ -21378,6 +23727,17 @@ class _ChatScreenState extends State<ChatScreen>
   /// Цитаты ответов на сообщения вне окна ленты (см. сборку ленты).
   final Map<String, _ReplySnippet?> _olderReplySnippets = {};
 
+  /// Цитаты, которых нет в базе: когда спросить снова (29.11.2026 — раньше
+  /// до 40 запросов с расшифровкой на каждой пересборке).
+  final Map<String, int> _olderReplyMissRetryAtMs = {};
+
+  /// Строки, которые не расшифровались: когда пробовать снова.
+  final Map<
+    String,
+    ({String cacheKey, _ResolvedTimelineItem item, int retryAtMs})
+  >
+  _unresolvedTimelineRetry = {};
+
   /// Отправки идут по очереди (26.11.2026). Раньше вторая, нажатая, пока
   /// первая ещё шла по сети, молча пропадала: кнопка вздрагивала, а
   /// сообщения не было. Теперь всё, что нужно отправке (текст, ответ,
@@ -21385,8 +23745,129 @@ class _ChatScreenState extends State<ChatScreen>
   /// предыдущую — повторное нажатие не может ничего отправить дважды.
   Future<void> _sendChain = Future<void>.value();
 
-  Future<void> _send({int? scheduledAtMs}) =>
-      _sendInner(scheduledAtMs: scheduledAtMs);
+  Future<void> _send({int? scheduledAtMs}) {
+    // Отправка из окна вокруг давнего сообщения — сразу к последним.
+    if (_anchorUpperMs != null || _splitMs != null) _goLive();
+    // Отправка уводит к последним — окно сразу обычное, чтобы новая строка
+    // собиралась из двухсот событий, а не из тысячи.
+    if (scheduledAtMs == null && _isNearLatestMessages()) {
+      _scheduleShrinkTimelineWindow(now: true);
+    }
+    if (kFrameStats) {
+      _perfSendTapMs = DateTime.now().millisecondsSinceEpoch;
+      FrameStats.mark('send.tap window=$_timelineLoadLimit '
+          'rows=${_memoVisibleTimeline?.length ?? 0}');
+    }
+    return _sendInner(scheduledAtMs: scheduledAtMs);
+  }
+
+  /// 🔴 Мгновенный пузырь (29.11.2026, владелец: «чтобы пузыри вообще
+  /// моментально улетали»). Раньше пузырь появлялся только после записи в
+  /// базу, чтения и сборки ленты — 0,2–0,45 с даже в лёгком чате. Теперь
+  /// обычный текст (без ответа, пересылки, карточки ссылки, правки и
+  /// отложенной отправки) рисуется в тот же кадр из набранного, с часиками;
+  /// у него тот же логический id, что у будущей настоящей строки, и как
+  /// только она приходит из базы, пузырь тихо становится ею (тот же ключ
+  /// строки — без второго появления). Отправка, шифрование и доставка не
+  /// меняются. Откат — [kInstantBubble] = false.
+  static const bool kInstantBubble = true;
+  final List<_TimelineEntry> _instantSends = <_TimelineEntry>[];
+
+  /// Лента с мгновенными пузырями поверх (новейшие — первыми). Пузырь, чья
+  /// настоящая строка уже в ленте, не показывается.
+  List<_TimelineEntry> _withInstantSends(List<_TimelineEntry> rows) {
+    if (_instantSends.isEmpty) return rows;
+    final instantIds = <String?>{
+      for (final i in _instantSends) i.payloadEventId,
+    };
+    final present = <String>{};
+    for (final r in rows.take(64)) {
+      final id = (r.payloadEventId ?? '').trim();
+      present.add(id);
+      // Настоящая строка мгновенного пузыря — уже «видели»: второго
+      // появления (въезда снизу) не будет.
+      if (instantIds.contains(id)) _seenEventIds.add(r.event.eventId);
+    }
+    final extra = <_TimelineEntry>[
+      for (final i in _instantSends)
+        if (!present.contains(i.payloadEventId)) i,
+    ];
+    if (extra.length != _instantSends.length) {
+      // Дошедшие — убрать (после кадра: список читается в этой сборке).
+      final keep = extra.toList(growable: false);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _instantSends.retainWhere(keep.contains);
+      });
+    }
+    if (extra.isEmpty) return rows;
+    return <_TimelineEntry>[...extra, ...rows];
+  }
+
+  /// Завести мгновенный пузырь; возвращает его логический id.
+  String? _addInstantSend(String text) {
+    if (!kInstantBubble || text.trim().isEmpty) return null;
+    final id = widget.controller.newPayloadEventId();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _instantSends.insert(
+      0,
+      _TimelineEntry(
+        event: ChatEvent(
+          eventId: 'instant:$id',
+          createdAtMs: now,
+          type: 'msg',
+          ciphertextB64: '',
+          localCiphertextB64: null,
+          senderDeviceId: widget.controller.deviceId,
+          localState: 'sending',
+          payloadEventId: id,
+        ),
+        isMe: true,
+        payloadEventId: id,
+        previewText: text,
+        replySnippet: null,
+        authorName: _selfAuthorLabel(),
+        messageText: text,
+      ),
+    );
+    if (kFrameStats) {
+      final tap = _perfSendTapMs;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (tap != null) {
+          FrameStats.mark('send.instant_painted ms='
+              '${DateTime.now().millisecondsSinceEpoch - tap}');
+        }
+      });
+    }
+    return id;
+  }
+
+  void _dropInstantSend(String? id) {
+    if (id == null) return;
+    final before = _instantSends.length;
+    _instantSends.removeWhere((e) => e.payloadEventId == id);
+    if (before != _instantSends.length && mounted) setState(() {});
+  }
+
+  /// Замер (только сборки [kFrameStats]): когда после нажатия «Отправить»
+  /// в показанной ленте появилась новая строка.
+  int? _perfSendTapMs;
+  void _perfNoteTimelineShown(List<_TimelineEntry> rows) {
+    final tap = _perfSendTapMs;
+    if (tap == null) return;
+    for (final e in rows) {
+      if (e.event.createdAtMs >= tap - 1000) {
+        _perfSendTapMs = null;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        FrameStats.mark('send.row_in_timeline ms=${now - tap} '
+            'rows=${rows.length} window=$_timelineLoadLimit');
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          FrameStats.mark('send.row_painted ms='
+              '${DateTime.now().millisecondsSinceEpoch - tap}');
+        });
+        return;
+      }
+    }
+  }
 
   /// Central handler for attachment-send failures. A "too large" file that
   /// WOULD fit under Premium gets the Telegram-style upsell dialog (explain +
@@ -21668,6 +24149,7 @@ class _ChatScreenState extends State<ChatScreen>
     if (editingTarget == null) {
       _shimmerWallpaperOnSend();
       _conductWallpaper(incoming: false);
+      _scrollToLatestAfterOwnSend();
     }
     final editFailedText = chatText(
       context,
@@ -21697,6 +24179,15 @@ class _ChatScreenState extends State<ChatScreen>
     final replyTarget = _replyTo;
     final replyToPayloadEventId = replyTarget?.payloadEventId;
     final forwardDraft = _forwardDraft;
+    // Мгновенный пузырь — до первого ожидания: в этот же кадр.
+    final instantId =
+        (editingTarget == null &&
+            !hasForward &&
+            scheduledAtMs == null &&
+            linkPreview == null &&
+            replyTarget == null)
+        ? _addInstantSend(text)
+        : null;
     final forwardLeft = forwardDraft?.items.toList();
     // Пункт пересылки, который сейчас отправляется: не ушёл — вернётся.
     ForwardDraftItem? forwardInFlight;
@@ -21894,6 +24385,7 @@ class _ChatScreenState extends State<ChatScreen>
           scheduledAtMs: scheduledAtMs,
           topicId: topicId,
           linkPreview: linkPreview,
+          payloadEventId: instantId,
         );
         return;
       }
@@ -21985,10 +24477,13 @@ class _ChatScreenState extends State<ChatScreen>
         replyToPayloadEventId: replyToPayloadEventId,
         scheduledAtMs: scheduledAtMs,
         linkPreview: linkPreview,
+        payloadEventId: instantId,
       );
     } catch (e) {
       if (!mounted) return;
       restoreComposer();
+      // Не ушло — мгновенного пузыря быть не должно: текст вернулся в поле.
+      _dropInstantSend(instantId);
 
       final l10n = context.l10n;
       final roomPolicyText = tryRoomPolicyErrorText(l10n, e);
@@ -23716,6 +26211,11 @@ class _RoomPresenceStatus extends StatelessWidget {
   final String fallback;
   final TextStyle? style;
 
+  /// Последний известный список «в сети» по комнате: при входе в комнату и
+  /// после «пишет» строка сразу показывает его, а не «N участников» → пусто →
+  /// имена (владелец 04.12.2026: «моргает онлайн»).
+  static final Map<String, List<String>> _lastOnline = {};
+
   /// Trims a display name to [letters] graphemes-ish without leaving a dangling
   /// separator. Deliberately simple: these are first names in a 1-line header.
   static String _short(String name, int letters) {
@@ -23786,7 +26286,11 @@ class _RoomPresenceStatus extends StatelessWidget {
           );
         }
         return FutureBuilder<List<String>>(
-          future: controller.onlineRoomMemberProfileIds(convoId),
+          future: controller.onlineRoomMemberProfileIds(convoId).then((v) {
+            _lastOnline[convoId] = v;
+            return v;
+          }),
+          initialData: _lastOnline[convoId],
           builder: (context, snap) {
             final online = snap.data ?? const <String>[];
             if (online.isEmpty) {
@@ -23801,6 +26305,7 @@ class _RoomPresenceStatus extends StatelessWidget {
               controller: controller,
               profileIds: online,
               style: style,
+              fallback: fallback,
               // A green dot instead of the word "Онлайн": the colour already
               // means it, and the characters are better spent on names.
               leading: Container(
@@ -23828,6 +26333,7 @@ class _RoomStatusLine extends StatelessWidget {
     required this.style,
     this.leading,
     this.trailing,
+    this.fallback,
   });
 
   final AppController controller;
@@ -23836,27 +26342,49 @@ class _RoomStatusLine extends StatelessWidget {
   final Widget? leading;
   final Widget? trailing;
 
+  /// Что показать, пока имена ещё не прочитаны (вместо пустой строки).
+  final String? fallback;
+
   static const int _maxNames = 3;
+
+  /// Имена участников, уже прочитанные из базы: строка не мигает пустотой на
+  /// каждую перерисовку и при повторном входе.
+  static final Map<String, String> _nameCache = {};
 
   @override
   Widget build(BuildContext context) {
     final shown = profileIds.take(_maxNames).toList(growable: false);
     final extra = profileIds.length - shown.length;
+    final cached = shown.every(_nameCache.containsKey)
+        ? [for (final id in shown) _nameCache[id]!]
+        : null;
     return FutureBuilder<List<String>>(
       future: Future.wait(
         shown.map((id) async {
           final t = (await controller.resolveConvoTitle(id)).trim();
           // A resolver that echoes the id has nothing better to offer; a raw
           // profile id in the header is noise, so such a member is dropped.
-          return t == id ? '' : t;
+          final name = t == id ? '' : t;
+          _nameCache[id] = name;
+          return name;
         }),
       ),
+      initialData: cached,
       builder: (context, snap) {
         final names = (snap.data ?? const <String>[])
             .map((n) => n.trim())
             .where((n) => n.isNotEmpty)
             .toList(growable: false);
-        if (names.isEmpty) return const SizedBox.shrink();
+        if (names.isEmpty) {
+          final f = fallback;
+          if (f == null) return const SizedBox.shrink();
+          return Text(
+            f,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: style,
+          );
+        }
         return LayoutBuilder(
           builder: (context, c) {
             final reserved =
@@ -24545,6 +27073,7 @@ class _CallEventBubble extends StatelessWidget {
       l10n: context.l10n,
       isRu: isRu,
       direction: callEvent.direction,
+      endReason: callEvent.endReason,
       isVideo: callEvent.hadVideo,
     );
     final iconColor = displayAsOutgoing
@@ -24771,12 +27300,17 @@ class _HeaderAvatar extends StatelessWidget {
   Widget _bridge(BuildContext context, Widget avatar, String seed) {
     final tag = heroTag;
     if (tag == null || !kAvatarBridgeTransition) return avatar;
+    // Остров разворачивается, пока аватар летит в него из профиля: здесь
+    // пусто, аватар рисует Hero (04.12.2026).
+    if (IslandUnfoldScope.hidesAvatarOf(context)) {
+      return Visibility.maintain(visible: false, child: avatar);
+    }
     return AvatarBridgeHero(
       tag: tag,
       side: AvatarBridgeSide.source,
       spec: AvatarBridgeSpec.framed(
         context,
-        size: 42,
+        size: _kHeaderAvatarSize,
         path: avatarPath,
         frameId: frameId,
         seed: seed,
@@ -24792,7 +27326,7 @@ class _HeaderAvatar extends StatelessWidget {
   Widget build(BuildContext context) {
     if (isFavoritesChat) {
       final avatar = CircleAvatar(
-        radius: 21,
+        radius: _kHeaderAvatarSize / 2,
         backgroundColor: const Color(0xFF0D5F38),
         child: Padding(
           padding: const EdgeInsets.all(8),
@@ -24810,7 +27344,7 @@ class _HeaderAvatar extends StatelessWidget {
         ? fallbackId!.trim()
         : title;
     final avatar = FramedAvatar(
-      size: 42,
+      size: _kHeaderAvatarSize,
       frameId: frameId,
       avatarPath: hasAvatar ? avatarPath : null,
       fallbackSeed: seed,
@@ -24915,11 +27449,15 @@ class _HeaderStatusLine extends StatelessWidget {
     required this.activeRoomCall,
     required this.formatGroupStatus,
     required this.formatLastSeen,
+    required this.lastSeenFuture,
+    required this.lastSeenInitial,
   });
 
   final AppController controller;
   final String convoId;
   final String statusText;
+  final Future<int?> Function() lastSeenFuture;
+  final int? lastSeenInitial;
   final bool isFavoritesChat;
   final bool isGroupChat;
   final bool isPeerOnline;
@@ -24934,20 +27472,15 @@ class _HeaderStatusLine extends StatelessWidget {
         statusText,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: Theme.of(
-            context,
-          ).colorScheme.onSurface.withValues(alpha: 0.75),
-        ),
+        style: chatHeaderSubtitleStyle(context),
       );
     }
     if (isGroupChat) {
       final isActiveCall = activeRoomCall != null && activeRoomCall!.isActive;
-      final base = Theme.of(context).textTheme.labelSmall?.copyWith(
-        color: isActiveCall
-            ? Theme.of(context).colorScheme.primary
-            : Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.75),
-        fontWeight: isActiveCall ? FontWeight.w600 : FontWeight.w500,
+      final base = chatHeaderSubtitleStyle(
+        context,
+        accent: isActiveCall,
+        plainWeight: FontWeight.w500,
       );
       // A live call outranks everything — it is the one thing you may need to
       // act on. Below it, the room says who is typing, then who is here.
@@ -24980,14 +27513,12 @@ class _HeaderStatusLine extends StatelessWidget {
         ),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: Theme.of(context).colorScheme.primary,
-          fontWeight: FontWeight.w600,
-        ),
+        style: chatHeaderSubtitleStyle(context, accent: true),
       );
     }
     return FutureBuilder<int?>(
-      future: controller.peerLastSeenMsForConversation(convoId),
+      future: lastSeenFuture(),
+      initialData: lastSeenInitial,
       builder: (context, lastSeenSnapshot) {
         final lastSeenText = formatLastSeen(
           context,
@@ -24997,11 +27528,7 @@ class _HeaderStatusLine extends StatelessWidget {
           lastSeenText.isEmpty ? statusText : lastSeenText,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-            color: Theme.of(
-              context,
-            ).colorScheme.onSurface.withValues(alpha: 0.75),
-          ),
+          style: chatHeaderSubtitleStyle(context),
         );
       },
     );
@@ -25045,6 +27572,10 @@ class _HeaderTypingLine extends StatelessWidget {
             future: isRoom
                 ? controller.conversationTypingDisplayName(convoId)
                 : Future<String?>.value(null),
+            // Имя — сразу, если уже известно (не «Пишет» → «Имя Пишет»).
+            initialData: isRoom
+                ? controller.conversationTypingDisplayNameCached(convoId)
+                : null,
             builder: (context, snap) {
               final name = (snap.data ?? '').trim();
               final label = (isRoom && name.isNotEmpty)
@@ -25055,7 +27586,8 @@ class _HeaderTypingLine extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 13,
+                  // Как подзаголовок Telegram: 12 (было 13).
+                  fontSize: kTelegramHeaderTone ? 12 : 13,
                   color: accent,
                   fontWeight: FontWeight.w500,
                 ),
@@ -25228,7 +27760,12 @@ class _PendingPhotoAlbumBubble extends StatelessWidget {
     required this.onCancel,
     required this.onCancelItem,
     this.viewportListenable,
+    this.onRetry,
   });
+
+  /// Т2.5: задан — альбом не ушёл по сети: «не отправлено», нажатие на
+  /// круглую кнопку повторяет весь альбом, ✕ убирает (как у снимка, О2).
+  final VoidCallback? onRetry;
 
   final String id;
   final List<PendingPhotoUpload> items;
@@ -25342,15 +27879,52 @@ class _PendingPhotoAlbumBubble extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                _ImageGroupCollage(
-                  attachments: attachments,
-                  files: files,
-                  visibleCount: visibleCount,
-                  hiddenCount: hiddenCount,
-                  collageWidth: collageWidth,
-                  onImageTap: (_) {},
-                  cellOverlayBuilder: (i) =>
-                      i < active.length ? _cellOverlay(context, active[i]) : null,
+                Stack(
+                  children: [
+                    _ImageGroupCollage(
+                      attachments: attachments,
+                      files: files,
+                      visibleCount: visibleCount,
+                      hiddenCount: hiddenCount,
+                      collageWidth: collageWidth,
+                      onImageTap: (_) {},
+                      cellOverlayBuilder: (i) => onRetry == null &&
+                              i < active.length
+                          ? _cellOverlay(context, active[i])
+                          : null,
+                    ),
+                    if (onRetry != null) ...[
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.22),
+                              borderRadius: BorderRadius.circular(17),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned.fill(
+                        child: Center(
+                          child: _UploadRetryButton(onRetry: onRetry!),
+                        ),
+                      ),
+                      Positioned(
+                        left: 8,
+                        top: 8,
+                        child: IgnorePointer(
+                          child: _UploadMbChip(
+                            label: context.l10n.uploadNotSentTapToRetry,
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        right: 6,
+                        top: 6,
+                        child: _UploadDismissButton(onTap: onCancel),
+                      ),
+                    ],
+                  ],
                 ),
                 // М7/М8: подпись альбома — как у готового (под сеткой).
                 if (kPendingSwapV2)
@@ -25656,7 +28230,12 @@ class _PendingAudioBubble extends StatelessWidget {
     this.musicArtist,
     this.waveform,
     this.viewportListenable,
+    this.onRetry,
   });
+
+  /// Т2.5: задан — отправка сорвалась по сети, пузырь «не отправлено»:
+  /// нажатие повторяет, ✕ убирает (как у снимка, О2).
+  final VoidCallback? onRetry;
 
   final String id;
   final String filePath;
@@ -25698,6 +28277,42 @@ class _PendingAudioBubble extends StatelessWidget {
       etaSeconds: etaSeconds,
     );
 
+    // Пузырь песни нового вида: ход отправки — кольцом на обложке.
+    final ringMusic =
+        kMusicBubbleV2 && !isVoice && (waveform?.isEmpty ?? true);
+    final retry = onRetry;
+    if (retry != null) {
+      return Stack(
+        children: [
+          _AttachmentBubble(
+            attachment: attachment,
+            timestampMs: createdAtMs,
+            isMe: true,
+            localState: 'failed',
+            statusText: context.l10n.uploadNotSentTapToRetry,
+            reactionEventId: id,
+            reactions: const <MessageReaction>[],
+            reactionPlayTokens: const <String, int>{},
+            onToggleOwnReaction: (_) {},
+            selfProfileId: '',
+            onTap: retry,
+            isAudioLoading: false,
+            viewportListenable: viewportListenable,
+            musicTitle: musicTitle,
+            musicArtist: musicArtist,
+          ),
+          Positioned.fill(
+            child: Align(
+              alignment: Alignment.topRight,
+              child: Padding(
+                padding: const EdgeInsets.only(right: 24, top: 8),
+                child: _UploadDismissButton(onTap: onCancel),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     return Stack(
       children: [
         _AttachmentBubble(
@@ -25716,29 +28331,35 @@ class _PendingAudioBubble extends StatelessWidget {
           viewportListenable: viewportListenable,
           musicTitle: musicTitle,
           musicArtist: musicArtist,
+          // Песня (04.12.2026): кольцо хода и «×» — на обложке, как у видео.
+          uploadProgress: ringMusic ? progress : null,
+          onCancelUpload: ringMusic ? onCancel : null,
+          musicArtworkPath: ringMusic ? filePath : null,
         ),
-        Positioned.fill(
-          child: IgnorePointer(
-            child: Align(
-              alignment: Alignment.topLeft,
-              child: Padding(
-                padding: const EdgeInsets.only(left: 28, top: 10),
-                child: _PendingUploadChip(
-                  label: _pendingUploadPercentText(progress),
+        if (!ringMusic) ...[
+          Positioned.fill(
+            child: IgnorePointer(
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 28, top: 10),
+                  child: _PendingUploadChip(
+                    label: _pendingUploadPercentText(progress),
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-        Positioned.fill(
-          child: Align(
-            alignment: Alignment.topRight,
-            child: Padding(
-              padding: const EdgeInsets.only(right: 24, top: 8),
-              child: _PendingUploadCancelButton(onPressed: onCancel),
+          Positioned.fill(
+            child: Align(
+              alignment: Alignment.topRight,
+              child: Padding(
+                padding: const EdgeInsets.only(right: 24, top: 8),
+                child: _PendingUploadCancelButton(onPressed: onCancel),
+              ),
             ),
           ),
-        ),
+        ],
       ],
     );
   }
@@ -27490,6 +30111,38 @@ class _MessageBubble extends StatelessWidget {
       // (mainAxisSize.min + end/start, no IntrinsicWidth) byte-for-byte so
       // there is no extra layout cost or visual change for them.
       final bool stretchForReply = replySnippet != null;
+      // 28.11.2026 (владелец, «как в Telegram»): у чистого текста время и
+      // галочки — справа от последней строки, если помещаются; иначе — своей
+      // строкой справа, как раньше. Реакции, перевод, превью ссылки,
+      // отложенное и выделение текста — прежний подвал.
+      final bool inlineMeta =
+          reactions.isEmpty &&
+          linkPreviewFuture == null &&
+          !(translationShown && (translatedText?.trim().isNotEmpty ?? false)) &&
+          (scheduledAtMs == null || scheduledAtMs! <= 0) &&
+          (scheduledHeldUntilMs == null || scheduledHeldUntilMs! <= 0) &&
+          selectableText == null &&
+          Directionality.of(context) == TextDirection.ltr;
+      Widget maybeInlineMeta(Widget textChild) {
+        if (!inlineMeta) return textChild;
+        return InlineMetaLayout(
+          gap: 10,
+          text: textChild,
+          meta: _BubbleMetaFooter(
+            inline: true,
+            edited: edited,
+            timestampMs: timestampMs,
+            status: status,
+            statusText: statusText,
+            color: fg,
+            reactionEventId: reactionEventId,
+            reactions: reactions,
+            selfProfileId: selfProfileId,
+            reactionPlayTokens: reactionPlayTokens,
+            onToggleOwnReaction: onToggleOwnReaction,
+          ),
+        );
+      }
       Widget alignSide(Widget child) => stretchForReply
           ? Align(
               alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
@@ -27528,7 +30181,7 @@ class _MessageBubble extends StatelessWidget {
           ),
           const SizedBox(height: 6),
         ],
-        Builder(
+        maybeInlineMeta(Builder(
           builder: (context) {
             // Search highlight: a translucent wash slightly BRIGHTER than the
             // bubble over each match; the current hit gets a stronger wash.
@@ -27573,7 +30226,7 @@ class _MessageBubble extends StatelessWidget {
               ),
             );
           },
-        ),
+        )),
         if (translationShown && (translatedText?.trim().isNotEmpty ?? false))
           Padding(
             padding: const EdgeInsets.only(top: 6),
@@ -27643,23 +30296,25 @@ class _MessageBubble extends StatelessWidget {
             },
           ),
         ],
-        const SizedBox(height: 4),
-        alignSide(
-          _BubbleMetaFooter(
-            edited: edited,
-            timestampMs: timestampMs,
-            scheduledAtMs: scheduledAtMs,
-            scheduledHeldUntilMs: scheduledHeldUntilMs,
-            status: status,
-            statusText: statusText,
-            color: fg,
-            reactionEventId: reactionEventId,
-            reactions: reactions,
-            selfProfileId: selfProfileId,
-            reactionPlayTokens: reactionPlayTokens,
-            onToggleOwnReaction: onToggleOwnReaction,
+        if (!inlineMeta) ...[
+          const SizedBox(height: 4),
+          alignSide(
+            _BubbleMetaFooter(
+              edited: edited,
+              timestampMs: timestampMs,
+              scheduledAtMs: scheduledAtMs,
+              scheduledHeldUntilMs: scheduledHeldUntilMs,
+              status: status,
+              statusText: statusText,
+              color: fg,
+              reactionEventId: reactionEventId,
+              reactions: reactions,
+              selfProfileId: selfProfileId,
+              reactionPlayTokens: reactionPlayTokens,
+              onToggleOwnReaction: onToggleOwnReaction,
+            ),
           ),
-        ),
+        ],
       ];
       return Padding(
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
@@ -28481,7 +31136,10 @@ class _StickerBubble extends StatelessWidget {
               const SizedBox(height: 6),
             ],
             // Telegram-style: the sticker floats with NO bubble panel or caption.
-            SecretlyStickerAssetView(sticker: sticker, size: 170),
+            // Живой стикер в покое замирает (03.12.2026, замер нагрева).
+            RestingContent(
+              child: SecretlyStickerAssetView(sticker: sticker, size: 170),
+            ),
             const SizedBox(height: 2),
             _BubbleMetaFooter(
               timestampMs: timestampMs,
@@ -29239,11 +31897,17 @@ class _AttachmentBubble extends StatelessWidget {
     this.onCancelUpload,
     this.audioSpeed,
     this.onCycleSpeed,
+    this.musicArtwork,
+    this.musicArtworkPath,
   });
 
   /// Скорость текущего трека (только у играющего) и её переключатель.
   final double? audioSpeed;
   final VoidCallback? onCycleSpeed;
+
+  /// Обложка песни (04.12.2026): из памяти чата, либо файл заготовки.
+  final Uint8List? musicArtwork;
+  final String? musicArtworkPath;
 
   final AttachmentEventV1? attachment;
   final int timestampMs;
@@ -29355,6 +32019,9 @@ class _AttachmentBubble extends StatelessWidget {
                 // which read as a foreign element on the blue bubble.
                 const playButtonColor = Color(0xFF5C9CEF);
                 const playIconColor = Colors.white;
+                // Песня уходит: ход — кольцом на обложке, не текстом внизу.
+                final musicUploading =
+                    kMusicBubbleV2 && localState == 'pending';
                 // 2a: мета 11,5, белая на 80 %, цифры одной ширины.
                 final footerStyle = TextStyle(
                   color: Colors.white.withValues(alpha: 0.8),
@@ -29389,38 +32056,51 @@ class _AttachmentBubble extends StatelessWidget {
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          GestureDetector(
-                            onTap: onTap,
-                            child: Container(
-                              width: 42,
-                              height: 42,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: playButtonColor,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(
-                                      alpha: isMe ? 0.16 : 0.12,
+                          if (kMusicBubbleV2)
+                            MusicCoverButton(
+                              artwork: musicArtwork,
+                              artworkPath: musicArtworkPath,
+                              isPlaying: isAudioPlaying,
+                              isLoading: isAudioLoading,
+                              uploading: musicUploading,
+                              uploadProgress: uploadProgress,
+                              onTap: onTap,
+                              onCancel: onCancelUpload,
+                              isMe: isMe,
+                            )
+                          else
+                            GestureDetector(
+                              onTap: onTap,
+                              child: Container(
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: playButtonColor,
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withValues(
+                                        alpha: isMe ? 0.16 : 0.12,
+                                      ),
+                                      blurRadius: isMe ? 10 : 8,
+                                      offset: const Offset(0, 3),
                                     ),
-                                    blurRadius: isMe ? 10 : 8,
-                                    offset: const Offset(0, 3),
-                                  ),
-                                ],
-                              ),
-                              child: Center(
-                                child: Opacity(
-                                  opacity: isAudioLoading ? 0.72 : 1,
-                                  child: Icon(
-                                    isAudioPlaying
-                                        ? AdaptiveIcons.pause_rounded
-                                        : AdaptiveIcons.play_arrow_rounded,
-                                    size: isAudioPlaying ? 22 : 26,
-                                    color: playIconColor,
+                                  ],
+                                ),
+                                child: Center(
+                                  child: Opacity(
+                                    opacity: isAudioLoading ? 0.72 : 1,
+                                    child: Icon(
+                                      isAudioPlaying
+                                          ? AdaptiveIcons.pause_rounded
+                                          : AdaptiveIcons.play_arrow_rounded,
+                                      size: isAudioPlaying ? 22 : 26,
+                                      color: playIconColor,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
                           const SizedBox(width: 10),
                           Expanded(
                             child: GestureDetector(
@@ -29539,7 +32219,8 @@ class _AttachmentBubble extends StatelessWidget {
                                           style: footerStyle,
                                         ),
                                       ),
-                                      if (statusText != null &&
+                                      if (!musicUploading &&
+                                          statusText != null &&
                                           statusText!.isNotEmpty) ...[
                                         const SizedBox(width: 5),
                                         _buildBubbleStatusSlot(statusText!, footerStyle),
@@ -29699,23 +32380,19 @@ class _AttachmentBubble extends StatelessWidget {
                                   amplitudes: audioAttachment.waveform,
                                   height: 24,
                                   barCount: 30,
-                                  barWidth: 3,
-                                  barSpacing: 2,
-                                  // Входящее в светлой теме — светлый пузырь:
-                                  // белая сыгранная часть на нём не видна,
-                                  // поэтому — акцентом (разбор 22.11.2026).
-                                  playedColor:
-                                      !isMe &&
-                                          Theme.of(context).brightness ==
-                                              Brightness.light
-                                      ? const Color(0xFF2F7FDB)
-                                      : Colors.white,
+                                  // 29.11.2026 (владелец): уже и чаще —
+                                  // подробнее видно, где говорили.
+                                  barWidth: 2,
+                                  barSpacing: 1.5,
+                                  // Входящее — цветом текста пузыря
+                                  // собеседника (сероватое), а не голубым
+                                  // акцентом (29.11.2026, владелец).
+                                  playedColor: isMe
+                                      ? Colors.white
+                                      : fg.withValues(alpha: 0.88),
                                   unplayedColor: isMe
                                       ? Colors.white.withValues(alpha: 0.42)
-                                      : (Theme.of(context).brightness ==
-                                                Brightness.light
-                                            ? const Color(0x592F7FDB)
-                                            : const Color(0x8C7FD0FF)),
+                                      : fg.withValues(alpha: 0.30),
                                   onSeek: onSeek != null
                                       ? (f) => onSeek!(
                                           Duration(
@@ -32011,7 +34688,7 @@ class _NowPlayingPanel extends StatelessWidget {
   // Island geometry — a slim glass strip matching the chat-header islands.
   // Shares the pinned island's exact height/radius so the two stack as one
   // family (they used to differ: 18 vs 16 radius, fixed 48 vs content height).
-  static const double _radius = _kChatIslandRadius;
+  static double get _radius => _chatIslandRadius;
 
   @override
   Widget build(BuildContext context) {
@@ -32042,7 +34719,16 @@ class _NowPlayingPanel extends StatelessWidget {
             background: onAccentBg,
             onTap: isAudio ? onPlayPause : onOpen,
             tooltip: isAudio ? (isAudioPlaying ? 'Pause' : 'Play') : 'Open',
-            child: AnimatedSwitcher(
+            child: GlyphSwap.active
+                ? GlyphSwap(child: Icon(
+                isAudio
+                    ? (isAudioPlaying ? AppIcons.pauseFill : AppIcons.playFill)
+                    : AppIcons.playFill,
+                key: ValueKey(isAudio && isAudioPlaying),
+                size: 14,
+                color: accent,
+              ))
+                : AnimatedSwitcher(
               duration: const Duration(milliseconds: 160),
               transitionBuilder: (child, anim) =>
                   ScaleTransition(scale: anim, child: child),
@@ -32064,7 +34750,9 @@ class _NowPlayingPanel extends StatelessWidget {
               borderRadius: BorderRadius.circular(10),
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 6),
-                child: Text.rich(
+                child: LineSwap(
+                  key: ValueKey<String>(item.title),
+                  child: Text.rich(
                   TextSpan(
                     children: [
                       TextSpan(
@@ -32087,6 +34775,7 @@ class _NowPlayingPanel extends StatelessWidget {
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
+                ),
                 ),
               ),
             ),
@@ -32169,9 +34858,9 @@ class _NowPlayingPanel extends StatelessWidget {
         // island off the page like the chat-header / main islands.
         painter: isDark
             ? null
-            : const IslandOuterShadowPainter(
+            : IslandOuterShadowPainter(
                 radius: _radius,
-                color: Color(0x12000000),
+                color: const Color(0x12000000),
               ),
         foregroundPainter: GlassHighlightBorderPainter(
           radius: _radius,
@@ -34536,6 +37225,10 @@ int _notoLottieVisibilitySeq = 0;
 class _NotoEmojiLottieState extends State<_NotoEmojiLottie>
     // Эмодзи в ленте — украшение: не чаще 60 кадров в секунду (23.11.2026).
     with PacedTickerProviderStateMixin {
+  /// В покое — 30 кадров, потом замирает (03.12.2026, замер нагрева).
+  @override
+  bool get restsWhenIdle => kContentRest;
+
   File? _file;
   AnimationController? _ctrl;
   int _loadGeneration = 0;
@@ -35050,6 +37743,29 @@ class _ChatDateSeparator extends StatelessWidget {
   }
 }
 
+/// Что известно о закреплённом сообщении для плашки и списка (30.11.2026).
+class _PinInfo {
+  const _PinInfo({
+    required this.createdAtMs,
+    required this.authorName,
+    required this.authorSeed,
+    required this.text,
+    this.media,
+    this.kindIcon,
+  });
+
+  final int createdAtMs;
+  final String authorName;
+  final String authorSeed;
+  final String text;
+
+  /// Фото, видео, GIF — для мини-фото.
+  final AttachmentEventV1? media;
+
+  /// Голосовое, файл, стикер, опрос… — значок вместо мини-фото.
+  final IconData? kindIcon;
+}
+
 class _PinnedMessage {
   const _PinnedMessage({
     required this.eventId,
@@ -35109,11 +37825,21 @@ class _SelectableEventWrapper extends StatefulWidget {
     required this.onTextLongPress,
     this.onBubbleLongPress,
     this.passThrough = false,
+    this.outgoing = false,
+    this.centered = false,
     required this.child,
   });
 
   final bool selectionMode;
   final bool selected;
+
+  /// Своё сообщение (справа) или служебное по центру: при выделении стоит
+  /// на месте; входящее (слева) отъезжает вправо под кружок (движение v2).
+  final bool outgoing;
+
+  /// Служебное сообщение по центру: не сдвигается и места под кружок не
+  /// держит.
+  final bool centered;
 
   /// Долгое нажатие ПО САМОМУ пузырю (не по пустому месту рядом) вне режима
   /// выделения. `null` — как раньше, любое долгое нажатие выделяет.
@@ -35139,6 +37865,17 @@ class _SelectableEventWrapper extends StatefulWidget {
   State<_SelectableEventWrapper> createState() =>
       _SelectableEventWrapperState();
 }
+
+/// Телефон открывает чат внизу или с первого непрочитанного и не
+/// возвращается к месту, где остановился (03.12.2026, владелец: переход
+/// лагал). Компьютер — как прежде. Откат — `false`.
+bool get kOpenAtBottomOnPhones =>
+    defaultTargetPlatform == TargetPlatform.iOS ||
+    defaultTargetPlatform == TargetPlatform.android;
+
+/// Запас слева у своего пузыря под кружок выделения (движение v2): кружок
+/// 8…28 pt + поле строки 12 pt → пузырь начинается не левее 36 pt.
+const double _kOwnCheckReserve = 24;
 
 class _SelectableEventWrapperState extends State<_SelectableEventWrapper> {
   Offset? _lastTapPosition;
@@ -35210,7 +37947,7 @@ class _SelectableEventWrapperState extends State<_SelectableEventWrapper> {
               }
               widget.onLongPress(details.globalPosition);
             },
-      child: Row(
+      child: motionV2Active ? _v2SelectionBody(cs) : Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           AnimatedContainer(
@@ -35227,7 +37964,14 @@ class _SelectableEventWrapperState extends State<_SelectableEventWrapper> {
               child: AnimatedScale(
                 duration: const Duration(milliseconds: 160),
                 scale: widget.selectionMode ? 1 : 0.8,
-                child: Container(
+                // Движение v2: галочка прорисовывается, кружок «кивает».
+                child: motionV2Active
+                    ? SelectionCheck(
+                        selected: widget.selected,
+                        fill: Colors.green,
+                        border: cs.outline.withValues(alpha: 0.55),
+                      )
+                    : Container(
                   width: 20,
                   height: 20,
                   decoration: BoxDecoration(
@@ -35264,6 +38008,70 @@ class _SelectableEventWrapperState extends State<_SelectableEventWrapper> {
       ),
     );
   }
+
+  /// Движение v2 (02.12.2026, владелец: «чаты внизу дёргаются сразу после
+  /// выделения первого смс»): ширина пузыря при выделении НЕ меняется —
+  /// раньше столбик кружка раздвигался до 34 pt, длинный текст переносился
+  /// заново и высоты сообщений прыгали. Теперь, как у Telegram iOS, входящий
+  /// пузырь только сдвигается вправо при отрисовке (без перекладки), свой
+  /// стоит, кружок вырастает на месте.
+  Widget _v2SelectionBody(ColorScheme cs) {
+    Widget body = AbsorbPointer(
+      absorbing: widget.selectionMode,
+      child: KeyedSubtree(key: _interactiveChildKey, child: widget.child),
+    );
+    // 🔴 03.12.2026 (владелец, чат с собой): свой пузырь стоит, поэтому
+    // место под кружок у него слева держится ВСЕГДА, как у Telegram — иначе
+    // на узком экране (360 pt) длинный пузырь 320 доходил до 28 pt и кружок
+    // ложился прямо на него. Запас постоянный: при выделении ничего не
+    // перекладывается; на экранах от 368 pt текст 320 его не замечает.
+    if (widget.outgoing && !widget.centered) {
+      body = Padding(
+        padding: const EdgeInsets.only(left: _kOwnCheckReserve),
+        child: body,
+      );
+    }
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(end: widget.selectionMode ? 1.0 : 0.0),
+      duration: Springs.glassMorph.settle,
+      curve: Springs.glassMorph.curve,
+      child: body,
+      builder: (context, t, child) {
+        final o = t.clamp(0.0, 1.0);
+        // 🔴 03.12.2026 (владелец, чат с собой): строка всегда во всю ширину
+        // ленты, как прежний Row с Expanded. Новые сообщения обёрнуты в
+        // появление (Align — свободная ширина); без этого Stack сжимался до
+        // пузыря и кружок ложился прямо на свой пузырь.
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Transform.translate(
+              offset: Offset(widget.outgoing ? 0 : 34 * t, 0),
+              child: SizedBox(width: double.infinity, child: child),
+            ),
+            Positioned(
+              left: 8,
+              top: 14,
+              child: IgnorePointer(
+                child: Opacity(
+                  opacity: o,
+                  child: Transform.scale(
+                    scale: 0.5 + 0.5 * t,
+                    child: SelectionCheck(
+                      selected: widget.selected,
+                      fill: Colors.green,
+                      border: cs.outline.withValues(alpha: 0.55),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
 }
 
 class _ReplySwipeWrapperState extends State<_ReplySwipeWrapper>
@@ -35397,7 +38205,12 @@ class _BubbleMetaFooter extends StatelessWidget {
     this.statusText,
     this.scheduledAtMs,
     this.scheduledHeldUntilMs,
+    this.inline = false,
   });
+
+  /// Только время и галочки, без строки реакций — для места справа от
+  /// последней строки текста (см. [InlineMetaLayout]).
+  final bool inline;
 
   final bool edited;
   final int timestampMs;
@@ -35442,6 +38255,7 @@ class _BubbleMetaFooter extends StatelessWidget {
     final Widget metaRow = (sched != null && sched > 0)
         ? _ScheduledTimeBadge(scheduledAtMs: sched, color: color)
         : _sentMetaRow(context);
+    if (inline) return metaRow;
     return _wrapMeta(metaRow);
   }
 
@@ -36239,6 +39053,15 @@ String _formatEta(int seconds) {
   };
 }
 
+/// Цвет галочек «прочитано» в своём пузыре. Акцент темы не годится — сам
+/// пузырь окрашен им. Светлый текст (пузырь тёмный или цветной) — яркое
+/// небо; тёмный текст (пузырь светлый) — насыщенный синий.
+@visibleForTesting
+Color chatReadTickColor(Color bubbleForeground) =>
+    bubbleForeground.computeLuminance() > 0.5
+        ? const Color(0xFF8FE9FF)
+        : const Color(0xFF1E88E5);
+
 Widget? _statusIcon(
   BuildContext context,
   String localState,
@@ -36258,11 +39081,15 @@ Widget? _statusIcon(
     MessageLocalState.sending ||
     MessageLocalState.retry => _SendingClockStatusIcon(color: c),
     MessageLocalState.failed => const _TickMarks(color: _kUnsentTickColor),
-    MessageLocalState.sent ||
-    MessageLocalState.delivered ||
-    MessageLocalState.read => _TickMarks(
+    MessageLocalState.sent || MessageLocalState.delivered => _TickMarks(
       color: color.withValues(alpha: tickStyle!.alpha),
       doubled: tickStyle.doubled,
+    ),
+    // 28.11.2026 (владелец): «прочитано» — цветом, а не только ярче: две
+    // бледные (доставлено) и две яркие отличались едва заметно.
+    MessageLocalState.read => _TickMarks(
+      color: chatReadTickColor(color),
+      doubled: true,
     ),
     // A scheduled send is intentionally deferred — NOT an error — so it keeps
     // its own clock glyph rather than the red "unsent" tick.
@@ -37568,10 +40395,16 @@ class _KeyboardInsetAnchor extends StatelessWidget {
     this.extraBottom = 0.0,
     this.liftThreshold = 0.0,
     this.publishInset,
+    this.publishInsetSync,
     this.panelInset,
     this.dropSafeAreaUnderPanel = false,
     required this.child,
   });
+
+  /// Тот же подъём, но сразу, в построении (29.11.2026): слушатели —
+  /// потомки якоря (развёрнутый редактор), их можно пометить в этом же
+  /// кадре. Чужим виджетам — только [publishInset] (после кадра).
+  final ValueNotifier<double>? publishInsetSync;
 
   /// Панель эмодзи на месте клавиатуры (22.11.2026): место, которое она
   /// занимает внизу. Якорь поднимает [child] на `max(клавиатура, панель)` —
@@ -37609,6 +40442,7 @@ class _KeyboardInsetAnchor extends StatelessWidget {
     final panel = panelInset;
     if (panel == null) {
       _publish(inset);
+      _publishSync(inset);
       return _lift(inset, child);
     }
     return ValueListenableBuilder<double>(
@@ -37619,6 +40453,7 @@ class _KeyboardInsetAnchor extends StatelessWidget {
         // эмодзи так же, как о клавиатуре, — публикуем то, на что лента
         // реально поднята: `max(клавиатура, панель)`.
         _publish(p > inset ? p : inset);
+        _publishSync(p > inset ? p : inset);
         if (!dropSafeAreaUnderPanel) return _lift((p > inset ? p : inset), child!);
         final mq = MediaQuery.of(context);
         final under = p > inset && p > 0;
@@ -37638,6 +40473,12 @@ class _KeyboardInsetAnchor extends StatelessWidget {
         );
       },
     );
+  }
+
+  void _publishSync(double value) {
+    final sink = publishInsetSync;
+    if (sink == null || sink.value == value) return;
+    sink.value = value;
   }
 
   void _publish(double value) {
@@ -37693,5 +40534,67 @@ class _ReactionPickedFade extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Шапка чата, которая гаснет и чуть уходит вверх, пока разворачивается
+/// панель ввода («Студия текста», 29.11.2026): панель встаёт поверх
+/// верхних островков. В свёрнутом виде — шапка как была (то же дерево).
+class _StudioFadingAppBar extends StatelessWidget implements PreferredSizeWidget {
+  const _StudioFadingAppBar({required this.animation, required this.child});
+
+  final Animation<double> animation;
+  final PreferredSizeWidget child;
+
+  @override
+  Size get preferredSize => child.preferredSize;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: animation,
+      child: child,
+      builder: (context, bar) {
+        final t = animation.value.clamp(0.0, 1.0);
+        return IgnorePointer(
+          ignoring: t > 0.05,
+          child: Opacity(
+            opacity: (1 - t * 1.4).clamp(0.0, 1.0),
+            child: Transform.translate(offset: Offset(0, -16 * t), child: bar),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Сообщает высоту ребёнка после раскладки (не во время сборки) — по ней
+/// стрелка «к последним» встаёт над панелью ввода.
+class _ReportHeight extends SingleChildRenderObjectWidget {
+  const _ReportHeight({required this.onHeight, super.child});
+  final ValueChanged<double> onHeight;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderReportHeight(onHeight);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderReportHeight renderObject) {
+    renderObject.onHeight = onHeight;
+  }
+}
+
+class _RenderReportHeight extends RenderProxyBox {
+  _RenderReportHeight(this.onHeight);
+  ValueChanged<double> onHeight;
+  double _last = -1;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final h = size.height;
+    if (h == _last) return;
+    _last = h;
+    // После кадра: уведомлять слушателей во время раскладки нельзя.
+    WidgetsBinding.instance.addPostFrameCallback((_) => onHeight(h));
   }
 }

@@ -10,6 +10,8 @@ import 'package:path/path.dart' as p;
 import 'package:secretly_app/app/app_controller.dart';
 import 'package:secretly_app/app/pending_attachment_upload.dart';
 import 'package:secretly_app/attachments/attachment_failure.dart';
+import 'package:secretly_app/models/e2e_payload_v1.dart';
+import 'package:secretly_app/storage/app_db.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -140,5 +142,111 @@ void main() {
     expect(back.waveform, [1, 2, 3]);
     expect(back.durationMs, 1200);
     expect(AppController.failedUploadFromJson({'id': 1}), isNull);
+  });
+
+  // Аудит 27.11.2026, п. 8: «записано ли» решает номер ЭТОЙ заготовки и
+  // строка с ним в базе, а не общий счётчик — успешная отправка в другом
+  // чате больше не снимает повтор с неудачной.
+  test('О2: запись чужой отправки не снимает повтор', () async {
+    final db = await AppDb.openForTesting();
+    addTearDown(db.close);
+    // Сбой до записи: номера ещё нет.
+    expect(await AppController.pendingUploadRowRecorded(db, null), isFalse);
+    expect(await AppController.pendingUploadRowRecorded(db, ' '), isFalse);
+    // Номер выдан, но запись не состоялась (сбой insertEvent).
+    expect(await AppController.pendingUploadRowRecorded(db, 'pid-A'), isFalse);
+    // Тем временем в другом чате успешно записалось вложение B.
+    await db.insertEvent(
+      eventId: 'local:pid-B',
+      convoId: 'chat-B',
+      type: 'att',
+      senderDeviceId: 'me',
+      ciphertextB64: '',
+      createdAtMs: 1,
+      localState: 'pending',
+      payloadEventId: 'pid-B',
+    );
+    expect(await AppController.pendingUploadRowRecorded(db, 'pid-A'), isFalse);
+    expect(await AppController.pendingUploadRowRecorded(db, 'pid-B'), isTrue);
+    // Нет базы — считаем записанным: лишний повтор дал бы второе сообщение.
+    expect(await AppController.pendingUploadRowRecorded(null, 'pid-A'), isTrue);
+  });
+
+  // Аудит 27.11.2026, п. 4: голосовое при сбое сети пропадало сразу. Теперь
+  // пузырь остаётся, отправка повторяется сама, ошибка не показывается,
+  // пока повторы не кончились; отмена — без повтора.
+  test('🔴 голосовое при сбое сети остаётся и повторяется само', () async {
+    final dir = Directory.systemTemp.createTempSync('voice_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final f = File(p.join(dir.path, 'v.ogg'))..writeAsBytesSync([1, 2, 3]);
+    final controller = AppController();
+    final errors = <Object>[];
+    final sub = controller.attachmentUploadErrors.listen(errors.add);
+    addTearDown(sub.cancel);
+    final voice = PendingAudioUpload(
+      id: 'v1',
+      filePath: f.path,
+      mime: 'audio/ogg',
+      totalBytes: 3,
+      isVoice: true,
+      convoId: 'CV',
+      targetId: 'PEER',
+      waveform: const [1, 2, 3],
+    );
+    controller.enqueueAudioUpload(voice);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(controller.pendingAudioUploadsFor('CV'), [voice]);
+    expect(voice.autoRetries, 1);
+    expect(errors, isEmpty, reason: 'пока идут повторы — без ошибки');
+
+    // Человек отменил, пока ждёт повтор — повтора нет, пузырь уходит.
+    voice.cancelToken.cancel();
+    controller.removePendingAudioUpload('CV', 'v1');
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(controller.pendingAudioUploadsFor('CV'), isEmpty);
+  });
+
+  // ТЗ остатка аудита, Т0.1: признаки отправки переживают перезапуск —
+  // одноразовое не уходит обычным, «без звука» — со звуком.
+  test('🔴 «не отправлено»: одноразовое, спойлер, без звука и качество сохраняются', () {
+    final u = PendingPhotoUpload(
+      id: 'u10',
+      filePath: '/x/v.mp4',
+      mime: 'video/mp4',
+      caption: '',
+      totalBytes: 10,
+      convoId: 'C',
+      targetId: 'PEER',
+      flags: const AttachmentEventFlags(
+        spoiler: true,
+        viewOnce: true,
+        silent: true,
+        captionAbove: true,
+      ),
+      muteVideo: true,
+      photoMaxSide: 1280,
+      videoMaxSide: 854,
+    );
+    final back = AppController.failedUploadFromJson(
+      AppController.failedUploadToJson(u),
+    )!;
+    expect(back.flags.spoiler, isTrue);
+    expect(back.flags.viewOnce, isTrue);
+    expect(back.flags.silent, isTrue);
+    expect(back.flags.captionAbove, isTrue);
+    expect(back.muteVideo, isTrue);
+    expect(back.photoMaxSide, 1280);
+    expect(back.videoMaxSide, 854);
+
+    // Запись прежней сборки (без новых ключей) читается как раньше.
+    final old = AppController.failedUploadFromJson({
+      'id': 'u11',
+      'path': '/x/a.jpg',
+      'convo': 'C',
+      'mime': 'image/jpeg',
+    })!;
+    expect(old.flags.isNone, isTrue);
+    expect(old.muteVideo, isFalse);
+    expect(old.photoMaxSide, isNull);
   });
 }

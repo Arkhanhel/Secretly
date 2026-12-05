@@ -6,6 +6,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
+import '../motion/lens_press.dart';
 import '../motion/motion.dart';
 import '../motion/press_feedback.dart';
 import 'frosted_header_island.dart';
@@ -125,7 +126,10 @@ class LiquidGlassSegment extends StatelessWidget {
         child: LiquidGlassIslandSurface(
           radius: radius,
           height: height,
-          child: Stack(
+          // v2: пока палец на переключателе, капля вспухает (LensPress).
+          child: LensPress(
+            child: labelsRow,
+            builder: (context, press, labelsRow) => Stack(
             children: [
               Positioned.fill(
                 child: IgnorePointer(
@@ -136,7 +140,14 @@ class LiquidGlassSegment extends StatelessWidget {
                         ? const Duration(milliseconds: 450)
                         : const Duration(milliseconds: 380),
                     curve: Motion.pop,
-                    builder: (context, x, _) => Stack(
+                    builder: (context, x, _) => Transform.scale(
+                      scale: 1 + 0.15 * press,
+                      // Центр капли: она шириной 1/n и стоит по Align(x).
+                      alignment: Alignment(
+                        (x + 1) * (1 - 1 / n) + 1 / n - 1,
+                        0,
+                      ),
+                      child: Stack(
                       children: [
                         AnimatedGlassIndicator(
                           velocity: 0,
@@ -154,11 +165,13 @@ class LiquidGlassSegment extends StatelessWidget {
                         ),
                       ],
                     ),
+                    ),
                   ),
                 ),
               ),
               labelsRow,
             ],
+          ),
           ),
         ),
       );

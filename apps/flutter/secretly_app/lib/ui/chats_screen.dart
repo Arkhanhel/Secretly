@@ -8,6 +8,9 @@ import 'dart:ui';
 
 import 'package:animations/animations.dart' as material_motion;
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/gestures.dart' show VelocityTracker;
+import 'package:flutter/physics.dart' show SpringSimulation, Tolerance;
 import 'package:secretly_app/ui/apple_style.dart';
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/rendering.dart';
@@ -18,23 +21,33 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app/app_controller.dart';
 import '../rooms/room_call_state.dart';
+import '../perf/perf_switches.dart';
 import '../security/app_security_manager.dart';
 import '../storage/file_exists_cache.dart';
 import 'animations/animations.dart';
 import 'animations/avatar_bridge_route.dart';
+import 'chat_wallpapers.dart' show precacheChatWallpaper;
 import 'app_asset_paths.dart';
 import 'app_brand_logo.dart';
 import 'call_history_screen.dart';
 import 'chat/chat_list_row_parts.dart';
 import 'chat_screen.dart';
+import 'motion/android_jelly.dart';
 import 'motion/app_dialogs.dart';
+import 'motion/capsule_pulse.dart';
 import 'motion/entrance.dart';
+import 'motion/glass_match.dart';
+import 'motion/glyph_swap.dart';
+import 'motion/frame_stats.dart';
+import 'motion/island_hero.dart';
 import 'motion/list_motion.dart';
+import 'motion/marmalade_icons.dart';
 import 'motion/motion.dart';
 import 'motion/press_feedback.dart';
+import 'motion/rolling_text.dart';
+import 'motion/spring_value.dart';
 import 'own_device_removed_banner.dart';
 import 'server_auth_alert_banner.dart';
-import 'delivery_health_banner.dart';
 import 'contact_details_screen.dart';
 import 'desktop_chats_workspace.dart';
 import 'desktop_surface_policy.dart';
@@ -44,6 +57,7 @@ import 'premium/cosmetic_motion_gate.dart';
 import 'favorites_title.dart';
 import 'icons/app_icons.dart';
 import 'l10n.dart';
+import 'my_secretly_id_screen.dart';
 import 'new_chat_picker_screen.dart';
 import 'new_group_screen.dart';
 import 'personal_chats_screen.dart';
@@ -84,10 +98,73 @@ import 'package:secretly_app/ui/apple_controls.dart';
 import 'package:secretly_app/ui/icons/adaptive_icons.dart';
 import 'package:secretly_app/ui/apple_glass.dart';
 import 'home/home_back_guard.dart';
+import '../app/official_chat.dart';
+import 'official/official_chat_screen.dart';
+import 'official/official_chat_texts.dart';
+import 'official/official_chat_view.dart';
+import 'widgets/ios_row_separator.dart';
 
 /// Smart-sorting modes for the Chats tab list (PART 2). Persisted by name to
 /// SharedPreferences so an unknown/legacy value fails safe back to [byTime].
 enum _ChatsSortMode { byTime, unreadFirst, pinnedFirst }
+
+/// «Личные» на iPhone: шаг пальца [delta] → новый ход. До открытой ([max])
+/// — как есть, дальше — резина iOS: чем дальше, тем туже, не больше
+/// [stretchMax] сверх открытой.
+@visibleForTesting
+double personalRubberPull(
+  double current,
+  double delta, {
+  required double max,
+  required double stretchMax,
+}) {
+  var e = current;
+  var d = delta;
+  if (d > 0 && e < max) {
+    final take = math.min(max - e, d);
+    e += take;
+    d -= take;
+  }
+  if (d > 0) {
+    final over = ((e - max) / stretchMax).clamp(0.0, 1.0);
+    e += d * 0.55 * (1 - over) * (1 - over);
+  } else {
+    e += d;
+  }
+  return e.clamp(0.0, max + stretchMax).toDouble();
+}
+
+/// «Личные» на iPhone: скорость плашки, когда палец отпустил на ходе
+/// [extent] (04.12.2026, владелец: «тяну открытые вниз для антистресса —
+/// застревание и скачок»). В резине плашка идёт медленнее пальца в наклон
+/// резины; полная скорость пальца выстреливала плашку в предел растяжения —
+/// она стояла там (застревание) и падала назад (скачок). Наружу — только
+/// наклон, к открытой — как есть.
+@visibleForTesting
+double personalReleaseVelocity(
+  double extent,
+  double fingerVelocity, {
+  required double max,
+  required double stretchMax,
+  double damping = 1,
+}) {
+  var v = fingerVelocity * damping;
+  if (extent > max && v > 0) {
+    final over = ((extent - max) / stretchMax).clamp(0.0, 1.0);
+    v *= 0.55 * (1 - over) * (1 - over);
+  }
+  return v;
+}
+
+/// «Личные» на iPhone: открыть ли плашку, когда палец отпустил на доле хода
+/// [r] со скоростью [fingerVelocity] (пикселей в секунду, вниз — плюс).
+/// Бросок решает раньше положения.
+@visibleForTesting
+bool personalReleaseOpens(double r, double fingerVelocity) {
+  if (fingerVelocity > 450 && r > 0.04) return true;
+  if (fingerVelocity < -350) return false;
+  return r >= 0.5;
+}
 
 class ChatsScreen extends StatefulWidget {
   const ChatsScreen({
@@ -110,13 +187,50 @@ class _ChatsScreenState extends State<ChatsScreen>
   // tap-only). So the full pull extent is just the personal travel.
   static const double _personalPullMax = 252;
   static const double _pullExtentMax = _personalPullMax;
+
+  // ── «Личные» на iPhone (04.12.2026, владелец: «мармеладный эффект,
+  // правильный отклик на свайп, айфоновское оттягивание») ─────────────────
+  // Плашка идёт за пальцем почти 1:1 (путь 120 вместо 252 — раньше палец
+  // проходил ~330 pt, а плашка росла на 88), отпускание — пружина островов
+  // со скоростью пальца, дальше открытой — резина iOS (плашка тянется и
+  // пружинит назад), в момент открытия — пульс капсулы.
+  static const double _kPersonalTravelIos = 120;
+
+  /// Сколько ещё тянется дальше открытой (резина), в единицах хода.
+  static const double _kPersonalStretchMax = 90;
+
+  /// Новая механика «Личных» действует здесь и сейчас. 04.12.2026: и на
+  /// Android («желейный» Android, [kAndroidJellyPersonal]) — пружина, бросок,
+  /// короткий ход и кадр только плашки вместо всего экрана.
+  static bool get _personalSpring =>
+      motionV2Active &&
+      (defaultTargetPlatform == TargetPlatform.iOS ||
+          (androidJellyActive && kAndroidJellyPersonal));
+
+  /// Полный ход открытия.
+  static double get _pullMax =>
+      _personalSpring ? _kPersonalTravelIos : _pullExtentMax;
+
+  /// Насколько плашка оттянута дальше открытой.
+  double get _personalStretch =>
+      math.max(0.0, _pullExtent - _pullMax);
+
+  /// Шаг пальца → ход: до открытой — как есть, дальше — резина iOS (чем
+  /// дальше, тем туже; дальше [_kPersonalStretchMax] не идёт).
+  double _rubberPull(double current, double delta) => personalRubberPull(
+    current,
+    delta,
+    max: _pullMax,
+    stretchMax: _kPersonalStretchMax,
+  );
   static const double _pullOpenDamping = 0.76;
   static const double _pullCloseDamping = 0.48;
   static const double _collapsedTopListGap = 14;
   static const double _expandedTopListGap = 6;
   // Top-bar matte islands (chat-header style).
-  static const double _kListIslandHeight = 48;
-  static const double _kListIslandRadius = 24;
+  // v2: 44 и капсула 22 — как у Telegram (frosted_header_island.dart).
+  static double get _kListIslandHeight => kTopIslandHeight;
+  static double get _kListIslandRadius => kTopIslandRadius;
   // Под две кнопки (поиск / «ещё»): «Сортировка» убрана 20.11.2026, и
   // островок стал уже, чтобы кнопки стояли ровно, без пустоты справа.
   static const double _kListActionsIslandWidth = 92;
@@ -125,7 +239,9 @@ class _ChatsScreenState extends State<ChatsScreen>
   // SharedPreferences). Fail-safe defaults: folder = 'all', sort = by time.
   static const String _kFolderPrefsKey = 'secretly_chats_folder_v1';
   // Pinned folder strip height: 40 segment + fromLTRB(14,2,14,6) padding.
-  static const double _kFolderStripHeight = 40 + 2 + 6;
+  // v2: 40 + 4 снизу — от шапки и до музыки/звонка по 4 pt (03.12.2026).
+  static double get _kFolderStripHeight =>
+      motionV2Active ? 40 + 4 : 40 + 2 + 6;
   static const String _kSortPrefsKey = 'secretly_chats_sort_v1';
   // _activeFolder is either 'all' or a custom folder id from
   // controller.customChatFolders. Anything else fails safe to 'all'.
@@ -170,6 +286,62 @@ class _ChatsScreenState extends State<ChatsScreen>
   /// прижат ради «Личных»).
   bool _listUserDragging = false;
   late final AnimationController _pullSnapController;
+
+  /// Пружина «Личных» на iPhone (значение — сам ход, без границ).
+  late final AnimationController _pullSpring;
+
+  /// Пульс плашки в момент открытия (смена значения запускает его).
+  int _personalPop = 0;
+
+  /// Пружина открытия ещё не дошла до открытой — ждёт пульса.
+  bool _personalPopArmed = false;
+
+  /// «Жидкость» (04.12.2026, выбор владельца): капля цвета стекает в значок
+  /// пружиной (0 — разлито по плашке, 1 — в значке; без границ — перелёт =
+  /// «плюх» значка).
+  late final AnimationController _personalDrop;
+
+  /// Капля уже упала в этом открытии. Сбрасывается ТОЛЬКО полным закрытием —
+  /// оттягивание и отскок пружины не перекрашивают плашку заново.
+  bool _personalDropLatched = false;
+
+  static const MotionSpring _kPersonalDropSpring = MotionSpring(0.5, 0.32);
+
+  /// iPhone: кадр плашки «Личных». Пока плашка едет, перестраивается только
+  /// она (раньше каждый кадр пересобирался весь экран чатов — отсюда рывки и
+  /// «застревания» на быстрых жестах). Экран — только когда плашка
+  /// появляется/исчезает или меняется блокировка списка.
+  final ValueNotifier<int> _pullFrame = ValueNotifier<int>(0);
+
+  /// Пружина доезжает «до пикселя», а не до тысячных (хвост в секунду держал
+  /// плашку в полусостоянии).
+  static final Tolerance _kPullTolerance = Tolerance(
+    distance: 0.35,
+    velocity: 6,
+  );
+
+  /// Скорость пальца в жесте списка. Нужна своя: после быстрого броска у
+  /// верха список запускает отскок, и конец прокрутки приходит уже без
+  /// скорости — плашка решала «по положению» и закрывалась на броске вниз.
+  VelocityTracker? _pullVelocity;
+
+  /// Изменить ход плашки: на iPhone — только кадр плашки, иначе setState.
+  void _pullChanged(VoidCallback change) {
+    if (!_personalSpring) {
+      setState(change);
+      return;
+    }
+    final wasShown = _personalRevealRaw > 0.001;
+    change();
+    if (wasShown != _personalRevealRaw > 0.001) {
+      setState(() {});
+    } else {
+      _pullFrame.value++;
+    }
+  }
+
+  bool get _pullSnapping =>
+      _pullSnapController.isAnimating || _pullSpring.isAnimating;
   late final AnimationController _personalCollapseController;
   // Where the in-flight pull snap is headed (null when idle). Lets the swipe
   // handler tell "snapping OPEN" from "snapping CLOSED" so a swipe-up during
@@ -194,7 +366,10 @@ class _ChatsScreenState extends State<ChatsScreen>
   // С первого кадра — последний известный список (23.11.2026): новый экран
   // не стоит пустым, пока идёт запрос к базе.
   late List<Conversation> _lastConvos = widget.controller.lastKnownConversations;
-  Map<String, int> _lastMissedByConvo = const <String, int>{};
+  // Пропущенные звонки — тоже последние известные, а не пусто на первом
+  // кадре нового экрана списка (04.12.2026: значки появлялись с задержкой).
+  static Map<String, int> _missedMemo = const <String, int>{};
+  Map<String, int> _lastMissedByConvo = _missedMemo;
   // Memoized conversations query — recomputed only when controller.changeVersion
   // changes (a real data change), NOT on every rebuild. Stops re-querying the DB
   // + re-entering the FutureBuilder loading state on every animation frame (e.g.
@@ -225,7 +400,7 @@ class _ChatsScreenState extends State<ChatsScreen>
   // gesture. The pull gesture maps straight into the Personal reveal.
   double get _searchRevealRaw => _searchRevealController.value.clamp(0.0, 1.0);
   double get _personalRevealRaw =>
-      (_pullExtent / _personalPullMax).clamp(0.0, 1.0);
+      (_pullExtent / _pullMax).clamp(0.0, 1.0);
   // Кривая уже задана в _toggleSearch; вторая поверх «смазывала» движение
   // (поиск открывался вяло и закрывался рывком). С движением Telegram —
   // одна кривая.
@@ -236,9 +411,17 @@ class _ChatsScreenState extends State<ChatsScreen>
       _selectionRevealController.value.clamp(0.0, 1.0);
   // easeOutBack overshoots slightly past 1.0 near the end → the "soap bubble"
   // pop on the island widths. Opacity callers clamp it to [0,1].
-  double get _selectionReveal =>
-      Curves.easeOutBack.transform(_selectionRevealRaw);
+  // Движение v2 (телефон): сам контроллер идёт пружиной стекла
+  // (`Springs.glassMorph`, перелёт ≈ 3 %) — значение уже «живое» и при
+  // быстром снятии выделения разворачивается с той же скоростью.
+  double get _selectionReveal => _selectionSpring
+      ? _selectionRevealController.value
+      : Curves.easeOutBack.transform(_selectionRevealRaw);
+
+  bool get _selectionSpring => motionV2Active;
   double get _personalReveal {
+    // iPhone: плашка растёт ровно за пальцем, без мёртвой зоны в конце.
+    if (_personalSpring) return _personalRevealRaw;
     final visualProgress = (_personalRevealRaw / 0.88).clamp(0.0, 1.0);
     return Curves.easeOutCubic.transform(visualProgress);
   }
@@ -248,6 +431,10 @@ class _ChatsScreenState extends State<ChatsScreen>
 
   bool get _selectionMode => _selected.isNotEmpty;
 
+  /// Движение v2: смена значка — `GlyphSwap`; иначе — значок как был.
+  Widget _swapIcon(Widget icon) =>
+      GlyphSwap.active ? GlyphSwap(child: icon) : icon;
+
   // Coalesced view of controller.changed — see _coalesceChanged().
   late final Stream<void> _coalescedChanged;
   StreamSubscription<void>? _coalescedChangedSub;
@@ -255,6 +442,18 @@ class _ChatsScreenState extends State<ChatsScreen>
   @override
   void initState() {
     super.initState();
+    // 29.11.2026: обои по умолчанию (картинку или маску живых) готовим, пока
+    // человек смотрит на список, а не в первом кадре чата — там мелькало.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      precacheChatWallpaper(context, widget.controller.defaultChatWallpaperId);
+    });
+    // Официальный чат «Secretly»: строка обновляется от его сообщений и
+    // «без звука», а не от общего потока изменений.
+    widget.controller.officialChat.notices.addListener(_onOfficialChanged);
+    widget.controller.officialChat.posts.addListener(_onOfficialChanged);
+    widget.controller.officialChat.hidden.addListener(_onOfficialChanged);
+    widget.controller.officialChat.muted.addListener(_onOfficialChanged);
     // Черновики чатов для строк («Черновик: …», макет 3b).
     if (kChatListRowV2) unawaited(ChatListDrafts.ensureLoaded());
     _coalescedChanged = _coalesceChanged(widget.controller.changed);
@@ -266,7 +465,7 @@ class _ChatsScreenState extends State<ChatsScreen>
           final animation = _pullSnapAnimation;
           if (animation == null || !mounted) return;
           setState(() {
-            _pullExtent = animation.value.clamp(0.0, _pullExtentMax);
+            _pullExtent = animation.value.clamp(0.0, _pullMax);
           });
           _updatePersonalRevealEffects();
         });
@@ -278,6 +477,28 @@ class _ChatsScreenState extends State<ChatsScreen>
           if (!mounted) return;
           setState(() {});
         });
+    _personalDrop = AnimationController.unbounded(vsync: this)
+      ..addListener(() {
+        if (!mounted) return;
+        _pullFrame.value++;
+      });
+    _pullSpring = AnimationController.unbounded(vsync: this)
+      ..addListener(() {
+        if (!mounted) return;
+        _pullChanged(() {
+          _pullExtent = _pullSpring.value.clamp(
+            0.0,
+            _pullMax + _kPersonalStretchMax,
+          );
+          if (_personalPopArmed && _pullExtent >= _pullMax - 0.5) {
+            // Плашка дошла до открытой — «мармеладный» пульс, как у
+            // островов при выделении.
+            _personalPopArmed = false;
+            _personalPop++;
+          }
+        });
+        _updatePersonalRevealEffects();
+      });
     _searchRevealController =
         AnimationController(
           vsync: this,
@@ -292,6 +513,11 @@ class _ChatsScreenState extends State<ChatsScreen>
         AnimationController(
           vsync: this,
           duration: const Duration(milliseconds: 340),
+          // Место для перелёта пружины (движение v2); прежний путь ходит
+          // только 0 → 1 и не замечает разницы.
+          lowerBound: -0.1,
+          upperBound: 1.1,
+          value: 0,
         )..addListener(() {
           if (!mounted) return;
           setState(() {});
@@ -434,7 +660,13 @@ class _ChatsScreenState extends State<ChatsScreen>
           ),
         // Музыка, звонок и звонок в комнате — одна «жидкая» пластина
         // (23.11.2026).
-        SharedAudioTopIslands(controller: controller, roomCall: roomCall),
+        SharedAudioTopIslands(
+          controller: controller,
+          roomCall: roomCall,
+          extraTopGap: controller.customChatFolders.isNotEmpty
+              ? sharedTopIslandsUnderFoldersGap
+              : 0,
+        ),
       ],
     );
   }
@@ -459,6 +691,274 @@ class _ChatsScreenState extends State<ChatsScreen>
       await prefs.setString(_kFolderPrefsKey, folder);
     } catch (_) {
       // Non-fatal: selection still applies for this session.
+    }
+  }
+
+  void _onOfficialChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Официальный чат «Secretly» — строкой среди чатов, только во вкладке
+  /// «Все» и в поиске по его имени. В `conversations` его нет — удалить,
+  /// заархивировать или перенести его некуда (решение владельца 27.11.2026).
+  /// Место — по времени, как у обычного чата; непрочитанное важное
+  /// (доставка, копия) — наверху, пока не прочитано и не «без звука».
+  List<Conversation> _withOfficialRow(
+    List<Conversation> list,
+    String queryLower,
+  ) {
+    if (_activeFolder != 'all') return list;
+    if (queryLower.isNotEmpty &&
+        !'secretly'.contains(queryLower) &&
+        !'секретли'.contains(queryLower)) {
+      return list;
+    }
+    final store = widget.controller.officialChat;
+    if (!store.isFor(widget.controller.profileId)) {
+      // Профиль сменился, а сверки ещё не было — сначала она, чужого не
+      // показываем ни кадра.
+      unawaited(store.refresh().catchError((_) {}));
+      return list;
+    }
+    final summary = store.summary;
+    if (summary.isEmpty) return list;
+    final muted = store.muted.value;
+    final row = Conversation(
+      convoId: kOfficialConvoId,
+      peerProfileId: null,
+      title: 'Secretly',
+      avatarPath: null,
+      lastEventAtMs: summary.lastAtMs,
+      pinnedAtMs: null,
+      muted: muted,
+      archivedAtMs: null,
+      autoDeleteSeconds: null,
+      emoji: null,
+      unreadCount: summary.unread,
+    );
+    bool before(Conversation other) {
+      if (_sortMode == _ChatsSortMode.unreadFirst) {
+        final ru = row.unreadCount > 0;
+        final ou = other.unreadCount > 0;
+        if (ru != ou) return ru;
+        return row.lastEventAtMs >= other.lastEventAtMs;
+      }
+      if (other.pinnedAtMs != null) return false;
+      return row.lastEventAtMs >= other.lastEventAtMs;
+    }
+
+    var at = list.length;
+    if (summary.importantUnread && !muted) {
+      at = 0;
+    } else {
+      for (var i = 0; i < list.length; i++) {
+        if (before(list[i])) {
+          at = i;
+          break;
+        }
+      }
+    }
+    return [...list.sublist(0, at), row, ...list.sublist(at)];
+  }
+
+  /// Строка «Secretly ✓» — та же раскладка, что у обычной строки (аватар 52,
+  /// имя, время, превью, счётчик). Ни выбора, ни удаления: долгое нажатие —
+  /// только «Без звука» и «Прочитано»; смахивание на iPhone — «Без звука».
+  Widget _buildOfficialTile(BuildContext context, Conversation c) {
+    final controller = widget.controller;
+    final store = controller.officialChat;
+    final colors = chatListColors(context);
+    final unreadHighlight = c.unreadCount > 0 && !c.muted;
+    void open() {
+      Navigator.of(context).push(
+        SecretlyPageRoute(
+          builder: (_) => OfficialChatScreen(controller: controller),
+        ),
+      );
+    }
+
+    final tile = InkWell(
+      key: ValueKey<String>('chat-tile-${c.convoId}'),
+      onLongPress: _selectionMode
+          ? null
+          : () {
+              Haptics.confirm();
+              unawaited(_showOfficialActions(context, c));
+            },
+      onTap: _selectionMode
+          ? null
+          : () {
+              Haptics.tap();
+              open();
+            },
+      child: ChatListRowFlash(
+        stamp: c.lastEventAtMs,
+        unread: c.unreadCount,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              const SizedBox(
+                width: 52,
+                height: 52,
+                child: OfficialChatAvatar(radius: 26),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: SizedBox(
+                  height: MediaQuery.textScalerOf(
+                    context,
+                  ).scale(52).clamp(52.0, 96.0),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 3),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: OfficialChatName(
+                                  style: kChatListRowV2
+                                      ? TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w600,
+                                          color: colors.name,
+                                        )
+                                      : const TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            if (kChatListRowV2)
+                              ChatListTime(
+                                ms: c.lastEventAtMs,
+                                highlight: unreadHighlight,
+                              )
+                            else
+                              _TimePill(ms: c.lastEventAtMs),
+                          ],
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 3),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                officialChatPreview(context, store.summary),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  color: unreadHighlight
+                                      ? colors.previewOn
+                                      : colors.previewOff,
+                                ),
+                              ),
+                            ),
+                            if (ListMotionController.enabled)
+                              _AnimatedUnreadBadge(
+                                count: c.unreadCount,
+                                muted: c.muted,
+                              )
+                            else if (c.unreadCount > 0) ...[
+                              const SizedBox(width: 6),
+                              kChatListRowV2
+                                  ? ChatListUnreadBadge(
+                                      count: c.unreadCount,
+                                      muted: c.muted,
+                                    )
+                                  : _UnreadBadge(count: c.unreadCount),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    // В режиме выбора строку не выбрать — она приглушена, как недоступная.
+    final row = _selectionMode ? Opacity(opacity: 0.45, child: tile) : tile;
+    if (!appleControlsEnabled || _selectionMode) return row;
+    return AppleSwipeActions(
+      key: ValueKey<String>('chat-swipe-${c.convoId}'),
+      leading: const <AppleSwipeAction>[],
+      trailing: [
+        AppleSwipeAction(
+          label: c.muted
+              ? context.l10n.chatSwipeUnmute
+              : context.l10n.chatSwipeMute,
+          icon: c.muted
+              ? CupertinoIcons.bell_fill
+              : CupertinoIcons.bell_slash_fill,
+          color: const Color(0xFF5856D6),
+          onPressed: () => unawaited(store.setMuted(!c.muted)),
+        ),
+      ],
+      child: row,
+    );
+  }
+
+  Future<void> _showOfficialActions(BuildContext context, Conversation c) async {
+    final store = widget.controller.officialChat;
+    final box = context.findRenderObject() as RenderBox?;
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final media = MediaQuery.of(context);
+    final position = (box != null && overlay != null && box.hasSize)
+        ? RelativeRect.fromRect(
+            box.localToGlobal(Offset.zero, ancestor: overlay) & box.size,
+            Offset.zero & overlay.size,
+          )
+        : RelativeRect.fromLTRB(
+            media.size.width / 2,
+            media.size.height / 2,
+            media.size.width / 2,
+            media.size.height / 2,
+          );
+    PopupMenuItem<String> item(String value, IconData icon, String label) =>
+        PopupMenuItem<String>(
+          value: value,
+          child: Row(
+            children: [
+              Icon(icon, size: 20),
+              const SizedBox(width: 12),
+              Expanded(child: Text(label)),
+            ],
+          ),
+        );
+    final picked = await showAppMenu<String>(
+      context: context,
+      position: position,
+      items: [
+        item(
+          'mute',
+          c.muted ? AppIcons.bell : AppIcons.bellOff,
+          c.muted
+              ? OfficialChatTexts.unmute(context)
+              : OfficialChatTexts.mute(context),
+        ),
+        if (c.unreadCount > 0)
+          item('read', AppIcons.check, OfficialChatTexts.markRead(context)),
+      ],
+    );
+    switch (picked) {
+      case 'mute':
+        await store.setMuted(!c.muted);
+      case 'read':
+        await store.markAllRead();
     }
   }
 
@@ -510,6 +1010,7 @@ class _ChatsScreenState extends State<ChatsScreen>
   }
 
   void _clearSearchState() {
+    _searchVersion++;
     _searchController.clear();
     _searchQuery = '';
     _messageMatchedConvoIds = const <String>{};
@@ -520,6 +1021,10 @@ class _ChatsScreenState extends State<ChatsScreen>
     if (_pullSnapController.isAnimating) {
       _pullSnapController.stop();
     }
+    if (_pullSpring.isAnimating) {
+      _pullSpring.stop();
+    }
+    _personalPopArmed = false;
     _pullSnapTarget = null;
   }
 
@@ -545,6 +1050,34 @@ class _ChatsScreenState extends State<ChatsScreen>
     final fullyClosed = _personalRevealRaw <= 0.001;
     final leftOpenState = _personalReveal < 0.985;
 
+    if (_personalSpring) {
+      // iPhone, «Жидкость»: капля падает один раз за открытие.
+      if (fullyOpen) {
+        if (!_personalWasFullyOpen) {
+          _personalWasFullyOpen = true;
+          unawaited(widget.controller.triggerUiHaptic());
+        }
+        if (!_personalDropLatched) {
+          FrameStats.mark('personal.open');
+          _personalDropLatched = true;
+          _personalDrop.value = 0;
+          _personalDrop.animateWith(
+            SpringSimulation(_kPersonalDropSpring.description, 0, 1, 0),
+          );
+        }
+        return;
+      }
+      if (fullyClosed) {
+        if (_personalWasFullyOpen) {
+          FrameStats.mark('personal.closed');
+          _personalWasFullyOpen = false;
+          unawaited(widget.controller.triggerUiHaptic());
+        }
+        _resetPersonalDrop();
+      }
+      return;
+    }
+
     if (fullyOpen) {
       if (!_personalWasFullyOpen) {
         _personalWasFullyOpen = true;
@@ -568,16 +1101,27 @@ class _ChatsScreenState extends State<ChatsScreen>
     }
   }
 
+  void _resetPersonalDrop() {
+    _personalDropLatched = false;
+    if (_personalDrop.isAnimating) _personalDrop.stop();
+    _personalDrop.value = 0;
+  }
+
   void _resetPersonalRevealFeedback() {
     _personalWasFullyOpen = false;
+    _resetPersonalDrop();
     _resetPersonalCollapse();
   }
 
-  void _animatePullToExtent(double target) {
-    final clamped = target.clamp(0.0, _pullExtentMax);
+  void _animatePullToExtent(double target, {double velocity = 0}) {
+    final clamped = target.clamp(0.0, _pullMax).toDouble();
     // Lock the list only when fully open AT REST (so the swipe-up close is
     // handled by the dedicated drag handler, not eaten by list scrolling).
-    final willLock = clamped >= (_pullExtentMax - 0.001);
+    final willLock = clamped >= (_pullMax - 0.001);
+    if (_personalSpring) {
+      _springPullTo(clamped, velocity: velocity, willLock: willLock);
+      return;
+    }
     if ((_pullExtent - clamped).abs() < 0.001) {
       setState(() {
         _pullExtent = clamped;
@@ -588,7 +1132,7 @@ class _ChatsScreenState extends State<ChatsScreen>
     }
 
     _stopPullSnap();
-    final opensPersonalFully = clamped >= (_pullExtentMax - 0.001);
+    final opensPersonalFully = clamped >= (_pullMax - 0.001);
     _pullSnapController.duration = Duration(
       milliseconds: clamped < _pullExtent
           ? 340
@@ -613,6 +1157,72 @@ class _ChatsScreenState extends State<ChatsScreen>
         setState(() => _personalOpenLocked = willLock);
         _updatePersonalRevealEffects();
       });
+  }
+
+  /// iPhone: ход «Личных» доезжает пружиной со скоростью пальца
+  /// ([velocity] — в единицах хода в секунду). Открытие — пружина островов
+  /// (отскок 0,39: плашка перелетает в резину и оседает), закрытие — без
+  /// отскока.
+  void _springPullTo(
+    double target, {
+    required double velocity,
+    required bool willLock,
+  }) {
+    _stopPullSnap();
+    final opening = target > 0.5;
+    // Из резины назад — без отскока: плашка не проваливается ниже открытой.
+    final fromStretch = opening && _pullExtent > target;
+    final spring = opening && !fromStretch
+        ? Springs.island
+        : Springs.glassMaterialize;
+    _personalPopArmed = opening && _pullExtent < _pullMax - 0.5;
+    _pullSnapTarget = target;
+    // Открывается — список сразу отдаёт жесты плашке: палец ловит её посреди
+    // пружины, а не попадает в прокрутку, пока пружина дотухает.
+    final lock = opening ? willLock : false;
+    if (lock != _personalOpenLocked) {
+      setState(() => _personalOpenLocked = lock);
+    }
+    _pullSpring.value = _pullExtent;
+    _pullSpring
+        .animateWith(
+          SpringSimulation(
+            spring.description,
+            _pullExtent,
+            target,
+            velocity,
+            tolerance: _kPullTolerance,
+          ),
+        )
+        .whenCompleteOrCancel(() {
+          if (!mounted || _pullSpring.isAnimating) return;
+          _pullSnapTarget = null;
+          if (_personalOpenLocked != willLock) {
+            setState(() => _personalOpenLocked = willLock);
+          }
+          _pullChanged(() => _pullExtent = target);
+          _updatePersonalRevealEffects();
+        });
+  }
+
+  /// iPhone: куда доехать «Личным», когда палец отпустил ([fingerVelocity]
+  /// — пикселей в секунду, вниз — плюс). Бросок решает раньше положения.
+  void _releasePersonal(double fingerVelocity, {required double damping}) {
+    final open = personalReleaseOpens(_pullExtent / _pullMax, fingerVelocity);
+    FrameStats.mark(
+      'personal.release v=${fingerVelocity.round()} '
+      'r=${(_pullExtent / _pullMax).toStringAsFixed(2)} open=$open',
+    );
+    _animatePullToExtent(
+      open ? _pullMax : 0,
+      velocity: personalReleaseVelocity(
+        _pullExtent,
+        fingerVelocity,
+        max: _pullMax,
+        stretchMax: _kPersonalStretchMax,
+        damping: damping,
+      ),
+    );
   }
 
   void _toggleSelected(String convoId) {
@@ -660,6 +1270,16 @@ class _ChatsScreenState extends State<ChatsScreen>
   // Animate the island bubble morph to match the current selection state.
   // The controller stays linear; _selectionReveal applies the easeOutBack pop.
   void _syncSelectionReveal() {
+    if (_selectionSpring) {
+      final c = _selectionRevealController;
+      final target = _selectionMode ? 1.0 : 0.0;
+      if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
+        c.value = target;
+        return;
+      }
+      c.springTo(target, Springs.island);
+      return;
+    }
     _selectionRevealController.animateTo(
       _selectionMode ? 1.0 : 0.0,
       duration: Duration(milliseconds: _selectionMode ? 360 : 260),
@@ -749,7 +1369,21 @@ class _ChatsScreenState extends State<ChatsScreen>
 
     if (notification is ScrollStartNotification) {
       // Single-stage pull straight into the Personal reveal.
-      _dragOpenCap = _pullExtentMax;
+      _dragOpenCap = _pullMax;
+      if (_personalSpring) {
+        _pullVelocity = VelocityTracker.withKind(PointerDeviceKind.touch);
+      }
+    }
+    if (_personalSpring) {
+      final dd = notification is ScrollUpdateNotification
+          ? notification.dragDetails
+          : notification is OverscrollNotification
+          ? notification.dragDetails
+          : null;
+      final ts = dd?.sourceTimeStamp;
+      if (dd != null && ts != null) {
+        _pullVelocity?.addPosition(ts, dd.globalPosition);
+      }
     }
 
     if (notification is ScrollEndNotification) {
@@ -774,12 +1408,14 @@ class _ChatsScreenState extends State<ChatsScreen>
       final pull = notification is OverscrollNotification
           ? -notification.overscroll
           : -((notification as ScrollUpdateNotification).scrollDelta ?? 0);
-      setState(() {
+      _pullChanged(() {
         _isClosingPull = false;
-        _pullExtent = (_pullExtent + (pull * _pullOpenDamping)).clamp(
-          0.0,
-          _dragOpenCap,
-        );
+        _pullExtent = _personalSpring
+            ? _rubberPull(_pullExtent, pull * _pullOpenDamping)
+            : (_pullExtent + (pull * _pullOpenDamping)).clamp(
+                0.0,
+                _dragOpenCap,
+              );
       });
       _updatePersonalRevealEffects();
       return false;
@@ -826,7 +1462,7 @@ class _ChatsScreenState extends State<ChatsScreen>
       // (the old damped finger-close barely moved the pull during a quick
       // flick, and the release band then snapped it back open — the reported
       // "нельзя закрыть, пока анимация не доиграет").
-      if (_pullSnapController.isAnimating) {
+      if (_pullSnapping) {
         final target = _pullSnapTarget;
         if (target != null && target <= 0.001) {
           // Already reversing — let it play; swallow the scroll so the list
@@ -849,12 +1485,12 @@ class _ChatsScreenState extends State<ChatsScreen>
       final delta = notification is OverscrollNotification
           ? notification.overscroll
           : (notification as ScrollUpdateNotification).scrollDelta ?? 0;
-      setState(() {
+      _pullChanged(() {
         _isClosingPull = true;
         _lockListScrollUntilDragEnd = true;
         _pullExtent = (_pullExtent - (delta * _pullCloseDamping)).clamp(
           0.0,
-          _pullExtentMax,
+          _pullMax,
         );
       });
       if (_listScrollController.hasClients &&
@@ -869,22 +1505,32 @@ class _ChatsScreenState extends State<ChatsScreen>
       // A snap started by an interrupt (or the release below) is already in
       // control — don't let the release band re-decide, it used to re-open a
       // reveal the user had explicitly dismissed mid-animation.
-      if (_pullSnapController.isAnimating) return false;
+      if (_pullSnapping) return false;
+      if (_personalSpring) {
+        _releasePersonal(
+          notification.dragDetails?.velocity.pixelsPerSecond.dy ??
+              _pullVelocity?.getVelocity().pixelsPerSecond.dy ??
+              0,
+          damping: _isClosingPull ? _pullCloseDamping : _pullOpenDamping,
+        );
+        _pullVelocity = null;
+        return false;
+      }
       // Personal-only snap.
       if (_isClosingPull) {
         // Closing intent: any meaningful upward swipe should dismiss. With many
         // chats the close travels via the (damped) list scroll, so the pull
         // decreases slowly — keep the "stay open" band narrow (only if the user
         // barely moved) so closing works regardless of chat count.
-        if (_pullExtent > (_personalPullMax * 0.82)) {
-          _animatePullToExtent(_pullExtentMax);
+        if (_pullExtent > (_pullMax * 0.82)) {
+          _animatePullToExtent(_pullMax);
         } else {
           _animatePullToExtent(0);
         }
-      } else if (_pullExtent < (_personalPullMax * 0.35)) {
+      } else if (_pullExtent < (_pullMax * 0.35)) {
         _animatePullToExtent(0);
       } else {
-        _animatePullToExtent(_pullExtentMax);
+        _animatePullToExtent(_pullMax);
       }
       return false;
     }
@@ -1213,8 +1859,109 @@ class _ChatsScreenState extends State<ChatsScreen>
     setState(() {});
   }
 
-  /// Long-press a custom-folder chip → small frosted menu: rename / delete.
-  Future<void> _openFolderChipMenu(ChatFolder folder) async {
+  /// «В папку» при выделении (04.12.2026): есть папки — выбрать папку или
+  /// новую; нет — сразу новая, как раньше.
+  Future<void> _moveSelectionToFolder() async {
+    final folders = widget.controller.customChatFolders;
+    if (folders.isEmpty) {
+      await _createFolderFromSelection();
+      return;
+    }
+    final picked = await showFrostedPopup<String>(
+      context: context,
+      builder: (popupContext) => SafeArea(
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => Navigator.of(popupContext).pop(),
+              ),
+            ),
+            Center(
+              child: FrostedPopupContainer(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 200, maxWidth: 260),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _GlassMenuAction(
+                          icon: AdaptiveIcons.create_new_folder_outlined,
+                          title: wave1Text(
+                            context,
+                            ru: 'Новая папка',
+                            en: 'New folder',
+                            uk: 'Нова папка',
+                            es: 'Nueva carpeta',
+                            pt: 'Nova pasta',
+                            ptBr: 'Nova pasta',
+                            fr: 'Nouveau dossier',
+                            de: 'Neuer Ordner',
+                          ),
+                          onTap: () => Navigator.of(popupContext).pop(''),
+                        ),
+                        for (final f in folders)
+                          _GlassMenuAction(
+                            icon: AdaptiveIcons.folder_rounded,
+                            title: (f.emoji != null && f.emoji!.trim().isNotEmpty)
+                                ? '${f.emoji!.trim()} ${f.name}'
+                                : f.name,
+                            onTap: () => Navigator.of(popupContext).pop(f.id),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || picked == null) return;
+    if (picked.isEmpty) {
+      await _createFolderFromSelection();
+      return;
+    }
+    final folder = folders.where((f) => f.id == picked).firstOrNull;
+    if (folder == null) return;
+    try {
+      final members = await widget.controller.folderMemberConvoIds(folder.id);
+      await widget.controller.updateChatFolder(
+        id: folder.id,
+        name: folder.name,
+        emoji: folder.emoji,
+        convoIds: {...members, ..._selected}.toList(growable: false),
+      );
+    } catch (_) {
+      // Fail-safe.
+    }
+    if (!mounted) return;
+    _clearSelection();
+    setState(() {});
+  }
+
+  /// 04.12.2026 (владелец: «при зажатии на островок папок добавь функцию
+  /// добавить новую папку»): пустая папка по имени; чаты в неё — выбором
+  /// («В папку»). Новая папка сразу открывается.
+  Future<void> _createEmptyFolder() async {
+    final name = await _promptFolderName();
+    if (!mounted || name == null) return;
+    String id = '';
+    try {
+      id = await widget.controller.createChatFolder(name: name, convoIds: const []);
+    } catch (_) {
+      // Fail-safe: folders are a convenience; never crash the chats screen.
+    }
+    if (!mounted) return;
+    setState(() {});
+    if (id.isNotEmpty) unawaited(_setActiveFolder(id));
+  }
+
+  /// Long-press a folder chip → small frosted menu: new folder, and for a
+  /// custom folder also rename / delete. [folder] is null for «Все».
+  Future<void> _openFolderChipMenu(ChatFolder? folder) async {
     final action = await showFrostedPopup<String>(
       context: context,
       builder: (popupContext) {
@@ -1237,6 +1984,22 @@ class _ChatsScreenState extends State<ChatsScreen>
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        _GlassMenuAction(
+                          icon: AdaptiveIcons.create_new_folder_outlined,
+                          title: wave1Text(
+                            context,
+                            ru: 'Новая папка',
+                            en: 'New folder',
+                            uk: 'Нова папка',
+                            es: 'Nueva carpeta',
+                            pt: 'Nova pasta',
+                            ptBr: 'Nova pasta',
+                            fr: 'Nouveau dossier',
+                            de: 'Neuer Ordner',
+                          ),
+                          onTap: () => Navigator.of(popupContext).pop('new'),
+                        ),
+                        if (folder != null) ...[
                         _GlassMenuAction(
                           icon: AdaptiveIcons.edit_outlined,
                           title: wave1Text(
@@ -1269,6 +2032,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                           onTap: () =>
                               Navigator.of(popupContext).pop('delete'),
                         ),
+                        ],
                       ],
                     ),
                   ),
@@ -1280,6 +2044,11 @@ class _ChatsScreenState extends State<ChatsScreen>
       },
     );
     if (!mounted || action == null) return;
+    if (action == 'new') {
+      await _createEmptyFolder();
+      return;
+    }
+    if (folder == null) return;
     if (action == 'rename') {
       final name = await _promptFolderName(
         initial: folder.name,
@@ -1362,6 +2131,59 @@ class _ChatsScreenState extends State<ChatsScreen>
     }
   }
 
+  /// Верхний остров шапки (04.12.2026). На главной с островами острова
+  /// перетекают в такие же острова чата и профиля собеседника
+  /// ([IslandHero]: `top.leading` — название, `top.trailing` — «+»/Контакты).
+  /// Метки — только у открытого раздела «Чаты»: Комнаты и слои вкладок живут
+  /// рядом, и спрятанная шапка не должна взлетать.
+  /// Э1 (kPerfIslandGroups): три острова шапки главной — фигуры одного
+  /// слоя стекла, а не три своих слоя: одно чтение фона на размытие и одно на
+  /// стекло вместо шести. Слой над лентой (шапка рисуется поверх списка), как
+  /// у закреплённой колонки; слияние фигур выключено — острова не слипаются.
+  ///
+  /// Только в покое ([idle]: поиск закрыт, выбора нет). Средний остров при
+  /// поиске гаснет через `Opacity`, а стекло общего слоя рисует сам слой и
+  /// не погасло бы — поэтому на это время острова снова каждый своим слоем.
+  /// Форма дерева не меняется (пустой общий слой рисует только детей).
+  Widget _homeHeaderGlass(
+    BuildContext context,
+    Widget row, {
+    required bool idle,
+  }) {
+    return secretlyGlassRow(context, grouped: idle, child: row);
+  }
+
+  Widget _homeHeaderIsland({
+    required HomeShellScope? home,
+    required String tag,
+    required EdgeInsetsGeometry padding,
+    required Widget flight,
+    required Widget child,
+  }) {
+    Widget plate(Widget content) => CapsulePulse(
+      trigger: _selectionMode,
+      child: FrostedHeaderIsland(
+        radius: _kListIslandRadius,
+        height: _kListIslandHeight,
+        padding: padding,
+        child: content,
+      ),
+    );
+    if (home == null) return plate(child);
+    // Перетекают в острова чата, профиля собеседника и своего профиля
+    // (свой профиль — слой вкладки). Только у открытого раздела «Чаты».
+    return IslandHero(
+      tag: tag,
+      radius: _kListIslandRadius,
+      padding: padding,
+      plate: plate,
+      flight: flight,
+      tab: HomeTab.chats,
+      enabled: home.tab == HomeTab.chats,
+      child: child,
+    );
+  }
+
   List<HomePlusAction> _homePlusActions(HomeShellScope home) {
     final l10n = context.l10n;
     return [
@@ -1382,11 +2204,34 @@ class _ChatsScreenState extends State<ChatsScreen>
           home.select(HomeTab.contacts);
         },
       ),
+      // 28.11.2026: свой QR и сканер чужого — экран «Мой Secretly ID».
+      HomePlusAction(
+        label: wave1Text(
+          context,
+          ru: 'Добавить по QR',
+          en: 'Add via QR',
+          uk: 'Додати за QR',
+          es: 'Añadir por QR',
+          pt: 'Adicionar por QR',
+          fr: 'Ajouter par QR',
+          de: 'Per QR hinzufügen',
+        ),
+        icon: AppIcons.qrCode,
+        onTap: () => Navigator.of(context).push(
+          SecretlyPageRoute(
+            builder: (_) => MySecretlyIdScreen(controller: widget.controller),
+          ),
+        ),
+      ),
     ];
   }
 
   void _scheduleMessageSearch() {
     _searchDebounce?.cancel();
+    // Аудит 27.11.2026, п. 20–21: любое изменение строки отменяет идущий
+    // поиск (раньше очистка не меняла номер, и старый поиск мог вернуть
+    // совпадения уже стёртого запроса).
+    _searchVersion++;
     final query = _searchQuery.trim();
     if (query.isEmpty) {
       setState(() {
@@ -1408,24 +2253,34 @@ class _ChatsScreenState extends State<ChatsScreen>
       });
     }
 
+    bool stale() => !mounted || token != _searchVersion;
     final queryLower = query.toLowerCase();
-    final convos = await widget.controller.listConversations();
     final ids = <String>{};
-    for (final convo in convos) {
-      if (_matchesConversation(convo, queryLower)) {
-        ids.add(convo.convoId);
-        continue;
+    try {
+      final convos = await widget.controller.listConversations();
+      for (final convo in convos) {
+        if (stale()) return;
+        if (_matchesConversation(convo, queryLower)) {
+          ids.add(convo.convoId);
+          continue;
+        }
+        // Аудит п. 20: до 2 000 строк чата (было 200), стоп на первом
+        // совпадении и на новом запросе.
+        final hit = await widget.controller.searchChatFirstMatch(
+          convoId: convo.convoId,
+          query: query,
+          scanLimit: 2000,
+          isCancelled: stale,
+        );
+        if (hit != null) {
+          ids.add(convo.convoId);
+        }
       }
-      final hit = await widget.controller.searchChatFirstMatch(
-        convoId: convo.convoId,
-        query: query,
-      );
-      if (hit != null) {
-        ids.add(convo.convoId);
-      }
+    } catch (_) {
+      // Ошибка базы — показываем найденное до неё, а не вечный индикатор.
     }
 
-    if (!mounted || token != _searchVersion) return;
+    if (stale()) return;
     setState(() {
       _messageMatchedConvoIds = ids;
       _searchingMessages = false;
@@ -1434,10 +2289,17 @@ class _ChatsScreenState extends State<ChatsScreen>
 
   @override
   void dispose() {
+    widget.controller.officialChat.notices.removeListener(_onOfficialChanged);
+    widget.controller.officialChat.posts.removeListener(_onOfficialChanged);
+    widget.controller.officialChat.hidden.removeListener(_onOfficialChanged);
+    widget.controller.officialChat.muted.removeListener(_onOfficialChanged);
     unawaited(_coalescedChangedSub?.cancel());
     _stopPullSnap();
     _pullSnapController.dispose();
     _personalCollapseController.dispose();
+    _pullSpring.dispose();
+    _personalDrop.dispose();
+    _pullFrame.dispose();
     _searchRevealController.dispose();
     _selectionRevealController.dispose();
     _listScrollController.dispose();
@@ -1519,6 +2381,7 @@ class _ChatsScreenState extends State<ChatsScreen>
             if (snapshot.hasData) {
               _lastConvos = snapshot.data!.$1;
               _lastMissedByConvo = snapshot.data!.$2;
+              _missedMemo = _lastMissedByConvo;
               _convosEverLoaded = true;
             }
             final convos = snapshot.data?.$1 ?? _lastConvos;
@@ -1544,7 +2407,10 @@ class _ChatsScreenState extends State<ChatsScreen>
                 .toList(growable: false);
             // PART 1 (custom-folder filter) + PART 2 (smart sort) — additive,
             // pure.
-            final active = _applyFolderAndSort(baseActive);
+            final active = _withOfficialRow(
+              _applyFolderAndSort(baseActive),
+              queryLower,
+            );
             // М3: порядок строк — для анимации вставки и перестановки.
             _listMotion.update([for (final c in active) c.convoId]);
 
@@ -1678,21 +2544,42 @@ class _ChatsScreenState extends State<ChatsScreen>
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    // 04.12.2026 (владелец: «поменяй иконки счётчика и
+                    // крестика со всеми анимациями»): v2 — крестик рождается
+                    // из «+» пружиной «Мармелада», число катится.
                     PressFeedback(child: IconButton(
                       tooltip: l10n.cancelSelection,
-                      icon: const Icon(AdaptiveIcons.close),
+                      icon: motionV2Active
+                          ? MarmaladeIcon(
+                              MarmaladeKind.plus,
+                              size: 26,
+                              color: appleLabelColorOr(context, cs.onSurface),
+                              open: true,
+                              animateIn: true,
+                              strokeScale: 1.1,
+                            )
+                          : const Icon(AdaptiveIcons.close),
                       onPressed: _clearSelection,
                     )),
                     Padding(
                       padding: const EdgeInsets.only(right: 10, left: 2),
-                      child: Text(
-                        '${_selected.length}',
-                        style: TextStyle(
-                          color: cs.onSurface,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 17,
-                        ),
-                      ),
+                      child: motionV2Active
+                          ? RollingText(
+                              '${_selected.length}',
+                              style: TextStyle(
+                                color: cs.onSurface,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 17,
+                              ),
+                            )
+                          : Text(
+                              '${_selected.length}',
+                              style: TextStyle(
+                                color: cs.onSurface,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 17,
+                              ),
+                            ),
                     ),
                   ],
                 ),
@@ -1748,10 +2635,14 @@ class _ChatsScreenState extends State<ChatsScreen>
                   )),
                   PressFeedback(child: IconButton(
                     tooltip: shouldArchive ? l10n.archive : l10n.unarchive,
-                    icon: Icon(
-                      shouldArchive
-                          ? AdaptiveIcons.archive_outlined
-                          : AdaptiveIcons.unarchive_outlined,
+                    // v2: значок «перетекает» (сжатие, размытие, пружина).
+                    icon: _swapIcon(
+                      Icon(
+                        shouldArchive
+                            ? AdaptiveIcons.archive_outlined
+                            : AdaptiveIcons.unarchive_outlined,
+                        key: ValueKey<bool>(shouldArchive),
+                      ),
                     ),
                     onPressed: selectedConvos.isEmpty
                         ? null
@@ -1817,16 +2708,20 @@ class _ChatsScreenState extends State<ChatsScreen>
                     icon: const Icon(AdaptiveIcons.create_new_folder_outlined),
                     onPressed: selectedConvos.isEmpty
                         ? null
-                        : _createFolderFromSelection,
+                        : _moveSelectionToFolder,
                   )),
                   PressFeedback(child: IconButton(
                     tooltip: shouldMute
                         ? l10n.muteNotifications
                         : l10n.unmuteNotifications,
-                    icon: Icon(
-                      shouldMute
-                          ? AdaptiveIcons.notifications_off_outlined
-                          : AdaptiveIcons.notifications_outlined,
+                    // v2: значок «перетекает» (сжатие, размытие, пружина).
+                    icon: _swapIcon(
+                      Icon(
+                        shouldMute
+                            ? AdaptiveIcons.notifications_off_outlined
+                            : AdaptiveIcons.notifications_outlined,
+                        key: ValueKey<bool>(shouldMute),
+                      ),
                     ),
                     onPressed: selectedConvos.isEmpty
                         ? null
@@ -1852,10 +2747,14 @@ class _ChatsScreenState extends State<ChatsScreen>
                             ru: 'Убрать из личных',
                             en: 'Remove from personal',
                           ),
-                    icon: Icon(
-                      shouldPersonal
-                          ? AdaptiveIcons.person_add_outlined
-                          : AdaptiveIcons.person_remove_outlined,
+                    // v2: значок «перетекает» (сжатие, размытие, пружина).
+                    icon: _swapIcon(
+                      Icon(
+                        shouldPersonal
+                            ? AdaptiveIcons.person_add_outlined
+                            : AdaptiveIcons.person_remove_outlined,
+                        key: ValueKey<bool>(shouldPersonal),
+                      ),
                     ),
                     onPressed: selectedDirect.isEmpty
                         ? null
@@ -1941,7 +2840,8 @@ class _ChatsScreenState extends State<ChatsScreen>
                 flexibleSpace: SafeArea(
                   bottom: false,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+                    // v2: островок ниже на полразницы — центр на месте.
+                    padding: EdgeInsets.fromLTRB(8, 4 + kTopIslandInset, 8, 0),
                     child: SizedBox(
                       height: _kListIslandHeight,
                       child: AnimatedBuilder(
@@ -1964,11 +2864,20 @@ class _ChatsScreenState extends State<ChatsScreen>
                               // слева (≈92). При 300 на 393 pt число
                               // обрезалось, на SE и 360 dp — и сам ✕.
                               final selRightW = math.min(300.0, total - 92);
+                              // Ширина берёт пружину без обрезки — капсула
+                              // чуть «перелетает» и оседает (движение v2), но
+                              // никогда не наезжает на «✕ + число».
                               final rightW = lerpDouble(
                                 normalRightW,
                                 selRightW,
-                                selO,
-                              )!.clamp(0.0, total);
+                                _selectionSpring ? _selectionReveal : selO,
+                              )!.clamp(
+                                0.0,
+                                math.min(
+                                  total,
+                                  math.max(normalRightW, total - 92),
+                                ),
+                              ).toDouble();
                               // Острова v3: левый островок — по размеру
                                               // названия, правый прижат вправо.
                               final compactLeft = home != null;
@@ -1988,19 +2897,32 @@ class _ChatsScreenState extends State<ChatsScreen>
                                 clipBehavior: Clip.hardEdge,
                                 child: child,
                               );
-                              final leftIsland = FrostedHeaderIsland(
-                                      radius: _kListIslandRadius,
-                                      height: _kListIslandHeight,
+                              final leftIsland = _homeHeaderIsland(
+                                      home: home,
+                                      tag: 'top.leading',
+                                      // v2: поля как у Комнат — шапки
+                                      // ряда совпадают до точки.
                                       padding: EdgeInsets.only(
                                         left: compactLeft ? 10 : 14,
-                                        right: compactLeft ? 12 : 14,
+                                        right: compactLeft
+                                            ? (motionV2Active ? 10 : 12)
+                                            : 14,
+                                      ),
+                                      flight: Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: selO > 0.5
+                                            ? selCountContent
+                                            : logoContent,
                                       ),
                                       child: Stack(
                                         alignment: Alignment.centerLeft,
                                         children: [
-                                          Opacity(
-                                            opacity: ((1 - s) * (1 - selO))
-                                                .clamp(0.0, 1.0),
+                                          // v2: уходит в 0,2 с размытием, как
+                                          // пары в капсуле Telegram.
+                                          GlassMatch(
+                                            progress: 1 - _selectionReveal,
+                                            opacity: 1 - s,
+                                            alignment: Alignment.centerLeft,
                                             child: IgnorePointer(
                                               ignoring: selO > 0.5,
                                               // Обычное состояние: надпись
@@ -2017,8 +2939,9 @@ class _ChatsScreenState extends State<ChatsScreen>
                                                   : Center(child: logoContent),
                                             ),
                                           ),
-                                          Opacity(
-                                            opacity: selO,
+                                          GlassMatch(
+                                            progress: _selectionReveal,
+                                            alignment: Alignment.centerLeft,
                                             child: IgnorePointer(
                                               ignoring: selO < 0.5,
                                               child: compactLeft
@@ -2031,7 +2954,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                                     );
                               final centerFade = ((1 - s) * (1 - selO))
                                   .clamp(0.0, 1.0);
-                              return Row(
+                              return _homeHeaderGlass(context, idle: s <= 0.0001 && selO <= 0.0001, Row(
                                 children: [
                                   if (compactLeft)
                                     // Левый островок — по содержимому, но не
@@ -2058,18 +2981,49 @@ class _ChatsScreenState extends State<ChatsScreen>
                                                     ),
                                                 child: HomeSectionIsland(
                                                   title: l10n.tabChats,
-                                                  island: (child) =>
-                                                      FrostedHeaderIsland(
-                                                        radius:
-                                                            _kListIslandRadius,
-                                                        height:
-                                                            _kListIslandHeight,
-                                                        padding:
-                                                            const EdgeInsets.symmetric(
-                                                              horizontal: 12,
-                                                            ),
-                                                        child: child,
+                                                  rowTitles: motionV2Active
+                                                      ? home.rowTitles
+                                                      : null,
+                                                  // Перетекает в средний
+                                                  // остров чата (имя и фото).
+                                                  island: (child) => IslandHero(
+                                                    tag: 'top.center',
+                                                    radius: _kListIslandRadius,
+                                                    padding:
+                                                        const EdgeInsets.symmetric(
+                                                          horizontal: 12,
+                                                        ),
+                                                    tab: HomeTab.chats,
+                                                    enabled: home.tab ==
+                                                        HomeTab.chats,
+                                                    flight: Center(
+                                                      child: Text(
+                                                        l10n.tabChats,
+                                                        maxLines: 1,
+                                                        softWrap: false,
+                                                        style: TextStyle(
+                                                          fontSize: 16,
+                                                          fontWeight:
+                                                              FontWeight.w700,
+                                                          letterSpacing: -0.2,
+                                                          color: cs.onSurface,
+                                                        ),
                                                       ),
+                                                    ),
+                                                    plate: (c) =>
+                                                        FrostedHeaderIsland(
+                                                          radius:
+                                                              _kListIslandRadius,
+                                                          height:
+                                                              _kListIslandHeight,
+                                                          padding:
+                                                              const EdgeInsets.symmetric(
+                                                                horizontal: 12,
+                                                              ),
+                                                          child: c,
+                                                        ),
+                                                    child: child,
+                                                  ),
                                                 ),
                                               ),
                                             ),
@@ -2079,18 +3033,29 @@ class _ChatsScreenState extends State<ChatsScreen>
                                   SizedBox(
                                     width: rightW,
                                     height: _kListIslandHeight,
-                                    child: FrostedHeaderIsland(
-                                      radius: _kListIslandRadius,
-                                      height: _kListIslandHeight,
+                                    child: _homeHeaderIsland(
+                                      home: home,
+                                      tag: 'top.trailing',
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 2,
                                       ),
+                                      // Поле поиска и действия выделения в
+                                      // полёт не берём: чат из них не
+                                      // открывается, а поле нельзя рисовать
+                                      // дважды (фокус).
+                                      flight: s > 0.5 || selO > 0.5
+                                          ? const SizedBox.shrink()
+                                          : Align(
+                                              alignment: Alignment.centerRight,
+                                              child: compactRightContent,
+                                            ),
                                       child: Stack(
                                         alignment: Alignment.centerRight,
                                         children: [
-                                          Opacity(
-                                            opacity: ((1 - s) * (1 - selO))
-                                                .clamp(0.0, 1.0),
+                                          GlassMatch(
+                                            progress: 1 - _selectionReveal,
+                                            opacity: 1 - s,
+                                            alignment: Alignment.centerRight,
                                             child: IgnorePointer(
                                               ignoring: s > 0.5 || selO > 0.5,
                                               child: compactRightContent,
@@ -2106,8 +3071,9 @@ class _ChatsScreenState extends State<ChatsScreen>
                                               child: searchFieldContent,
                                             ),
                                           ),
-                                          Opacity(
-                                            opacity: selO,
+                                          GlassMatch(
+                                            progress: _selectionReveal,
+                                            alignment: Alignment.centerRight,
                                             child: IgnorePointer(
                                               ignoring: selO < 0.5,
                                               // Пока остров растёт — действия
@@ -2140,7 +3106,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                                     ),
                                   ),
                                 ],
-                              );
+                              ));
                             },
                           );
                         },
@@ -2155,7 +3121,10 @@ class _ChatsScreenState extends State<ChatsScreen>
             final bottomInset = media.padding.bottom;
             // Search now expands inside the toolbar island (no bottom field),
             // so the app-bar inset is constant.
-            final appBarInset = media.padding.top + kToolbarHeight;
+            // v2: островок шапки ниже на 4 — строка папок, музыка и звонок
+            // поднимаются на 2 (зазор под шапкой прежний, 4 pt).
+            final appBarInset =
+                media.padding.top + kToolbarHeight - kTopIslandInset;
             final listTopGap = lerpDouble(
               _collapsedTopListGap,
               _expandedTopListGap,
@@ -2226,12 +3195,15 @@ class _ChatsScreenState extends State<ChatsScreen>
                 SharedAudioTopIslandsReserve(
                   controller: controller,
                   roomCallVisible: roomCall != null,
+                  extraTopGap: controller.customChatFolders.isNotEmpty
+                      ? sharedTopIslandsUnderFoldersGap
+                      : 0,
                 ),
-                // Предупреждение о системных ограничениях: пустое, пока всё в
-                // порядке. Ставится здесь, а не только в настройках, потому что
-                // проявляется проблема как «звонков нет вообще» — искать её в
-                // настройках человеку неоткуда (поле 22.08, Xiaomi HyperOS).
-                PlateReveal(child: DeliveryHealthBanner()),
+                // 27.11.2026 (владелец: «большая красная рамка ужасно
+                // бесит»): системные ограничения доставки больше не рамкой над
+                // чатами, а сообщением в официальном чате «Secretly» с кнопкой
+                // «Исправить»; непрочитанное поднимает чат наверх. Оранжевый
+                // значок у пункта в настройках остался.
                 // У-1: устройство отключено от аккаунта — сказать прямо.
                 PlateReveal(child: OwnDeviceRemovedBanner(controller: controller)),
                 // Б3 Э2: ответ сервера не прошёл проверку подписи. Пусто, пока
@@ -2241,7 +3213,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                 // so it stays fixed under the top islands instead of scrolling
                 // away. Reserve its height here so the first row isn't hidden.
                 if (controller.customChatFolders.isNotEmpty)
-                  const SizedBox(height: _kFolderStripHeight),
+                  SizedBox(height: _kFolderStripHeight),
                 SizedBox(height: topGap),
               ];
               final showPersonalEntry = _personalRevealRaw > 0.001;
@@ -2268,7 +3240,12 @@ class _ChatsScreenState extends State<ChatsScreen>
                       // iPhone: пружина внизу и при броске к верху; пока
                       // палец тянет у верха — край прижат, тянется «Личные».
                       : secretlyPullListPhysics(
-                          topPullDragActive: () => _listUserDragging,
+                          // Плашка выдвинута — у верха без отскока: иначе
+                          // после быстрого броска список сам пружинил, а
+                          // плашка ждала конца отскока («застревала»).
+                          topPullDragActive: () =>
+                              _listUserDragging ||
+                              (_personalSpring && _pullExtent > 0.5),
                         ),
                   padding: EdgeInsets.only(bottom: 108 + bottomInset),
                   itemCount: itemCount,
@@ -2296,7 +3273,9 @@ class _ChatsScreenState extends State<ChatsScreen>
                     final normalizedIndex =
                         contentIndex - (showPersonalEntry ? 1 : 0);
                     if (showPersonalEntry && contentIndex == 0) {
-                      return StreamBuilder<void>(
+                      return ValueListenableBuilder<int>(
+                        valueListenable: _pullFrame,
+                        builder: (context, _, __) => StreamBuilder<void>(
                         stream: controller.security.changed,
                         builder: (context, __) {
                           final protectionEnabled = controller.security
@@ -2304,14 +3283,27 @@ class _ChatsScreenState extends State<ChatsScreen>
                           final personalLocked = controller.security.isLocked(
                             SecurityLockScope.personal,
                           );
+                          // iPhone: оттянутая дальше открытой плашка
+                          // тянется (резина) и толкает список вниз;
+                          // в момент открытия — пульс капсулы.
+                          final stretch =
+                              _personalSpring ? _personalStretch : 0.0;
+                          final sy = 1 + stretch / 88 * 0.42;
+                          final sx = 1 - stretch / 88 * 0.035;
                           return Padding(
                             padding: EdgeInsets.fromLTRB(
                               18,
                               2,
                               18,
-                              8 * _personalReveal,
+                              8 * _personalReveal + stretch,
                             ),
-                            child: ClipRect(
+                            child: Transform(
+                              alignment: Alignment.topCenter,
+                              transform: Matrix4.diagonal3Values(sx, sy, 1),
+                              child: CapsulePulse(
+                                trigger: _personalPop,
+                                alignment: Alignment.topCenter,
+                                child: ClipRect(
                               child: Align(
                                 alignment: Alignment.topCenter,
                                 heightFactor: _personalReveal,
@@ -2356,6 +3348,13 @@ class _ChatsScreenState extends State<ChatsScreen>
                                         postOpenCollapseProgress:
                                             _personalCollapseProgress,
                                         isClosing: _isClosingPull,
+                                        liquid: _personalSpring,
+                                        liquidDrop: _personalDropLatched
+                                            ? _personalDrop.value
+                                            : 0,
+                                        liquidWobble:
+                                            _personalStretch /
+                                            _kPersonalStretchMax,
                                         onTap: _openPersonalChats,
                                         onMenuTap: _showPersonalQuickActions,
                                       ),
@@ -2364,8 +3363,11 @@ class _ChatsScreenState extends State<ChatsScreen>
                                 ),
                               ),
                             ),
+                              ),
+                            ),
                           );
                         },
+                      ),
                       );
                     }
 
@@ -2403,6 +3405,14 @@ class _ChatsScreenState extends State<ChatsScreen>
                         : normalizedIndex;
 
                     final c = active[listIndex];
+                    if (isOfficialConvoId(c.convoId)) {
+                      return ListMotionItem(
+                        key: ValueKey<String>('chat-motion-${c.convoId}'),
+                        controller: _listMotion,
+                        id: c.convoId,
+                        child: _buildOfficialTile(context, c),
+                      );
+                    }
 
                     final selected = _selected.contains(c.convoId);
                     final isRequest = c.convoId.startsWith('req:');
@@ -2427,6 +3437,32 @@ class _ChatsScreenState extends State<ChatsScreen>
                     // «Мост аватара» (22.11.2026): аватар строки летит в
                     // профиль; метка та же, что у Hero строки.
                     final avatarTag = avatarBridgeListTag(c.convoId);
+                    // 29.11.2026: «Чат» в профиле, открытом с аватара строки, ведёт
+                    // в этот чат (раньше — назад в список).
+                    Widget chatFromProfile() => isRequest
+                        ? ChatScreen(
+                            controller: controller,
+                            convoId: c.convoId,
+                            title: c.title,
+                            requestProfileId:
+                                c.peerProfileId ?? c.convoId.substring(4),
+                          )
+                        : c.convoId.startsWith('group:')
+                        ? ChatScreen(
+                            controller: controller,
+                            convoId: c.convoId,
+                            title: c.title,
+                            initialForwardDraft: controller.forwardDraft,
+                          )
+                        : ChatScreen(
+                            controller: controller,
+                            convoId: c.peerProfileId ?? c.convoId,
+                            title: isFavoritesNotes
+                                ? localizedFavoritesTitle(context)
+                                : c.title,
+                            peerProfileIdForSend: c.peerProfileId ?? c.convoId,
+                            initialForwardDraft: controller.forwardDraft,
+                          );
                     void openAvatarDetails() {
                       if (c.convoId.startsWith('group:')) {
                         pushAvatarBridge<void>(
@@ -2442,6 +3478,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                                 ? c.avatarPath
                                 : null,
                             heroTag: kAvatarBridgeTransition ? avatarTag : null,
+                            chatRouteBuilder: chatFromProfile,
                           ),
                         );
                         return;
@@ -2463,6 +3500,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                               ? null
                               : c.avatarPath,
                           heroTag: avatarTag,
+                          chatRouteBuilder: chatFromProfile,
                         ),
                       );
                     }
@@ -2570,7 +3608,10 @@ class _ChatsScreenState extends State<ChatsScreen>
                               ),
                               const SizedBox(width: 12),
                               Expanded(
-                                child: SizedBox(
+                                child: IosRowSeparator(
+                                  // Тонкая линия iOS под строкой (04.12.2026).
+                                  show: listIndex + 1 < active.length && !gapAfterPinned,
+                                  child: SizedBox(
                                   // Крупный шрифт: строка растёт вместе с
                                   // текстом (при обычном — прежние 52).
                                   height: MediaQuery.textScalerOf(context)
@@ -2753,6 +3794,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                                     ],
                                   ),
                                 ),
+                                ),
                               ),
                             ],
                           ),
@@ -2837,7 +3879,8 @@ class _ChatsScreenState extends State<ChatsScreen>
               enabled: controller.peerCosmeticAnimEnabled,
               child: Scaffold(
               extendBodyBehindAppBar: true,
-              appBar: buildAppBar(),
+              // v2: при листании Чаты ↔ Комнаты шапка стоит на месте.
+              appBar: HomeRowHeader(page: 0, child: buildAppBar()),
               floatingActionButtonLocation:
                   FloatingActionButtonLocation.endFloat,
               // Острова v3: «Новый чат» — в «+» верхнего островка.
@@ -2900,18 +3943,40 @@ class _ChatsScreenState extends State<ChatsScreen>
                         // locked; this handler drives the swipe-up close
                         // directly (1:1 with the finger) so it works regardless
                         // of how many chats are in the list.
+                        onVerticalDragStart: _personalOpenLocked &&
+                                _personalSpring
+                            // Палец ловит плашку посреди пружины.
+                            ? (_) => _stopPullSnap()
+                            : null,
                         onVerticalDragUpdate: _personalOpenLocked
                             ? (d) {
-                                setState(() {
-                                  _isClosingPull = true;
-                                  _pullExtent = (_pullExtent + d.delta.dy)
-                                      .clamp(0.0, _pullExtentMax);
+                                _pullChanged(() {
+                                  _isClosingPull = !_personalSpring ||
+                                      d.delta.dy < 0 ||
+                                      _pullExtent < _pullMax;
+                                  _pullExtent = _personalSpring
+                                      // Вниз дальше открытой — резина iOS.
+                                      ? _rubberPull(_pullExtent, d.delta.dy)
+                                      : (_pullExtent + d.delta.dy)
+                                            .clamp(0.0, _pullExtentMax);
                                 });
                                 _updatePersonalRevealEffects();
                               }
                             : null,
+                        // Жест отменён — плашка не остаётся на полпути.
+                        onVerticalDragCancel:
+                            _personalOpenLocked && _personalSpring
+                            ? () => _releasePersonal(0, damping: 1)
+                            : null,
                         onVerticalDragEnd: _personalOpenLocked
-                            ? (_) {
+                            ? (d) {
+                                if (_personalSpring) {
+                                  _releasePersonal(
+                                    d.velocity.pixelsPerSecond.dy,
+                                    damping: 1,
+                                  );
+                                  return;
+                                }
                                 if (_pullExtent > (_personalPullMax * 0.82)) {
                                   _animatePullToExtent(_pullExtentMax);
                                 } else {
@@ -3078,9 +4143,19 @@ class _PersonalGlassEntryCard extends StatelessWidget {
     required this.revealProgress,
     required this.postOpenCollapseProgress,
     required this.isClosing,
+    this.liquid = false,
+    this.liquidDrop = 0,
+    this.liquidWobble = 0,
     required this.onTap,
     required this.onMenuTap,
   });
+
+  /// iPhone, «Жидкость»: цвет наливается сверху волной за пальцем, при
+  /// открытии собирается в каплю и падает в значок ([liquidDrop] 0 → 1 с
+  /// перелётом), при оттягивании значок качается, как желе ([liquidWobble]).
+  final bool liquid;
+  final double liquidDrop;
+  final double liquidWobble;
 
   final String title;
   final String subtitle;
@@ -3093,13 +4168,91 @@ class _PersonalGlassEntryCard extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onMenuTap;
 
+  /// Значок-желе: при оттягивании сплющивается поперёк растяжения плашки
+  /// (плашка тянет его вниз — он компенсирует), при падении капли —
+  /// «плюх» (перелёт пружины капли раздувает значок).
+  Widget _jelly(Widget icon) {
+    if (!liquid) return icon;
+    final w = liquidWobble.clamp(0.0, 1.0);
+    final splash = math.max(0.0, liquidDrop - 1) * 1.6;
+    final sx = 1 + 0.10 * w + splash;
+    final sy = 1 - 0.16 * w + splash;
+    if ((sx - 1).abs() < 0.001 && (sy - 1).abs() < 0.001) return icon;
+    return Transform(
+      alignment: Alignment.center,
+      transform: Matrix4.diagonal3Values(sx, sy, 1),
+      child: icon,
+    );
+  }
+
+  /// Слой жидкости: до открытия — налив сверху с волной по низу (волна
+  /// катится за пальцем), после — капля стягивается в значок.
+  Widget _liquidLayer({
+    required double width,
+    required double cardHeight,
+    required double iconSize,
+    required double iconLeft,
+    required double reveal,
+    required Color accent,
+    required bool isDark,
+  }) {
+    final drop = liquidDrop.clamp(0.0, 1.0);
+    // Растворяется в значке в самом конце падения.
+    final fade = 1 - ((liquidDrop - 0.8) / 0.2).clamp(0.0, 1.0);
+    if (fade <= 0.001) return const SizedBox.shrink();
+    final pour = Curves.easeOutCubic.transform(reveal);
+    final gather = Curves.easeInOutCubic.transform(drop);
+    final iconTop = (cardHeight - iconSize) / 2;
+    final fullHeight = cardHeight * pour;
+    final left = lerpDouble(0, iconLeft, gather)!;
+    final top = lerpDouble(0, iconTop, gather)!;
+    final w = lerpDouble(width, iconSize, gather)!;
+    final h = lerpDouble(fullHeight, iconSize, gather)!;
+    final radius = lerpDouble(26, iconSize / 2, gather)!;
+    // Волна: сильнее в начале налива, гаснет к открытой и в капле.
+    final amplitude = 7 * (1 - reveal) * (1 - gather) + 1.5 * (1 - gather);
+    final alpha = isDark ? 0.66 : 0.56;
+    return Positioned(
+      left: left,
+      top: top,
+      width: w,
+      height: h,
+      child: IgnorePointer(
+        child: ClipPath(
+          clipper: _LiquidPourClipper(
+            radius: radius,
+            amplitude: amplitude,
+            phase: reveal * math.pi * 3,
+          ),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  accent.withValues(alpha: alpha * fade),
+                  accent.withValues(alpha: alpha * 0.86 * fade),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final dragProgress = revealProgress.clamp(0.0, 1.0);
-    final fillProgress = Curves.easeOutCubic.transform(dragProgress);
+    final fillProgress = liquid
+        // Значок окрашивается, когда в него падает капля.
+        ? Curves.easeOutCubic.transform(
+            ((liquidDrop - 0.62) / 0.38).clamp(0.0, 1.0),
+          )
+        : Curves.easeOutCubic.transform(dragProgress);
     final postOpenProgress = Curves.easeOutCubic.transform(
       postOpenCollapseProgress.clamp(0.0, 1.0),
     );
@@ -3166,7 +4319,9 @@ class _PersonalGlassEntryCard extends StatelessWidget {
       blur: 22,
       borderWidth: 0.9,
       elevation: isDark ? 1.4 : 2.6,
-      isFrostedGlass: true,
+      // iPhone: без текстуры «матового» шума glass_kit — растянутая
+      // резиной плашка показывала крупное зерно.
+      isFrostedGlass: !liquid,
       frostedOpacity: isDark ? 0.075 : 0.04,
       shadowColor: Colors.black.withValues(alpha: isDark ? 0.12 : 0.05),
       borderRadius: borderRadius,
@@ -3224,6 +4379,17 @@ class _PersonalGlassEntryCard extends StatelessWidget {
             return Stack(
               fit: StackFit.expand,
               children: [
+                if (liquid)
+                  _liquidLayer(
+                    width: constraints.maxWidth,
+                    cardHeight: cardHeight,
+                    iconSize: iconSize,
+                    iconLeft: iconLeft,
+                    reveal: dragProgress,
+                    accent: accentColor,
+                    isDark: isDark,
+                  )
+                else
                 Positioned(
                   left: overlayLeft,
                   top: overlayTop,
@@ -3252,7 +4418,8 @@ class _PersonalGlassEntryCard extends StatelessWidget {
                         padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
                         child: Row(
                           children: [
-                            Container(
+                            _jelly(
+                              Container(
                               width: 42,
                               height: 42,
                               decoration: BoxDecoration(
@@ -3269,6 +4436,7 @@ class _PersonalGlassEntryCard extends StatelessWidget {
                                 color: isDark ? Colors.white : cs.onPrimary,
                                 size: 20,
                               ),
+                            ),
                             ),
                             const SizedBox(width: 12),
                             Expanded(
@@ -3936,6 +5104,30 @@ class _FadingText extends StatelessWidget {
             return textWidget;
           }
         }
+        // kPerfCheapFades: тот же спад прозрачности краской букв, без слоя
+        // (маска — отдельный проход видеочипа на каждое длинное имя). Цветные
+        // эмодзи краску не берут — с ними по-старому, маской.
+        final color = DefaultTextStyle.of(context).style.merge(style).color;
+        if (perfCheapFades &&
+            maxWidth.isFinite &&
+            color != null &&
+            !text.runes.any((r) => r >= 0x2000)) {
+          final shader = LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: [color, color, color.withValues(alpha: 0)],
+            stops: const [0.0, 0.86, 1.0],
+          ).createShader(Rect.fromLTWH(0, 0, maxWidth, 1));
+          return Text(
+            text,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.clip,
+            style: DefaultTextStyle.of(context).style
+                .merge(style)
+                .copyWith(foreground: Paint()..shader = shader),
+          );
+        }
         return ShaderMask(
           blendMode: BlendMode.dstIn,
           shaderCallback: (rect) => const LinearGradient(
@@ -3989,6 +5181,10 @@ class _ChatListTypingSubtitle extends StatelessWidget {
             future: isRoom
                 ? controller.conversationTypingDisplayName(convoId)
                 : Future<String?>.value(null),
+            // Имя — сразу, если уже известно (не «Пишет» → «Имя Пишет»).
+            initialData: isRoom
+                ? controller.conversationTypingDisplayNameCached(convoId)
+                : null,
             builder: (context, snap) {
               final name = (snap.data ?? '').trim();
               final label = (isRoom && name.isNotEmpty)
@@ -4048,12 +5244,18 @@ class _AnimatedUnreadBadge extends StatefulWidget {
 }
 
 class _AnimatedUnreadBadgeState extends State<_AnimatedUnreadBadge>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _c = AnimationController(
     vsync: this,
     duration: MotionDurations.list,
     reverseDuration: const Duration(milliseconds: 250),
     value: widget.count > 0 ? 1 : 0,
+  );
+  // Движение v2: число сменилось — бейдж «пульсирует» до 1,2 и обратно
+  // (Telegram iOS: 0,12 с туда и 0,12 с обратно).
+  late final AnimationController _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 240),
   );
   late int _shown = widget.count;
 
@@ -4066,24 +5268,35 @@ class _AnimatedUnreadBadgeState extends State<_AnimatedUnreadBadge>
       reduced ? _c.value = 1 : _c.forward(from: 0);
     } else if (old.count > 0 && widget.count == 0) {
       reduced ? _c.value = 0 : _c.reverse();
+    } else if (old.count > 0 &&
+        widget.count > old.count &&
+        motionV2Active &&
+        !reduced) {
+      _pulse.forward(from: 0);
     }
   }
 
   @override
   void dispose() {
     _c.dispose();
+    _pulse.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: _c,
+      animation: Listenable.merge([_c, _pulse]),
       builder: (context, _) {
         final t = _c.value;
         if (t == 0) return const SizedBox.shrink();
         final k = Motion.standard.transform(t);
+        final pulse = _pulse.isAnimating
+            ? 1 + 0.2 * math.sin(math.pi * _pulse.value)
+            : 1.0;
         return ClipRect(
+          // Бейдж на месте — не обрезать «пульс» по краям.
+          clipBehavior: t >= 1 ? Clip.none : Clip.hardEdge,
           child: Align(
             alignment: Alignment.centerRight,
             widthFactor: k,
@@ -4092,7 +5305,7 @@ class _AnimatedUnreadBadgeState extends State<_AnimatedUnreadBadge>
               child: Opacity(
                 opacity: (t / 0.625).clamp(0.0, 1.0),
                 child: Transform.scale(
-                  scale: 0.1 + 0.9 * k,
+                  scale: (0.1 + 0.9 * k) * pulse,
                   child: AnimatedSwitcher(
                     duration: MotionDurations.quick,
                     switchInCurve: Motion.standard,
@@ -4270,7 +5483,8 @@ class _ChatsFolderTabStrip extends StatelessWidget {
   final List<ChatFolder> folders;
   final String allLabel;
   final ValueChanged<String> onSelect;
-  final ValueChanged<ChatFolder> onFolderLongPress;
+  /// `null` — долгое касание по «Все» (меню только с «Новая папка»).
+  final ValueChanged<ChatFolder?> onFolderLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -4291,14 +5505,23 @@ class _ChatsFolderTabStrip extends StatelessWidget {
     // 23.11.2026 (план стекла): одна пластина во всю ширину при любом числе
     // папок — две папки делят её пополам; капля переливается между ними.
     if (kGlassCategoryStrip) {
+      // v2: края как у музыки и звонка (10), зазоры по 4 pt — лента не
+      // уже соседних островов (владелец, 03.12.2026).
       return Padding(
-        padding: const EdgeInsets.fromLTRB(0, 2, 0, 6),
+        padding: motionV2Active
+            ? const EdgeInsets.only(bottom: 4)
+            : const EdgeInsets.fromLTRB(0, 2, 0, 6),
         child: GlassCategoryStrip(
+          margin: motionV2Active
+              ? const EdgeInsets.symmetric(horizontal: 10)
+              : const EdgeInsets.symmetric(horizontal: 14),
           items: [for (final l in segmentLabels) GlassStripItem(label: l)],
           selected: selectedIndex,
           onSelect: (i) => onSelect(ids[i]),
           onLongPress: (i) {
-            if (i >= 1 && i - 1 < folders.length) {
+            if (i == 0) {
+              onFolderLongPress(null);
+            } else if (i - 1 < folders.length) {
               onFolderLongPress(folders[i - 1]);
             }
           },
@@ -4313,7 +5536,11 @@ class _ChatsFolderTabStrip extends StatelessWidget {
         onSelect: (i) => onSelect(ids[i]),
         // Long-press a folder (not "All", index 0) opens its chip menu.
         onLongPress: (i) {
-          if (i >= 1 && i - 1 < folders.length) onFolderLongPress(folders[i - 1]);
+          if (i == 0) {
+            onFolderLongPress(null);
+          } else if (i - 1 < folders.length) {
+            onFolderLongPress(folders[i - 1]);
+          }
         },
         scrollable: folders.length > 4,
       ),
@@ -4794,4 +6021,46 @@ Future<void> showHomeMainMenu(
     return;
   }
   if (action == 'support') await openDonateSection(context);
+}
+
+/// Форма жидкости «Личных»: скруглённый верх, волнистый низ.
+class _LiquidPourClipper extends CustomClipper<Path> {
+  const _LiquidPourClipper({
+    required this.radius,
+    required this.amplitude,
+    required this.phase,
+  });
+
+  final double radius;
+  final double amplitude;
+  final double phase;
+
+  @override
+  Path getClip(Size size) {
+    final r = math.min(radius, math.min(size.width, size.height) / 2);
+    final a = math.min(amplitude, size.height / 4);
+    final base = RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(r));
+    if (a < 0.3 || size.height < 8) return Path()..addRRect(base);
+    // Низ — синусоида (две волны на ширину), над ней — обычный скруглённый
+    // прямоугольник.
+    final wave = Path()..moveTo(0, 0);
+    wave.lineTo(size.width, 0);
+    final bottom = size.height - a;
+    const steps = 24;
+    for (var i = steps; i >= 0; i--) {
+      final x = size.width * i / steps;
+      final y = bottom + a * math.sin(phase + i / steps * math.pi * 4);
+      wave.lineTo(x, y);
+    }
+    wave.close();
+    return Path.combine(
+      PathOperation.intersect,
+      Path()..addRRect(base),
+      wave,
+    );
+  }
+
+  @override
+  bool shouldReclip(_LiquidPourClipper old) =>
+      old.radius != radius || old.amplitude != amplitude || old.phase != phase;
 }

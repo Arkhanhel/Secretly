@@ -102,7 +102,14 @@ void callLog(String tag, String message) {
 
   // Fire-and-forget — don't await so we never block call logic.
   _channel
-      .invokeMethod('log', {'tag': tag, 'msg': safeMessage})
+      .invokeMethod('log', {
+        'tag': tag,
+        'msg': safeMessage,
+        // Проверочная сборка с журналами звонков: iPhone пишет строку
+        // уровнем, который сохраняется на диск (иначе через пару минут
+        // её уже нет в `log collect`). Выпускные — как раньше.
+        if (_enableCallLogsInRelease) 'persist': true,
+      })
       .catchError((Object _) {
         // 🔴 ФОНОВЫЙ ИЗОЛЯТ БЫЛ НЕВИДИМ ЦЕЛИКОМ (10.08.2026).
         //

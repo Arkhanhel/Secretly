@@ -7,9 +7,9 @@
 import 'dart:io';
 
 import 'package:secretly_app/l10n/app_localizations.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:secretly_app/ui/desktop/chat/details/details_info_section.dart';
 import 'package:secretly_app/ui/desktop/design/colors.dart';
 
@@ -31,43 +31,43 @@ void main() {
     await t.pumpWidget(
       host(
         const DetailsInfoRow(
-          icon: FluentIcons.person_24_regular,
+          icon: CupertinoIcons.person,
           label: 'Secretly ID',
           value: '6R2K-9QZP',
           copyValue: '6R2K-9QZP',
         ),
       ),
     );
-    expect(find.byIcon(FluentIcons.copy_24_regular), findsOneWidget);
+    expect(find.byIcon(CupertinoIcons.doc_on_doc), findsOneWidget);
   });
 
   testWidgets('· у строки без копирования значка нет', (t) async {
     await t.pumpWidget(
       host(
         const DetailsInfoRow(
-          icon: FluentIcons.people_24_regular,
+          icon: CupertinoIcons.person_3,
           label: 'Участники',
           value: '12 участников',
         ),
       ),
     );
-    expect(find.byIcon(FluentIcons.copy_24_regular), findsNothing);
+    expect(find.byIcon(CupertinoIcons.doc_on_doc), findsNothing);
   });
 
   testWidgets('свой значок справа важнее автоматического', (t) async {
     await t.pumpWidget(
       host(
         const DetailsInfoRow(
-          icon: FluentIcons.link_24_regular,
+          icon: CupertinoIcons.link,
           label: 'Ссылка',
           value: 'links.secretlyapp.com/…',
           copyValue: 'https://links.secretlyapp.com/x',
-          trailing: Icon(FluentIcons.open_24_regular, size: 16),
+          trailing: Icon(CupertinoIcons.arrow_up_right_square, size: 16),
         ),
       ),
     );
-    expect(find.byIcon(FluentIcons.copy_24_regular), findsNothing);
-    expect(find.byIcon(FluentIcons.open_24_regular), findsOneWidget);
+    expect(find.byIcon(CupertinoIcons.doc_on_doc), findsNothing);
+    expect(find.byIcon(CupertinoIcons.arrow_up_right_square), findsOneWidget);
   });
 
   test('🔴 значок считается в ОДНОМ месте, а не в трёх вызовах', () {

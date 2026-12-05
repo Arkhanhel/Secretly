@@ -193,6 +193,15 @@ pub struct BlobUploadSessionRow {
     pub expires_at_ms: i64,
 }
 
+/// Законченная сессия загрузки частями (аудит 26.11, п. 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobUploadCompletedRow {
+    pub device_id: String,
+    pub blob_id: String,
+    pub size_bytes: u64,
+    pub blob_expires_at_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct BlobRow {
     pub rel_path: String,
@@ -232,6 +241,40 @@ pub struct SupportTicketRow {
     pub client_meta_json: Option<String>,
     pub created_at_ms: i64,
     pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OfficialPostRow {
+    pub seq: i64,
+    pub post_id: String,
+    pub kind: String,
+    pub raw: String,
+    pub sig: String,
+    pub created_at_ms: i64,
+}
+
+/// Идентификатор сообщения чата из служебной пометки конверта
+/// (`{"kind":"chat_message_v1","message":{"payload_event_id":…}}`) — для
+/// отметки «устройство его уже забрало». Не чат или не разобралось — `None`.
+pub fn delivered_chat_payload_id(transport_meta_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(transport_meta_json).ok()?;
+    if v.get("kind")?.as_str()? != "chat_message_v1" {
+        return None;
+    }
+    let pid = v.get("message")?.get("payload_event_id")?.as_str()?.trim();
+    if pid.is_empty() || pid.len() > 128 {
+        return None;
+    }
+    Some(pid.to_string())
+}
+
+/// Итог записи поста: новый, повтор того же самого или тот же `id` с другим
+/// содержимым (правка — только новым постом).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficialInsert {
+    Inserted(i64),
+    Same(i64),
+    Conflict,
 }
 
 #[derive(Debug, Clone)]
@@ -1445,6 +1488,32 @@ CREATE TABLE IF NOT EXISTS blob_upload_sessions (
 CREATE INDEX IF NOT EXISTS blob_upload_sessions_device_idx
     ON blob_upload_sessions(device_id);
 
+-- Законченные сессии (аудит 26.11, п. 3): реле сохраняло файл и удаляло
+-- сессию ДО ответа. Потерянный последний ответ давал клиенту 404 и заливку
+-- всего файла заново, с лишним blob в квоте до истечения срока. Здесь
+-- результат живёт сутки: повтор куска и статус отвечают тем же blob_id.
+-- Таблица добавочная — старый бинарь её просто не видит.
+CREATE TABLE IF NOT EXISTS blob_upload_completed (
+    session_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    blob_id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    blob_expires_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS blob_upload_completed_expires_idx
+    ON blob_upload_completed(expires_at_ms);
+
+-- Файлы, которые надо удалить с диска (ТЗ остатка аудита, Т0.5). «Удалить мои
+-- данные» удаляло строки транзакцией, а файлы — после, без повтора: сбой или
+-- падение процесса оставляли файлы навсегда. Очередь пишется в той же
+-- транзакции; строка снимается, только когда файла больше нет.
+CREATE TABLE IF NOT EXISTS blob_delete_queue (
+    rel_path TEXT PRIMARY KEY,
+    queued_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rooms (
     room_id TEXT PRIMARY KEY,
     version INTEGER NOT NULL,
@@ -1606,6 +1675,19 @@ CREATE TABLE IF NOT EXISTS support_tickets (
 );
 CREATE INDEX IF NOT EXISTS support_tickets_profile_idx ON support_tickets(profile_id, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS support_tickets_created_idx ON support_tickets(created_at_ms DESC);
+
+-- Официальный чат «Secretly» (этап 2, 27.11.2026): общая лента для всех.
+-- `raw` — точные байты поста (подпись — по ним, без пересборки JSON), `sig` —
+-- Ed25519 редакционного ключа из админ-панели. Надгробие снятого поста —
+-- отдельная строка с post_id `retract:<id>`. Таблица добавочная.
+CREATE TABLE IF NOT EXISTS official_posts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    raw TEXT NOT NULL,
+    sig TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS support_replies (
     reply_id TEXT PRIMARY KEY,
@@ -2473,6 +2555,86 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
 
     /// Insert an admin reply; returns the new per-profile `seq` (the user's poll
     /// cursor). Seq is allocated MAX+1 inside the same call to avoid races.
+    /// Записать пост официального чата. Повтор с теми же байтами и подписью —
+    /// тот же `seq` (отправку можно безопасно повторить после обрыва).
+    pub async fn official_post_insert(
+        &self,
+        post_id: &str,
+        kind: &str,
+        raw: &str,
+        sig: &str,
+        now_ms: i64,
+    ) -> Result<OfficialInsert, String> {
+        let post_id = post_id.to_string();
+        let kind = kind.to_string();
+        let raw = raw.to_string();
+        let sig = sig.to_string();
+        self.conn
+            .call(move |c| -> Result<OfficialInsert, rusqlite::Error> {
+                let existing: Option<(i64, String, String)> = c
+                    .query_row(
+                        "SELECT seq, raw, sig FROM official_posts WHERE post_id = ?1",
+                        params![post_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((seq, old_raw, old_sig)) = existing {
+                    return Ok(if old_raw == raw && old_sig == sig {
+                        OfficialInsert::Same(seq)
+                    } else {
+                        OfficialInsert::Conflict
+                    });
+                }
+                c.execute(
+                    "INSERT INTO official_posts(post_id, kind, raw, sig, created_at_ms) VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![post_id, kind, raw, sig, now_ms],
+                )?;
+                Ok(OfficialInsert::Inserted(c.last_insert_rowid()))
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Посты с `seq > after` по возрастанию, не больше `limit`.
+    pub async fn official_posts_after(
+        &self,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<OfficialPostRow>, String> {
+        self.conn
+            .call(move |c| -> Result<Vec<OfficialPostRow>, rusqlite::Error> {
+                let mut st = c.prepare(
+                    "SELECT seq, post_id, kind, raw, sig, created_at_ms FROM official_posts WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+                )?;
+                let rows = st
+                    .query_map(params![after, limit], |r| {
+                        Ok(OfficialPostRow {
+                            seq: r.get(0)?,
+                            post_id: r.get(1)?,
+                            kind: r.get(2)?,
+                            raw: r.get(3)?,
+                            sig: r.get(4)?,
+                            created_at_ms: r.get(5)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn official_last_seq(&self) -> Result<i64, String> {
+        self.conn
+            .call(|c| -> Result<i64, rusqlite::Error> {
+                c.query_row("SELECT COALESCE(MAX(seq), 0) FROM official_posts", [], |r| {
+                    r.get(0)
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn support_reply_insert(
         &self,
         reply_id: &str,
@@ -5659,7 +5821,27 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
                     params![profile_id.clone()],
                 )?;
 
+                // Т0.5: незаконченные и законченные загрузки устройств профиля —
+                // тоже их данные; куски `.part` уходят в очередь удаления.
                 for device_id in &device_ids {
+                    let mut stmt = tx.prepare(
+                        "SELECT session_id FROM blob_upload_sessions WHERE device_id = ?1",
+                    )?;
+                    let rows = stmt.query_map(params![device_id], |row| row.get::<_, String>(0))?;
+                    for row in rows {
+                        deleted_blob_paths.push(format!("sessions/{}.part", row?));
+                    }
+                }
+
+                for device_id in &device_ids {
+                    deleted_rows += tx.execute(
+                        "DELETE FROM blob_upload_sessions WHERE device_id = ?1",
+                        params![device_id],
+                    )?;
+                    deleted_rows += tx.execute(
+                        "DELETE FROM blob_upload_completed WHERE device_id = ?1",
+                        params![device_id],
+                    )?;
                     deleted_rows += tx.execute(
                         "DELETE FROM device_state WHERE device_id = ?1",
                         params![device_id],
@@ -5700,6 +5882,19 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
                         "DELETE FROM blobs WHERE owner_device_id = ?1",
                         params![device_id],
                     )?;
+                }
+
+                {
+                    let mut stmt = tx.prepare(
+                        "INSERT OR IGNORE INTO blob_delete_queue(rel_path, queued_at_ms) VALUES(?1, ?2)",
+                    )?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    for rel in &deleted_blob_paths {
+                        stmt.execute(params![rel, now])?;
+                    }
                 }
 
                 tx.commit()?;
@@ -6445,6 +6640,30 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
     /// «человек его увидел»: push мог не дойти вовсе. Поэтому по истечении окна
     /// баннер разрешается снова — иначе единственная потерянная доставка
     /// означала бы сообщение, о котором не сообщили никогда.
+    /// Снять отметку «баннер показан», которую поставило пробуждение, если
+    /// баннер так и не ушёл (пуш склеен, не отправлен или ушёл тихим). Только
+    /// свою: по точному времени, чтобы не стереть отметку доставки (ack) или
+    /// чужого пробуждения (27.11.2026).
+    pub async fn release_alert_mark(
+        &self,
+        device_id: &str,
+        key: &str,
+        claimed_at_ms: i64,
+    ) -> Result<bool, String> {
+        let device_id = device_id.to_string();
+        let key = key.to_string();
+        self.conn
+            .call(move |c| -> Result<bool, rusqlite::Error> {
+                let n = c.execute(
+                    "DELETE FROM push_wake_dedup WHERE device_id = ?1 AND msg_id = ?2 AND created_at_ms = ?3",
+                    params![device_id, key, claimed_at_ms],
+                )?;
+                Ok(n > 0)
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn try_mark_alert_shown(
         &self,
         device_id: &str,
@@ -6510,29 +6729,204 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
         Ok(inserted)
     }
 
-    pub async fn cleanup_expired_blobs(&self, now_ms: i64) -> Result<Vec<String>, String> {
-        let removed = self
-            .conn
-            .call(move |c| -> Result<Vec<String>, rusqlite::Error> {
-                let mut stmt =
-                    c.prepare("SELECT blob_id, rel_path FROM blobs WHERE expires_at_ms <= ?1")?;
-                let mut rows = stmt.query(params![now_ms])?;
-                let mut paths = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let rel_path: String = row.get(1)?;
-                    paths.push(rel_path);
-                }
-
-                c.execute(
-                    "DELETE FROM blobs WHERE expires_at_ms <= ?1",
-                    params![now_ms],
+    /// Просроченные blob-ы пачкой: `(blob_id, rel_path)`. Строки НЕ удаляются —
+    /// сначала вызывающий удаляет файл, потом [Self::blob_delete_rows].
+    ///
+    /// 🔴 Аудит 26.11, п. 31–32: прежняя уборка удаляла ВСЕ просроченные
+    /// строки разом и потом файлы — внутри GET и заливки. Оборванный клиентом
+    /// запрос прерывал цикл файлов: строк уже нет, файлы на диске навсегда.
+    pub async fn blob_expired_batch(
+        &self,
+        now_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.conn
+            .call(move |c| -> Result<Vec<(String, String)>, rusqlite::Error> {
+                let mut stmt = c.prepare(
+                    "SELECT blob_id, rel_path FROM blobs WHERE expires_at_ms <= ?1 \
+                     ORDER BY expires_at_ms LIMIT ?2",
                 )?;
-                Ok(paths)
+                let rows = stmt
+                    .query_map(params![now_ms, limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
 
-        Ok(removed)
+    /// Удаляет строки blob-ов по id (после удаления их файлов).
+    pub async fn blob_delete_rows(&self, blob_ids: Vec<String>) -> Result<usize, String> {
+        if blob_ids.is_empty() {
+            return Ok(0);
+        }
+        self.conn
+            .call(move |c| -> Result<usize, rusqlite::Error> {
+                let tx = c.transaction()?;
+                let mut n = 0;
+                {
+                    let mut stmt = tx.prepare("DELETE FROM blobs WHERE blob_id = ?1")?;
+                    for id in &blob_ids {
+                        n += stmt.execute(params![id])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(n)
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Очередь удаления файлов (Т0.5): пачка путей, старые первыми.
+    pub async fn blob_delete_queue_batch(&self, limit: i64) -> Result<Vec<String>, String> {
+        self.conn
+            .call(move |c| -> Result<Vec<String>, rusqlite::Error> {
+                let mut stmt = c.prepare(
+                    "SELECT rel_path FROM blob_delete_queue ORDER BY queued_at_ms LIMIT ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![limit], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Снимает из очереди пути, чьих файлов больше нет.
+    pub async fn blob_delete_queue_remove(&self, rel_paths: Vec<String>) -> Result<(), String> {
+        if rel_paths.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .call(move |c| -> Result<(), rusqlite::Error> {
+                let tx = c.transaction()?;
+                {
+                    let mut stmt = tx.prepare("DELETE FROM blob_delete_queue WHERE rel_path = ?1")?;
+                    for rel in &rel_paths {
+                        stmt.execute(params![rel])?;
+                    }
+                }
+                tx.commit()
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Есть ли строка у файла `rel_path` — для сверки каталога с базой (п. 32).
+    pub async fn blob_rel_path_known(&self, rel_path: &str) -> Result<bool, String> {
+        let rel = rel_path.to_string();
+        self.conn
+            .call(move |c| -> Result<bool, rusqlite::Error> {
+                c.query_row(
+                    "SELECT 1 FROM blobs WHERE rel_path = ?1 LIMIT 1",
+                    params![rel],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map(|r| r.is_some())
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Есть ли строка сессии (без учёта срока) — для сверки `sessions/*.part`.
+    pub async fn blob_session_known(&self, session_id: &str) -> Result<bool, String> {
+        let sid = session_id.to_string();
+        self.conn
+            .call(move |c| -> Result<bool, rusqlite::Error> {
+                c.query_row(
+                    "SELECT 1 FROM blob_upload_sessions WHERE session_id = ?1 LIMIT 1",
+                    params![sid],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map(|r| r.is_some())
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Последний кусок принят: строка blob, запись «сессия закончена» и
+    /// удаление сессии — одной транзакцией (аудит 26.11, п. 3 и 32). Файл к
+    /// этому моменту уже переименован в `rel_path`; сбой здесь — вызывающий
+    /// возвращает файл обратно в `.part`, и повтор клиента закончит заново.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn blob_session_finalize(
+        &self,
+        session: &BlobUploadSessionRow,
+        blob_id: &str,
+        rel_path: &str,
+        blob_expires_at_ms: i64,
+        now_ms: i64,
+        completed_keep_until_ms: i64,
+    ) -> Result<(), String> {
+        let session = session.clone();
+        let blob_id = blob_id.to_string();
+        let rel_path = rel_path.to_string();
+        self.conn
+            .call(move |c| -> Result<(), rusqlite::Error> {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "INSERT INTO blobs(blob_id, rel_path, size_bytes, expires_at_ms, created_at_ms, owner_device_id, owner_profile_id, access_token_sha256_b64) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        blob_id,
+                        rel_path,
+                        session.upload_length as i64,
+                        blob_expires_at_ms,
+                        now_ms,
+                        session.device_id,
+                        session.profile_id,
+                        session.access_token_sha256_b64
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO blob_upload_completed(session_id, device_id, blob_id, size_bytes, blob_expires_at_ms, expires_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        session.session_id,
+                        session.device_id,
+                        blob_id,
+                        session.upload_length as i64,
+                        blob_expires_at_ms,
+                        completed_keep_until_ms
+                    ],
+                )?;
+                tx.execute(
+                    "DELETE FROM blob_upload_sessions WHERE session_id = ?1",
+                    params![session.session_id],
+                )?;
+                tx.commit()
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Законченная сессия по id (п. 3); `None` — не было или запись истекла.
+    pub async fn blob_upload_completed_get(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<BlobUploadCompletedRow>, String> {
+        let sid = session_id.to_string();
+        self.conn
+            .call(move |c| -> Result<Option<BlobUploadCompletedRow>, rusqlite::Error> {
+                c.query_row(
+                    "SELECT device_id, blob_id, size_bytes, blob_expires_at_ms FROM blob_upload_completed \
+                     WHERE session_id = ?1 AND expires_at_ms > ?2",
+                    params![sid, now_ms],
+                    |r| {
+                        Ok(BlobUploadCompletedRow {
+                            device_id: r.get(0)?,
+                            blob_id: r.get(1)?,
+                            size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                            blob_expires_at_ms: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn blob_insert(
@@ -6645,6 +7039,10 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
                     .collect::<Result<Vec<_>, _>>()?;
                 c.execute(
                     "DELETE FROM blob_upload_sessions WHERE expires_at_ms <= ?1",
+                    params![now_ms],
+                )?;
+                c.execute(
+                    "DELETE FROM blob_upload_completed WHERE expires_at_ms <= ?1",
                     params![now_ms],
                 )?;
                 Ok(ids)
@@ -7376,10 +7774,18 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
             .conn
             .call(move |c| -> Result<bool, rusqlite::Error> {
                 let tx = c.transaction()?;
+                // 🔴 30.11.2026: защита от дублей — ДЛЯ КАЖДОГО ПОЛУЧАТЕЛЯ.
+                // Клиент рассылает один сигнал (один signal_id) на все устройства
+                // собеседника. Ключ без устройства засчитывал сигнал только
+                // первому получателю, остальные считались «повтором», запись
+                // звонка для них не заводилась — и пуш-приглашение на их
+                // телефон подавлялось как «call session not found» (прод 30.11
+                // 14:01: Xiaomi третьим в рассылке не получил ни одного пуша).
+                let dedup_signal_id = format!("{}\u{1f}{}", signal.signal_id, to_device_id);
                 let reused_signal_attempt = tx
                     .query_row(
                         "SELECT call_attempt_id FROM call_signal_dedup WHERE call_id = ?1 AND signal_id = ?2 LIMIT 1",
-                        params![&signal.call_id, &signal.signal_id],
+                        params![&signal.call_id, &dedup_signal_id],
                         |row| row.get::<_, String>(0),
                     )
                     .optional()?;
@@ -7392,7 +7798,7 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
                 }
                 let inserted = tx.execute(
                     "INSERT OR IGNORE INTO call_signal_dedup(call_id, call_attempt_id, signal_id, created_at_ms) VALUES(?1, ?2, ?3, ?4)",
-                    params![&signal.call_id, &signal.call_attempt_id, &signal.signal_id, now_ms],
+                    params![&signal.call_id, &signal.call_attempt_id, &dedup_signal_id, now_ms],
                 )?;
                 // `execute` отдаёт usize, поэтому «меньше нуля» не бывает:
                 // ноль означает, что INSERT OR IGNORE промолчал, то есть
@@ -7694,6 +8100,26 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
         let seq_i64 = seq as i64;
         self.conn
             .call(move |c| -> Result<(), rusqlite::Error> {
+                // 🔴 27.11.2026 (поле: «пришло уведомление, что я написал, а я
+                // только прочитал»). Устройство ЗАБРАЛО сообщение — запомнить:
+                // повторная отправка того же сообщения (лечение сессии,
+                // переотправка без квитанции) не должна снова поднимать баннер.
+                // Та же отметка, что у «баннер уже показан» (`alert:<payload>`),
+                // живёт 7 дней в `push_wake_dedup`.
+                let meta: Option<Option<String>> = c
+                    .query_row(
+                        "SELECT transport_meta_json FROM pending WHERE device_id = ?1 AND seq = ?2",
+                        params![device_id_owned, seq_i64],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(pid) = meta.flatten().as_deref().and_then(delivered_chat_payload_id) {
+                    c.execute(
+                        "INSERT INTO push_wake_dedup(device_id, msg_id, created_at_ms) VALUES(?1, ?2, ?3) \
+                         ON CONFLICT(device_id, msg_id) DO UPDATE SET created_at_ms = excluded.created_at_ms",
+                        params![device_id_owned, format!("alert:{pid}"), now_ms],
+                    )?;
+                }
                 c.execute(
                     "DELETE FROM pending WHERE device_id = ?1 AND seq = ?2",
                     params![device_id_owned, seq_i64],
@@ -7821,6 +8247,77 @@ mod tests {
     /// — например, если строку с PRAGMA переставят после создания таблиц или
     /// потеряют при слиянии — иначе выглядел бы как «всё работает», просто
     /// медленнее прежнего и без единого признака в логах.
+    /// 27.11.2026: забранное устройством сообщение повторно не звенит —
+    /// подтверждение ставит ту же отметку, что «баннер уже показан».
+    #[tokio::test]
+    async fn unsent_banner_releases_only_its_own_alert_mark() {
+        // 27.11.2026: пробуждение заняло `alert:<payload>`, но баннер не ушёл
+        // (склейка, сбой, тихий пуш) — отметка снимается, и повтор сообщения
+        // снова может позвенеть. Отметку доставки (ack) снять нельзя.
+        let dir = tempfile::tempdir().unwrap();
+        let store = RelayStore::open(&dir.path().join("relay.db")).await.unwrap();
+        let t0 = 1_800_000_000_000_i64;
+        let week = 7 * 24 * 60 * 60 * 1000;
+        assert!(store.try_mark_alert_shown("devA", "alert:e1", t0, week).await.unwrap());
+        // Чужое время — не трогаем.
+        assert!(!store.release_alert_mark("devA", "alert:e1", t0 + 1).await.unwrap());
+        assert!(!store.try_mark_alert_shown("devA", "alert:e1", t0 + 10, week).await.unwrap());
+        // Своё — снимаем; следующий баннер разрешён.
+        assert!(store.release_alert_mark("devA", "alert:e1", t0).await.unwrap());
+        assert!(store.try_mark_alert_shown("devA", "alert:e1", t0 + 20, week).await.unwrap());
+
+        // Отметка ack (устройство забрало сообщение) переживает снятие
+        // пробуждения: время у неё своё.
+        let meta = r#"{"kind":"chat_message_v1","message":{"convo_id":"c","is_group":false,"message_kind":"text","payload_event_id":"e2","created_at_ms":1}}"#;
+        assert!(store.try_mark_alert_shown("devA", "alert:e2", t0, week).await.unwrap());
+        let seq = store
+            .enqueue("devA", "m2", "cipher", Some(meta), 3600, t0)
+            .await
+            .unwrap()
+            .seq;
+        store.ack("devA", seq, t0 + 500).await.unwrap();
+        assert!(!store.release_alert_mark("devA", "alert:e2", t0).await.unwrap());
+        assert!(!store
+            .try_mark_alert_shown("devA", "alert:e2", t0 + 3600 * 1000, week)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn ack_of_chat_message_marks_it_delivered_for_alert_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RelayStore::open(&dir.path().join("relay.db")).await.unwrap();
+        let t0 = 1_800_000_000_000_i64;
+        let meta = r#"{"kind":"chat_message_v1","message":{"convo_id":"c","is_group":false,"message_kind":"text","payload_event_id":"evt-1","created_at_ms":1}}"#;
+        let seq = store
+            .enqueue("devZ", "m1", "cipher", Some(meta), 3600, t0)
+            .await
+            .unwrap()
+            .seq;
+        // Контроль (квитанция) — без пометки чата: отметки нет.
+        let seq2 = store
+            .enqueue("devZ", "m2", "cipher", None, 3600, t0)
+            .await
+            .unwrap()
+            .seq;
+        store.ack("devZ", seq, t0).await.unwrap();
+        store.ack("devZ", seq2, t0).await.unwrap();
+        let week = 7 * 24 * 60 * 60 * 1000;
+        // Повтор того же сообщения через сутки — баннера нет.
+        assert!(!store
+            .try_mark_alert_shown("devZ", "alert:evt-1", t0 + 24 * 3600 * 1000, week)
+            .await
+            .unwrap());
+        // Другое устройство и другое сообщение — как раньше.
+        assert!(store.try_mark_alert_shown("devY", "alert:evt-1", t0, week).await.unwrap());
+        assert!(store.try_mark_alert_shown("devZ", "alert:evt-2", t0, week).await.unwrap());
+        assert_eq!(delivered_chat_payload_id("мусор"), None);
+        assert_eq!(
+            delivered_chat_payload_id(r#"{"kind":"room_call_sync_v1","message":{"payload_event_id":"x"}}"#),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn open_enables_wal_and_relaxed_sync() {
         let dir = tempfile::tempdir().unwrap();
@@ -8746,6 +9243,40 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].seq, 1);
         assert_eq!(pending[0].msg_id, "msg1");
+    }
+
+    // 🔴 30.11.2026, прод 14:01: один сигнал (один signal_id) рассылается на
+    // все устройства собеседника — запись звонка обязана появиться у КАЖДОГО,
+    // иначе пуш-приглашение на его телефон подавляется как «session not found».
+    #[tokio::test]
+    async fn call_signal_fanout_records_session_for_every_recipient_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let store = RelayStore::open(&path).await.unwrap();
+        let now = 1_700_000_000_000i64;
+        let invite = CallSignalRecord {
+            action: "invite".into(),
+            call_id: "call-fan".into(),
+            call_attempt_id: "call-fan".into(),
+            signal_id: "one-signal".into(),
+            created_at_ms: now,
+        };
+        for dev in ["desktop-a", "desktop-b", "phone"] {
+            assert!(
+                record_call_signal_ok(&store, "caller", dev, &invite, now).await,
+                "{dev}: первый приём сигнала — не дубль"
+            );
+        }
+        for dev in ["desktop-a", "desktop-b", "phone"] {
+            let s = store
+                .get_call_session(dev, "call-fan", "call-fan", now + 10)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{dev}: нет записи звонка"));
+            assert_eq!(s.state, "ringing");
+            // Повтор того же сигнала тому же устройству — по-прежнему дубль.
+            assert!(!record_call_signal_ok(&store, "caller", dev, &invite, now + 20).await);
+        }
     }
 
     #[tokio::test]
@@ -11228,8 +11759,12 @@ mod tests {
         let expired = store.blob_get("b1", now + 1_500).await.unwrap();
         assert!(expired.is_none());
 
-        let removed = store.cleanup_expired_blobs(now + 1_500).await.unwrap();
-        assert!(removed.contains(&"b1.bin".to_string()));
+        let removed = store.blob_expired_batch(now + 1_500, 500).await.unwrap();
+        assert_eq!(removed, vec![("b1".to_string(), "b1.bin".to_string())]);
+        // Строка остаётся, пока вызывающий не удалил файл.
+        assert!(store.blob_rel_path_known("b1.bin").await.unwrap());
+        assert_eq!(store.blob_delete_rows(vec!["b1".to_string()]).await.unwrap(), 1);
+        assert!(!store.blob_rel_path_known("b1.bin").await.unwrap());
 
         // Row should be deleted by cleanup.
         let after = store.blob_get("b1", now + 2_000).await.unwrap();

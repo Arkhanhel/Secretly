@@ -43,11 +43,11 @@ import 'dart:math' as math;
 
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'video_note_recorder.dart';
 import 'voice_recorder_controller.dart' show RecordDrag, RecordGestureTarget;
+import 'record_haptics.dart';
 
 enum VideoNotePhase {
   idle,
@@ -355,8 +355,8 @@ class VideoNoteController implements RecordGestureTarget {
   double get minZoom => _minZoom;
   double get maxZoom => _maxZoom;
 
-  void _buzz(Future<void> Function() f) {
-    if (haptics) unawaited(f());
+  void _buzz(RecordHaptic kind) {
+    if (haptics) RecordHaptics.play(kind);
   }
 
   // ── Жест ─────────────────────────────────────────────────────────────────
@@ -410,11 +410,8 @@ class VideoNoteController implements RecordGestureTarget {
       return;
     }
     if (d.cancelArmed != cancelArmed.value) {
-      _buzz(
-        d.cancelArmed
-            ? HapticFeedback.mediumImpact
-            : HapticFeedback.selectionClick,
-      );
+      // Порог отмены — лёгкий щелчок; обратно — тихо.
+      if (d.cancelArmed) _buzz(RecordHaptic.tick);
       cancelArmed.value = d.cancelArmed;
     }
     drag.value = d.offset;
@@ -495,6 +492,9 @@ class VideoNoteController implements RecordGestureTarget {
     if (_disposed || phase.value != VideoNotePhase.idle) return;
     final session = ++_session;
     phase.value = VideoNotePhase.arming;
+    // Как Telegram: отклик в момент начала, а не когда камера уже пишет
+    // (камера включается заметно дольше микрофона).
+    _buzz(RecordHaptic.start);
     _segments.clear();
     _banked = Duration.zero;
     elapsed.value = Duration.zero;
@@ -532,7 +532,6 @@ class VideoNoteController implements RecordGestureTarget {
     ranges.value = const [VideoNoteRange(0, 0)];
     _startTicker();
     phase.value = VideoNotePhase.holding;
-    _buzz(HapticFeedback.lightImpact);
     // Камера уже пишет — диапазон точно известен. Не ждём: запись не держим.
     _resetZoom();
     if (_interruptedEarly) {
@@ -578,10 +577,10 @@ class VideoNoteController implements RecordGestureTarget {
     final warn = capped >= maxDuration - warnBefore;
     if (warn != nearLimit.value) {
       nearLimit.value = warn;
-      if (warn) _buzz(HapticFeedback.lightImpact);
+      if (warn) _buzz(RecordHaptic.tick);
     }
     if (capped >= maxDuration && _recording && !_busy) {
-      _buzz(HapticFeedback.heavyImpact);
+      _buzz(RecordHaptic.limit);
       _onHint(VideoNoteHint.limitReached);
       unawaited(stopToPreview());
     }
@@ -636,7 +635,7 @@ class VideoNoteController implements RecordGestureTarget {
     drag.value = Offset.zero;
     cancelArmed.value = false;
     phase.value = VideoNotePhase.locked;
-    _buzz(HapticFeedback.mediumImpact);
+    _buzz(RecordHaptic.commit);
   }
 
   /// «Пауза» / «Продолжить» в закреплённой записи.
@@ -651,7 +650,7 @@ class VideoNoteController implements RecordGestureTarget {
         _tick();
         phase.value = VideoNotePhase.paused;
         _reapplyZoom();
-        _buzz(HapticFeedback.selectionClick);
+        _buzz(RecordHaptic.tick);
       } finally {
         _busy = false;
       }
@@ -665,7 +664,7 @@ class VideoNoteController implements RecordGestureTarget {
         ranges.value = [...ranges.value, VideoNoteRange(at, at)];
         _startTicker();
         phase.value = VideoNotePhase.locked;
-        _buzz(HapticFeedback.selectionClick);
+        _buzz(RecordHaptic.tick);
       } catch (_) {
         _onHint(VideoNoteHint.cameraFailed);
       } finally {
@@ -697,7 +696,7 @@ class VideoNoteController implements RecordGestureTarget {
       _disableZoom();
       await _camera.flip();
       front.value = _camera.isFront;
-      _buzz(HapticFeedback.selectionClick);
+      _buzz(RecordHaptic.tick);
       if (wasRecording && phase.value != VideoNotePhase.cancelling) {
         await _openSegment();
         _startTicker();
@@ -723,7 +722,7 @@ class VideoNoteController implements RecordGestureTarget {
       }
     }
     light.value = next;
-    _buzz(HapticFeedback.selectionClick);
+    _buzz(RecordHaptic.tick);
   }
 
   /// «Стоп» (или лимит): остановить и показать по кругу.
@@ -763,7 +762,7 @@ class VideoNoteController implements RecordGestureTarget {
       previewPosition.value = Duration.zero;
       frames.value = List<String?>.filled(frameCount, null);
       phase.value = VideoNotePhase.preview;
-      _buzz(HapticFeedback.lightImpact);
+      _buzz(RecordHaptic.tick);
       await _startPreview();
     } finally {
       _busy = false;
@@ -835,7 +834,7 @@ class VideoNoteController implements RecordGestureTarget {
   Future<void> togglePreviewPlay() async {
     final player = _player;
     if (phase.value != VideoNotePhase.preview || player == null) return;
-    _buzz(HapticFeedback.selectionClick);
+    _buzz(RecordHaptic.tick);
     if (previewPlaying.value) {
       previewPlaying.value = false;
       await player.pause();
@@ -880,7 +879,7 @@ class VideoNoteController implements RecordGestureTarget {
   void trimSettled() {
     final player = _player;
     if (player == null || phase.value != VideoNotePhase.preview) return;
-    _buzz(HapticFeedback.selectionClick);
+    _buzz(RecordHaptic.tick);
     unawaited(player.seek(trim.value.start));
     if (!previewPlaying.value) {
       previewPlaying.value = true;
@@ -891,7 +890,7 @@ class VideoNoteController implements RecordGestureTarget {
   /// «Переснять»: снятое удаляется, кнопка снова готова.
   Future<void> retake() async {
     if (phase.value != VideoNotePhase.preview) return;
-    _buzz(HapticFeedback.selectionClick);
+    _buzz(RecordHaptic.tick);
     await _discardAll();
     _onHint(VideoNoteHint.retake);
   }
@@ -939,7 +938,7 @@ class VideoNoteController implements RecordGestureTarget {
         _onHint(VideoNoteHint.tooShort);
         return;
       }
-      _buzz(HapticFeedback.mediumImpact);
+      _buzz(RecordHaptic.commit);
       final produce = _produce;
       await _onSend(
         VideoNoteRecorderResult(
@@ -962,7 +961,7 @@ class VideoNoteController implements RecordGestureTarget {
   Future<void> cancel() async {
     final p = phase.value;
     if (p == VideoNotePhase.idle || p == VideoNotePhase.cancelling) return;
-    _buzz(HapticFeedback.heavyImpact);
+    _buzz(RecordHaptic.commit);
     _origin = null;
     phase.value = VideoNotePhase.cancelling;
     await _discardAll(keepPhase: true);
@@ -1015,7 +1014,7 @@ class VideoNoteController implements RecordGestureTarget {
     if ((next - prev).abs() < 0.001) return;
     final atEdge = next == _minZoom || next == _maxZoom;
     if (atEdge || prev.floor() != next.floor()) {
-      _buzz(HapticFeedback.selectionClick);
+      _buzz(RecordHaptic.tick);
     }
     zoom.value = next;
     _applyZoom();

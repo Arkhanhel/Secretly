@@ -22,8 +22,16 @@ void _push() => _nav.currentState!.push(
   ),
 );
 
+/// Ветка перехода задаётся явно: иначе её выбирает машина, на которой идёт
+/// тест (мак — iPhone, Linux-CI — Android).
+void _platformBranch(WidgetTester t, {required bool apple}) {
+  SecretlyPageRoute.debugUseCupertinoOverride = apple;
+  addTearDown(() => SecretlyPageRoute.debugUseCupertinoOverride = null);
+}
+
 void main() {
   testWidgets('iPhone: открытие и закрытие доходят до конца', (t) async {
+    _platformBranch(t, apple: true);
     await t.pumpWidget(_app());
     _push();
     await t.pump();
@@ -43,6 +51,7 @@ void main() {
   testWidgets('iPhone: свайп от края закрывает, короткий — возвращает', (
     t,
   ) async {
+    _platformBranch(t, apple: true);
     await t.pumpWidget(_app());
     _push();
     await t.pumpAndSettle();
@@ -69,6 +78,7 @@ void main() {
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('Android: 150 мс, нижний экран на месте', (t) async {
+    _platformBranch(t, apple: false);
     await t.pumpWidget(_app());
     final homeX = t.getTopLeft(find.text('home')).dx;
     _push();

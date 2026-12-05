@@ -176,6 +176,89 @@ class CallQualityMetrics {
 class WebRtcCallSession {
   WebRtcCallSession();
 
+  // ── ТЗ звонков п. 2.10 `media_quality` (30.11.2026) ───────────────────────
+  // «Адаптивное качество» через applyConstraints в нативном flutter_webrtc —
+  // пустая операция (меняет только громкость), битрейт видео не ограничивался,
+  // голос и видео делили полосу на равных. Под флагом: потолок битрейта и
+  // разрешения видео через параметры отправителя, приоритет голоса.
+  bool Function()? mediaQualityEnabled;
+  bool get _mediaQualityOn => mediaQualityEnabled?.call() == true;
+  RTCRtpSender? _videoLimitsAppliedTo;
+  CallVideoQualityPreset? _videoLimitsPreset;
+  RTCRtpSender? _audioPriorityAppliedTo;
+
+  /// Потолок битрейта видео по пресету качества сети (бит/с).
+  @visibleForTesting
+  static int videoMaxBitrateFor(CallVideoQualityPreset p) {
+    switch (p) {
+      case CallVideoQualityPreset.hd:
+        return 1500000;
+      case CallVideoQualityPreset.sd:
+        return 600000;
+      case CallVideoQualityPreset.low:
+        return 250000;
+    }
+  }
+
+  /// Во сколько раз уменьшить разрешение отправки по пресету.
+  @visibleForTesting
+  static double videoScaleDownFor(CallVideoQualityPreset p) {
+    switch (p) {
+      case CallVideoQualityPreset.hd:
+        return 1.0;
+      case CallVideoQualityPreset.sd:
+        return 1.333;
+      case CallVideoQualityPreset.low:
+        return 2.0;
+    }
+  }
+
+  Future<void> _applySenderVideoLimits(CallVideoQualityPreset preset) async {
+    final sender = _videoSender;
+    if (sender == null) return;
+    if (identical(sender, _videoLimitsAppliedTo) && _videoLimitsPreset == preset) {
+      return;
+    }
+    try {
+      final params = sender.parameters;
+      final encodings = params.encodings;
+      if (encodings == null || encodings.isEmpty) return;
+      for (final e in encodings) {
+        e.maxBitrate = videoMaxBitrateFor(preset);
+        e.scaleResolutionDownBy = videoScaleDownFor(preset);
+      }
+      params.degradationPreference = RTCDegradationPreference.BALANCED;
+      final ok = await sender.setParameters(params);
+      _videoLimitsAppliedTo = sender;
+      _videoLimitsPreset = preset;
+      callLog('WebRTC', 'video sender limits preset=${preset.name} ok=$ok');
+    } catch (e) {
+      // Не поддерживается платформой — не повторяем на каждом тике.
+      _videoLimitsAppliedTo = sender;
+      _videoLimitsPreset = preset;
+      callLog('WebRTC', 'video sender limits failed: $e');
+    }
+  }
+
+  Future<void> _applyAudioPriority() async {
+    final sender = _audioTransceiver?.sender;
+    if (sender == null || identical(sender, _audioPriorityAppliedTo)) return;
+    _audioPriorityAppliedTo = sender;
+    try {
+      final params = sender.parameters;
+      final encodings = params.encodings;
+      if (encodings == null || encodings.isEmpty) return;
+      for (final e in encodings) {
+        e.priority = RTCPriorityType.high;
+        e.networkPriority = RTCPriorityType.high;
+      }
+      final ok = await sender.setParameters(params);
+      callLog('WebRTC', 'audio sender priority=high ok=$ok');
+    } catch (e) {
+      callLog('WebRTC', 'audio sender priority failed: $e');
+    }
+  }
+
   @visibleForTesting
   static CallVideoQualityPreset preferredInitialVideoPreset({
     required bool requestedVideo,
@@ -1408,23 +1491,89 @@ class WebRtcCallSession {
             'Cannot create a replacement offer while a local offer is still pending',
       );
     } else if (signalingState.isNotEmpty && signalingState != 'stable') {
-      final existingSdp = await _readLocalOfferSdp(pc);
-      if (existingSdp != null && existingSdp.isNotEmpty) {
-        callLog(
+      // 🔴 СТАРОЕ ПРЕДЛОЖЕНИЕ ВМЕСТО НОВОГО (30.11.2026, разбор звонка 819).
+      //
+      // Здесь было «взять текущее локальное предложение и отправить». Но в
+      // `have-remote-offer` текущее локальное описание — это ПРОШЛОЕ,
+      // давно отвеченное предложение (у звонящего — аудио из начала
+      // звонка). Android, отвечая на видео-предложение iPhone и включая
+      // камеру, отправлял его заново; iPhone, сам ждавший ответа, уступал
+      // (вежливая сторона), откатывал своё видео и соглашался на «только
+      // звук» — видео с iPhone на Android больше не приходило.
+      //
+      // Теперь ждём, пока текущий обмен закончится (`stable` — обычно доли
+      // секунды: ответ уже строится), и делаем свежее предложение. Не
+      // дождались — честный отказ, как раньше без локального описания.
+      final settled = await _waitForStableSignaling(pc);
+      if (!settled) {
+        callOpLog(
           'WebRTC',
-          'non-stable signalingState=$signalingState; reusing current local offer',
+          'local_offer_deferred_timeout',
+          fields: <String, Object?>{'signalingState': signalingState},
         );
-        return existingSdp;
+        throw CallFailure(
+          CallFailureCode.signalingConflict,
+          message: 'Cannot create local offer in signalingState=$signalingState',
+        );
       }
-      throw CallFailure(
-        CallFailureCode.signalingConflict,
-        message: 'Cannot create local offer in signalingState=$signalingState',
+      callOpLog(
+        'WebRTC',
+        'local_offer_waited_for_stable',
+        fields: <String, Object?>{'from': signalingState},
       );
     }
     final offer = await pc.createOffer({'iceRestart': iceRestart});
     await pc.setLocalDescription(offer);
     return await _readLocalDescriptionSdp(pc, expectedType: 'offer') ??
         offer.sdp;
+  }
+
+  /// `o=` строка SDP: (идентификатор сессии, версия) или `null`.
+  @visibleForTesting
+  static (String, int)? sdpOrigin(String sdp) {
+    final m = RegExp(r'^o=\S+ (\S+) (\d+) ', multiLine: true).firstMatch(sdp);
+    if (m == null) return null;
+    final version = int.tryParse(m.group(2)!);
+    if (version == null) return null;
+    return (m.group(1)!, version);
+  }
+
+  /// Сравнивает версию пришедшего предложения с уже применённым удалённым
+  /// описанием той же сессии: -1 — старее, 0 — то же самое, 1 — новее,
+  /// `null` — сравнить нельзя (другая сессия, нет описания, ошибка).
+  /// Каждое новое описание собеседника увеличивает версию в `o=`, поэтому
+  /// предложение со старой версией — повтор давно отвеченного.
+  Future<int?> compareWithAppliedRemote(String offerSdp) async {
+    final pc = _peerConnection;
+    if (pc == null) return null;
+    final incoming = sdpOrigin(offerSdp);
+    if (incoming == null) return null;
+    String? remoteSdp;
+    try {
+      remoteSdp = (await pc.getRemoteDescription())?.sdp;
+    } catch (_) {
+      return null;
+    }
+    final current = sdpOrigin(remoteSdp ?? '');
+    if (current == null || current.$1 != incoming.$1) return null;
+    return incoming.$2.compareTo(current.$2).sign;
+  }
+
+  /// Ждёт `stable` до [timeout]. `true` — дождались.
+  Future<bool> _waitForStableSignaling(
+    RTCPeerConnection pc, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (!identical(_peerConnection, pc)) return false;
+      final st = await _readSignalingState(pc);
+      // Неизвестное состояние — как раньше: делаем предложение.
+      if (st == 'stable' || st.isEmpty) return true;
+      if (st == 'closed') return false;
+    }
+    return false;
   }
 
   Future<String?> _readLocalDescriptionSdp(
@@ -2816,7 +2965,9 @@ class WebRtcCallSession {
       if (_isVideoEnabled && !transportLost) {
         final nextPreset = _targetPresetForQuality(quality);
         await _applyVideoPreset(nextPreset);
+        if (_mediaQualityOn) await _applySenderVideoLimits(_videoPreset);
       }
+      if (_mediaQualityOn && !transportLost) await _applyAudioPriority();
 
       qualityMetrics.value = CallQualityMetrics(
         rttMs: rttMs,
@@ -2833,6 +2984,13 @@ class WebRtcCallSession {
 
   Future<void> _applyVideoPreset(CallVideoQualityPreset preset) async {
     if (_videoPreset == preset) return;
+    if (_mediaQualityOn) {
+      // П. 2.10: настоящий потолок — параметры отправителя (см. выше);
+      // applyConstraints в нативном flutter_webrtc ничего не делает.
+      _videoPreset = preset;
+      await _applySenderVideoLimits(preset);
+      return;
+    }
     final stream = _localStream;
     if (stream == null) return;
     final tracks = stream.getVideoTracks();

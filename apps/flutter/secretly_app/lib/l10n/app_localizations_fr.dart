@@ -345,6 +345,9 @@ class AppLocalizationsFr extends AppLocalizations {
   String get callStatusCalling => 'Appel...';
 
   @override
+  String get callStatusRingingRemote => 'Ça sonne…';
+
+  @override
   String get callStatusIncoming => 'Entrant...';
 
   @override
@@ -1439,6 +1442,9 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get callRecordCanceled => 'Appel annulé';
+
+  @override
+  String get callRecordNoAnswer => 'Pas de réponse';
 
   @override
   String get callRecordOngoing => 'Appel en cours';
@@ -5549,6 +5555,78 @@ class AppLocalizationsFr extends AppLocalizations {
   String get desktopMediaCancelSend => 'Annuler l’envoi';
 
   @override
+  String get desktopMenuRetrySend => 'Réessayer l’envoi';
+
+  @override
+  String get desktopVoiceNotSent => 'Message vocal non envoyé';
+
+  @override
+  String get desktopContactsGlobalSearch => 'Recherche globale';
+
+  @override
+  String get desktopSettingsNetworkSubtitle => 'Proxy, Tor et routes de secours vers les serveurs';
+
+  @override
+  String get desktopSettingsNetworkKeywords => 'réseau, proxy, socks, tor, orbot, vpn, blocage, miroir, hors ligne, connexion';
+
+  @override
+  String get desktopNetworkOpen => 'Régler le réseau…';
+
+  @override
+  String get desktopProxyLinkTitle => 'Utiliser ce proxy ?';
+
+  @override
+  String desktopProxyLinkBody(String host) {
+    return 'Quand les serveurs Secretly sont injoignables directement, l’app passera par $host. Le propriétaire du proxy ne voit pas le contenu, mais voit que vous utilisez Secretly.';
+  }
+
+  @override
+  String get desktopProxyLinkUse => 'Utiliser';
+
+  @override
+  String get desktopCallsFilterMissed => 'Manqués';
+
+  @override
+  String desktopChatsMissedCalls(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count appels manqués',
+      one: '$count appel manqué',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopOwnDeviceRemoved => 'Cet appareil a été déconnecté de votre compte. Les nouveaux messages n’arrivent plus ici. Les conversations sur l’appareil sont conservées.';
+
+  @override
+  String get desktopThreadMessageGone => 'Message introuvable — il a peut-être été supprimé';
+
+  @override
+  String desktopThreadPinnedOf(int index, int total) {
+    return 'Épinglé $index sur $total';
+  }
+
+  @override
+  String get desktopSendSpoilerOn => 'Masquer en spoiler';
+
+  @override
+  String get desktopSendSpoilerOff => 'Retirer le spoiler';
+
+  @override
+  String get desktopSendViewOnceOn => 'Vue unique';
+
+  @override
+  String get desktopSendViewOnceOff => 'Vue normale';
+
+  @override
+  String get desktopSendCaptionAbove => 'Légende au-dessus';
+
+  @override
+  String get desktopSendCaptionBelow => 'Légende en dessous';
+
+  @override
   String get desktopMediaSending => 'Envoi…';
 
   @override
@@ -5941,6 +6019,11 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get desktopSyncSyncing => 'Synchronisation…';
+
+  @override
+  String desktopSyncLoadingMessages(int count) {
+    return 'Chargement des messages · $count';
+  }
 
   @override
   String get desktopSyncReconnecting => 'Reconnexion…';
@@ -9684,4 +9767,39 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get meToolArrow => 'Flèche';
+
+  @override
+  String get desktopMenuCopyImage => 'Copier l’image';
+
+  @override
+  String get desktopMenuCopyFile => 'Copier le fichier';
+
+  @override
+  String get desktopImageCopied => 'Image copiée';
+
+  @override
+  String desktopFilesCopied(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count fichiers copiés',
+      one: 'Fichier copié',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get desktopCopyMediaFailed => 'Impossible de copier';
+
+  @override
+  String get desktopDropFilesTitle => 'Envoyer sans compression';
+
+  @override
+  String get desktopDropFilesHint => 'En tant que fichiers, en qualité d’origine';
+
+  @override
+  String get desktopDropQuickTitle => 'Envoyer rapidement';
+
+  @override
+  String get desktopDropQuickHint => 'Photos et vidéos, compressées';
 }

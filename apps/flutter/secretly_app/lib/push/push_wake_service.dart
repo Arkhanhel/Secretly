@@ -20,6 +20,12 @@ const String _prefsPushWakeLastAtMsKey = 'push_wake_last_at_ms_v1';
 const String _prefsPushWakeRoomCallsKey = 'push_wake_room_calls_v1';
 const String _prefsPushWakeRecentMsgIdsKey = 'push_wake_recent_msg_ids_v1';
 const String _prefsPushWakeOpenedConvoIdKey = 'push_wake_opened_convo_id_v1';
+const String _prefsPushWakeOpenedConvoAtKey = 'push_wake_opened_convo_at_v1';
+
+/// Сколько живёт запомненное нажатие на уведомление: только чтобы холодный
+/// запуск успел его подхватить. Старше — это уже не нажатие, а остаток:
+/// приложение открывало тот чат при каждом следующем запуске (03.12.2026).
+const int _openedConvoTtlMs = 30 * 1000;
 const String _prefsPushWakeOneToOneCallKey = 'push_wake_one_to_one_call_v1';
 const String _roomCallWakeKind = 'room_call_sync_v1';
 const String _oneToOneCallWakeKind = 'call_invite_v1';
@@ -353,8 +359,11 @@ Future<void> _storeRoomCallHint(
   );
 }
 
-Map<String, int> _readStoredRecentMessageWakes(SharedPreferences prefs) {
-  final raw = (prefs.getString(_prefsPushWakeRecentMsgIdsKey) ?? '').trim();
+Map<String, int> _readStoredRecentMessageWakes(
+  SharedPreferences prefs, {
+  String key = _prefsPushWakeRecentMsgIdsKey,
+}) {
+  final raw = (prefs.getString(key) ?? '').trim();
   if (raw.isEmpty) {
     return <String, int>{};
   }
@@ -383,22 +392,30 @@ Map<String, int> _readStoredRecentMessageWakes(SharedPreferences prefs) {
 
 Future<void> _writeStoredRecentMessageWakes(
   SharedPreferences prefs,
-  Map<String, int> wakes,
-) async {
-  await prefs.setString(_prefsPushWakeRecentMsgIdsKey, jsonEncode(wakes));
+  Map<String, int> wakes, {
+  String key = _prefsPushWakeRecentMsgIdsKey,
+}) async {
+  await prefs.setString(key, jsonEncode(wakes));
 }
+
+/// Пуши, которые система Android уже показала сама (блок `notification` от
+/// relay — «тонкое» уведомление без фото и текста). 27.11.2026: приложение
+/// после расшифровки заменяет такое полным, без второго звука.
+const String _prefsPushWakeOsAlertedMsgIdsKey =
+    'secretly_push_wake_os_alerted_msg_ids_v1';
 
 Future<void> _storeRecentMessageWake(
   SharedPreferences prefs,
   String messageId,
-  int receivedAtMs,
-) async {
+  int receivedAtMs, {
+  String key = _prefsPushWakeRecentMsgIdsKey,
+}) async {
   final normalizedMessageId = messageId.trim();
   if (normalizedMessageId.isEmpty) {
     return;
   }
   final cutoff = receivedAtMs - _recentPushWakeRetentionMs;
-  final wakes = _readStoredRecentMessageWakes(prefs)
+  final wakes = _readStoredRecentMessageWakes(prefs, key: key)
     ..removeWhere((msgId, atMs) => msgId.trim().isEmpty || atMs < cutoff)
     ..[normalizedMessageId] = receivedAtMs;
   if (wakes.length > _maxStoredRecentPushWakeMsgIds) {
@@ -409,7 +426,7 @@ Future<void> _storeRecentMessageWake(
       wakes.remove(entries[index].key);
     }
   }
-  await _writeStoredRecentMessageWakes(prefs, wakes);
+  await _writeStoredRecentMessageWakes(prefs, wakes, key: key);
 }
 
 @pragma('vm:entry-point')
@@ -437,18 +454,44 @@ Future<void> secretlyFirebaseMessagingBackgroundHandler(
     'wake_kind': (message.data['wake_kind'] as Object?)?.toString() ?? '',
     'has_msg_id': message.data.containsKey('msg_id'),
   });
-  await PushWakeService.markWakeHint(message.data);
+  await PushWakeService.markWakeHint(
+    message.data,
+    message.notification != null,
+  );
   // BACKGROUND DRAIN (2026-07-16; decrypt added 2026-07-23): use the push-wake
   // window to FETCH the pending mailbox and, when it is the sole ratchet writer,
   // DECRYPT + persist + notify it right here — so a locked, killed phone shows
   // the message instead of only a contentless banner. Falls back to staging
   // when it cannot decrypt (see BackgroundInboxFetcher). Skips itself when the
   // main isolate is alive. Bounded + never throws.
+  // Э2 (28.11.2026, замер 783): на iPhone этот обработчик выполняется в
+  // ОСНОВНОМ изоляте (плагин зовёт его по главному каналу), и iOS замораживает
+  // приложение, как только он вернулся. Фоновый проход видел отметку «жив» и
+  // выходил за 12 мс — основной изолят успевал запросить ящик, но не разобрать
+  // его. Теперь, если основной изолят здесь и доля включена, ждём, пока он сам
+  // заберёт, разберёт и отправит «доставлено» (не дольше 20 с; плагин держит
+  // приложение до 25 с).
+  final mainDrain = PushWakeService.mainIsolateBackgroundDrain;
+  if (mainDrain != null && defaultTargetPlatform == TargetPlatform.iOS) {
+    try {
+      await mainDrain(PushWakeService.iosMainDrainBudget);
+    } catch (_) {}
+    return;
+  }
   await BackgroundInboxFetcher.runFromPushWake();
 }
 
 class PushWakeService {
   PushWakeService._();
+
+  /// Э2: разбор ящика основным изолятом, когда iOS разбудила свёрнутое
+  /// приложение пушем. Ставит [AppController] (только iOS и только при доле
+  /// `bg_receipts_share`), иначе `null` — и работает прежний фоновый проход.
+  static Future<void> Function(Duration budget)? mainIsolateBackgroundDrain;
+
+  /// Сколько основной изолят может занимать пробуждение (плагин сам
+  /// отпускает приложение через 25 с).
+  static const Duration iosMainDrainBudget = Duration(seconds: 20);
 
   static const MethodChannel _androidPushTokenChannel = MethodChannel(
     'secretly/push_token',
@@ -679,7 +722,12 @@ class PushWakeService {
     }
   }
 
-  static Future<void> markWakeHint([Map<Object?, Object?>? data]) async {
+  /// [osAlerted] — система уже показала этот пуш сама (у него был блок
+  /// `notification`).
+  static Future<void> markWakeHint([
+    Map<Object?, Object?>? data,
+    bool osAlerted = false,
+  ]) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_prefsPushWakePendingKey, true);
@@ -687,6 +735,14 @@ class PushWakeService {
     final recentMessageId = ((data?['msg_id'] as String?) ?? '').trim();
     if (recentMessageId.isNotEmpty) {
       await _storeRecentMessageWake(prefs, recentMessageId, now);
+      if (osAlerted) {
+        await _storeRecentMessageWake(
+          prefs,
+          recentMessageId,
+          now,
+          key: _prefsPushWakeOsAlertedMsgIdsKey,
+        );
+      }
     }
     if (data != null) {
       final roomCallHint = _parseRoomCallHintFromData(data, now);
@@ -711,15 +767,53 @@ class PushWakeService {
     }
   }
 
+  /// Показала ли система этот пуш сама в последние минуты (см.
+  /// [markWakeHint]). Не знаем — «нет».
+  static Future<bool> recentMessageWakeOsAlerted(
+    String messageId, {
+    SharedPreferences? prefs,
+  }) async {
+    final id = messageId.trim();
+    if (id.isEmpty) return false;
+    try {
+      final p = prefs ?? await SharedPreferences.getInstance();
+      try {
+        await p.reload();
+      } catch (_) {}
+      final at = _readStoredRecentMessageWakes(
+        p,
+        key: _prefsPushWakeOsAlertedMsgIdsKey,
+      )[id];
+      if (at == null || at <= 0) return false;
+      final age = DateTime.now().millisecondsSinceEpoch - at;
+      return age >= 0 && age < _recentPushWakeRetentionMs;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<String?> consumeOpenedConversationId() async {
     final prefs = await SharedPreferences.getInstance();
     final convoId = (prefs.getString(_prefsPushWakeOpenedConvoIdKey) ?? '')
         .trim();
+    final at = prefs.getInt(_prefsPushWakeOpenedConvoAtKey) ?? 0;
+    await clearOpenedConversationId();
     if (convoId.isEmpty) {
       return null;
     }
-    await prefs.remove(_prefsPushWakeOpenedConvoIdKey);
+    // Без отметки времени (старые сборки) или старше 30 с — остаток
+    // прошлого нажатия, а не нажатие: не открываем.
+    final age = DateTime.now().millisecondsSinceEpoch - at;
+    if (at <= 0 || age < 0 || age > _openedConvoTtlMs) return null;
     return convoId;
+  }
+
+  /// Нажатие на уведомление обработано — забыть его, чтобы следующий
+  /// запуск не открыл тот же чат.
+  static Future<void> clearOpenedConversationId() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefsPushWakeOpenedConvoIdKey);
+    await prefs.remove(_prefsPushWakeOpenedConvoAtKey);
   }
 
   @visibleForTesting
@@ -738,6 +832,10 @@ class PushWakeService {
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefsPushWakeOpenedConvoIdKey, convoId);
+    await prefs.setInt(
+      _prefsPushWakeOpenedConvoAtKey,
+      DateTime.now().millisecondsSinceEpoch,
+    );
     _openedConversationController.add(convoId);
   }
 

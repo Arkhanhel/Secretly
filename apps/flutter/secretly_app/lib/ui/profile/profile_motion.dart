@@ -31,6 +31,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../../storage/file_exists_cache.dart';
+import '../motion/decoration_pacer.dart';
+import '../motion/press_feedback.dart';
 import '../apple_glass.dart'
     show opaquePanelColorFor, panelCardsEnabled, translucentCardsOn;
 import '../premium/cosmetic_animation_scope.dart';
@@ -167,6 +169,15 @@ class ProfileMotionScope extends InheritedWidget {
 
 // ── Живая обложка-узор ────────────────────────────────────────────────────
 
+/// Узор в покое ведёт общий таймер украшений ([PacedTicker]): ≤ 60 к/с,
+/// через 3 с без касаний 30, через 20 с замирает до касания. Раньше обычный
+/// тикер заказывал кадр на КАЖДОЕ обновление экрана (120 Гц) — узор
+/// перерисовывался 30 раз в секунду, но каждый кадр заново считал размытие
+/// островов над обложкой: Xiaomi 04.12.2026 — 108 к/с, растр 9,2 мс,
+/// видеочип 100 %, телефон грелся на любом профиле с узором.
+/// Пока полосы едут (палец, пружина) — по-прежнему каждый кадр.
+const bool kPatternCoverIdlePaced = true;
+
 class PatternCoverView extends StatefulWidget {
   const PatternCoverView({super.key, required this.style, this.animate = true});
 
@@ -180,6 +191,9 @@ class PatternCoverView extends StatefulWidget {
 class _PatternCoverViewState extends State<PatternCoverView>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker = createTicker(_tick);
+
+  /// Покой: шаг узора по общему таймеру украшений.
+  late final PacedTicker _idle = PacedTicker(_idleTick, restsWhenIdle: true);
   final PatternCoverBands _bands = PatternCoverBands();
   final ValueNotifier<int> _frame = ValueNotifier<int>(0);
   Duration _last = Duration.zero;
@@ -236,14 +250,18 @@ class _PatternCoverViewState extends State<PatternCoverView>
     _sync();
   }
 
+  bool get _running => _ticker.isActive || _idle.isActive;
+
   void _sync() {
     if (_allowed(context)) {
       if (!_ticker.isActive) {
+        if (_idle.isActive) _idle.stop();
         _last = Duration.zero;
         _ticker.start();
       }
     } else {
       if (_ticker.isActive) _ticker.stop();
+      if (_idle.isActive) _idle.stop();
       // Без движения — полосы сразу в цели, кадр стоит.
       final target = PatternCoverBands.target(_input(1));
       for (var i = 0; i < 6; i++) {
@@ -259,7 +277,8 @@ class _PatternCoverViewState extends State<PatternCoverView>
   void _wake() {
     if (!mounted) return;
     final want = _allowed(context);
-    if (want != _ticker.isActive) _sync();
+    // Страница двинулась — полосы снова каждый кадр.
+    if (want != _running || (want && !_ticker.isActive)) _sync();
   }
 
   PatternCoverInput _input(double height) {
@@ -288,6 +307,33 @@ class _PatternCoverViewState extends State<PatternCoverView>
       _sincePaint = 0;
       _frame.value++;
     }
+    // Полосы встали — дальше узор ведёт таймер украшений.
+    if (kPatternCoverIdlePaced && _bands.settled) {
+      _ticker.stop();
+      _idleLast = Duration.zero;
+      _idle.start();
+    }
+  }
+
+  Duration _idleLast = Duration.zero;
+
+  /// Шаг покоя: каждый шаг таймера — кадр (он сам ≤ 60/30 к/с).
+  void _idleTick(Duration elapsed) {
+    final dt = ((elapsed - _idleLast).inMicroseconds / 1e6).clamp(0.0, 0.05);
+    _idleLast = elapsed;
+    _time += dt;
+    _bands.step(dt, PatternCoverBands.target(_input(_height)));
+    _sincePaint += dt;
+    // Без таймера украшений (компьютер) тикер обычный — рисуем 30 к/с.
+    if (DecorationPacer.enabled || _sincePaint >= 1 / 30) {
+      _sincePaint = 0;
+      _frame.value++;
+    }
+    if (!_bands.settled) {
+      _idle.stop();
+      _last = Duration.zero;
+      _ticker.start();
+    }
   }
 
   @override
@@ -295,6 +341,7 @@ class _PatternCoverViewState extends State<PatternCoverView>
     ThermalGuard.effectsAllowed.removeListener(_wake);
     _motion?.removeListener(_wake);
     _ticker.dispose();
+    _idle.dispose();
     _frame.dispose();
     super.dispose();
   }
@@ -1200,7 +1247,14 @@ class ProfileFadeUnderHeader extends StatelessWidget {
       // перезапускалось, анимации прыгали в начало).
       final on = offset > 0 && driver.expand <= 0.001;
       final o = on ? ((restTop - offset - line) / 50).clamp(0.0, 1.0) : 1.0;
-      return Opacity(opacity: o, child: IgnorePointer(ignoring: o < 0.2, child: child));
+      return Opacity(
+        opacity: o,
+        child: IgnorePointer(
+          ignoring: o < 0.2,
+          // Э1: кнопки — фигуры одного слоя стекла, пока видны полностью.
+          child: secretlyGlassRow(context, grouped: o >= 0.999, child: child!),
+        ),
+      );
     },
   );
 }
@@ -1365,11 +1419,14 @@ class ProfileMiniIsland extends StatelessWidget {
                     curve: Curves.easeOutCubic,
                   );
                 },
-                child: FrostedHeaderIsland(
-                  radius: 24,
-                  height: 48,
-                  padding: EdgeInsets.zero,
-                  child: child!,
+                // v2: остров — стеклянная кнопка (рост, блик, «желе»).
+                child: PressFeedback(
+                  child: FrostedHeaderIsland(
+                    radius: kTopIslandRadius,
+                    height: kTopIslandHeight,
+                    padding: EdgeInsets.zero,
+                    child: child!,
+                  ),
                 ),
               ),
             ),

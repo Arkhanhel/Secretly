@@ -55,7 +55,7 @@ void main() {
   test('«не слышит» важнее «микрофон выключен»', () {
     // Выключенный себе звук значит, что человек не слышит НИЧЕГО, и состояние
     // его микрофона в этот момент ничего не решает.
-    final i = src.indexOf('call!.deafened\n                      ? FluentIcons.speaker_off_24_filled');
+    final i = src.indexOf('call!.deafened\n                      ? CupertinoIcons.speaker_slash_fill');
     expect(i, greaterThan(0));
   });
 

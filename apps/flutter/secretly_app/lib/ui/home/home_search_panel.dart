@@ -20,6 +20,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../app/app_controller.dart';
+import '../../diagnostics/diag_log.dart';
 import '../../search/smart_search.dart';
 import '../../storage/file_exists_cache.dart';
 import '../animations/page_transitions.dart';
@@ -376,13 +377,24 @@ class _HomeSearchPanelState extends State<HomeSearchPanel> {
       ..removeWhere((c) => c.convoId.startsWith('req:'))
       ..sort((a, b) => b.lastEventAtMs.compareTo(a.lastEventAtMs));
     final found = <_MessageHit>[];
+    // Замер для Т3.5 (27.11.2026): сколько длится поиск по сообщениям всех
+    // чатов. Без запроса и идентификаторов — только длина и счётчики.
+    final watch = Stopwatch()..start();
+    var chats = 0;
     for (final c in ordered.take(60)) {
       if (token != _messageToken || !mounted) return;
+      chats++;
       String? text;
       try {
+        // 27.11.2026 (владелец: «как в списке»): до 2 000 строк чата, как
+        // поиск над списком чатов; было 200 по умолчанию — давнее не
+        // находилось. Новый запрос останавливает просмотр сразу, а не
+        // после текущего чата.
         text = await widget.controller.searchChatFirstMatch(
           convoId: c.convoId,
           query: q,
+          scanLimit: 2000,
+          isCancelled: () => token != _messageToken || !mounted,
         );
       } catch (_) {
         text = null;
@@ -393,6 +405,13 @@ class _HomeSearchPanelState extends State<HomeSearchPanel> {
       }
     }
     if (token != _messageToken || !mounted) return;
+    DiagLog.event('search', 'global_messages_done', {
+      'ms': watch.elapsedMilliseconds,
+      'chats': chats,
+      'of': ordered.length,
+      'hits': found.length,
+      'q_len': q.length,
+    });
     setState(() {
       _messageHits = found;
       _searchingMessages = false;

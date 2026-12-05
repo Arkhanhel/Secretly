@@ -144,9 +144,21 @@ class _CfGlows {
 
   void flush(Canvas c, [bool add = true]) {
     if (_n == 0) return;
+    final sprite = _glowSprite(_cfWhite);
+    if (sprite == null) {
+      // Спрайт ещё загружается (29.11.2026) — те же свечения градиентом.
+      for (var k = 0; k < _n; k++) {
+        final i = k * 4, r = _xf[i] * 32;
+        final argb = _col[k];
+        _glowNoSprite(c, Offset(_xf[i + 2] + r, _xf[i + 3] + r), r,
+            Color(argb | 0xFF000000), ((argb >> 24) & 0xFF) / 255, add && !_fxDay);
+      }
+      _n = 0;
+      return;
+    }
     _p.blendMode = add && !_fxDay ? BlendMode.plus : BlendMode.srcOver;
     c.drawRawAtlas(
-        _glowSprite(_cfWhite),
+        sprite,
         Float32List.sublistView(_xf, 0, _n * 4),
         Float32List.sublistView(_src, 0, _n * 4),
         Int32List.sublistView(_col, 0, _n),

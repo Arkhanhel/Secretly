@@ -26,6 +26,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 
+import 'attachment_risk_dialog.dart' show mayOpenReceivedFile;
 import 'attachment_save.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -38,6 +39,8 @@ import '../../../models/e2e_payload_v1.dart';
 import '../primitives/desktop_snackbar.dart';
 import '../design/motion.dart';
 import '../primitives/motion_widgets.dart';
+import 'desktop_drag_out.dart';
+import 'desktop_media_handoff.dart';
 import 'desktop_media_window.dart';
 
 /// One image entry in the desktop photo viewer's gallery. Carries enough
@@ -67,11 +70,16 @@ class DesktopPhotoViewer extends StatefulWidget {
     required this.controller,
     required this.items,
     required this.initialIndex,
+    this.onForward,
   });
 
   final AppController controller;
   final List<DesktopPhotoItem> items;
   final int initialIndex;
+
+  /// «Переслать» — общий выбор переписки хозяина окна; `null` — кнопки нет.
+  /// Просмотр перед этим закрывается, как в Telegram.
+  final void Function(DesktopPhotoItem item)? onForward;
 
   /// Convenience entry-point. Pushes the viewer as a full-screen modal
   /// dialog with a fade transition. Returns when the user closes it.
@@ -80,6 +88,7 @@ class DesktopPhotoViewer extends StatefulWidget {
     required AppController controller,
     required List<DesktopPhotoItem> items,
     required int initialIndex,
+    void Function(DesktopPhotoItem item)? onForward,
   }) async {
     if (items.isEmpty) return;
     final start = initialIndex.clamp(0, items.length - 1);
@@ -92,6 +101,7 @@ class DesktopPhotoViewer extends StatefulWidget {
         controller: controller,
         items: items,
         initialIndex: start,
+        onForward: onForward,
       ),
     );
     if (inWindow || !context.mounted) return;
@@ -108,6 +118,7 @@ class DesktopPhotoViewer extends StatefulWidget {
           controller: controller,
           items: items,
           initialIndex: initialIndex.clamp(0, items.length - 1),
+          onForward: onForward,
         );
       },
       transitionBuilder: (ctx, anim, secondary, child) =>
@@ -264,6 +275,20 @@ class _DesktopPhotoViewerState extends State<DesktopPhotoViewer> {
       _close();
       return KeyEventResult.handled;
     }
+    // ⌘C / Ctrl+C — снимок в буфер, ⌘S / Ctrl+S — «Сохранить как…»: как в
+    // любом просмотрщике (02.12.2026).
+    final shortcut = desktopViewerShortcut(event);
+    if (shortcut != null) {
+      if (event is KeyRepeatEvent) return KeyEventResult.handled;
+      final item = widget.items[_index];
+      switch (shortcut) {
+        case DesktopViewerShortcut.copy:
+          unawaited(_copyToClipboard(item));
+        case DesktopViewerShortcut.save:
+          unawaited(_saveAs(item));
+      }
+      return KeyEventResult.handled;
+    }
     if (k == LogicalKeyboardKey.arrowRight ||
         k == LogicalKeyboardKey.arrowDown) {
       _next();
@@ -296,26 +321,16 @@ class _DesktopPhotoViewerState extends State<DesktopPhotoViewer> {
       _showToast(l10n.desktopChatsFileUnavailable);
       return;
     }
-    // Flutter's `Clipboard` doesn't accept raw bytes — to interop with the
-    // OS clipboard we shell out. On macOS we use `osascript` to set the
-    // clipboard to the file's image data; this matches Telegram's "Copy
-    // photo" behaviour (the image, not the file URL, ends up in pasteboards).
-    if (Platform.isMacOS) {
-      try {
-        final esc = file.path.replaceAll('"', r'\"');
-        await Process.run('osascript', [
-          '-e',
-          'set the clipboard to (read (POSIX file "$esc") as «class PNGf»)',
-        ]);
-        _showToast(l10n.desktopRoomCopied);
-      } catch (e) {
-        _showToast(l10n.desktopPhotoCopyFailed(desktopErrorText(e)));
-      }
-      return;
-    }
-    // Fallback: copy the path so other apps can paste it.
-    await Clipboard.setData(ClipboardData(text: file.path));
-    _showToast(l10n.desktopGalleryPathCopied);
+    // 🔴 Снимок — в буфер КАРТИНКОЙ на обеих системах (02.12.2026). Раньше
+    // на Mac его клали через `osascript … «class PNGf»`, и JPEG (почти все
+    // фотографии) туда не попадал, а на Windows в буфер уходил ПУТЬ к файлу
+    // в нашем кэше.
+    final ok = await DesktopMediaClipboard.copyImage(
+      file,
+      fileName: _suggestedFileName(item),
+    );
+    if (!mounted) return;
+    _showToast(ok ? l10n.desktopImageCopied : l10n.desktopCopyMediaFailed);
   }
 
   Future<void> _saveAs(DesktopPhotoItem item) async {
@@ -342,6 +357,9 @@ class _DesktopPhotoViewerState extends State<DesktopPhotoViewer> {
     }
   }
 
+  /// «Показать в Finder» — как у файла в ленте: копия в «Загрузки/Secretly»
+  /// под настоящим именем, и Finder (Проводник) выделяет её. Раньше
+  /// открывался наш кэш с файлом `<идентификатор>.bin`.
   Future<void> _revealInFinder(DesktopPhotoItem item) async {
     final file = _files[item.attachment.blobId]?.file ?? await _resolve(item);
     if (file == null) {
@@ -349,30 +367,81 @@ class _DesktopPhotoViewerState extends State<DesktopPhotoViewer> {
       return;
     }
     try {
-      if (Platform.isMacOS) {
-        await Process.run('open', ['-R', file.path]);
-      } else if (Platform.isWindows) {
-        await Process.run('explorer', ['/select,', file.path]);
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [file.parent.path]);
-      } else {
-        await launchUrl(Uri.file(file.parent.path));
-      }
+      final copy = await exportAttachmentToDownloads(
+        file,
+        _suggestedFileName(item),
+      );
+      await revealInFileManager(copy.path);
     } catch (e) {
       _showToast(l10n.desktopPhotoRevealFailed(desktopErrorText(e)));
     }
   }
 
-  String _suggestedFileName(DesktopPhotoItem item) {
-    final mime = (item.attachment.mime ?? '').toLowerCase();
-    var ext = 'jpg';
-    if (mime == 'image/png') ext = 'png';
-    if (mime == 'image/gif') ext = 'gif';
-    if (mime == 'image/webp') ext = 'webp';
-    if (mime == 'image/heic') ext = 'heic';
-    final clean = item.attachment.blobId.replaceAll(RegExp('[^A-Za-z0-9_-]'), '');
-    final short = clean.length > 12 ? clean.substring(0, 12) : clean;
-    return 'secretly-$short.$ext';
+  /// «Открыть в программе» — временной копией под настоящим именем, с тем
+  /// же предупреждением об опасном файле, что у документа из ленты.
+  Future<void> _openExternally(DesktopPhotoItem item) async {
+    final file = _files[item.attachment.blobId]?.file ?? await _resolve(item);
+    if (file == null) {
+      _showToast(l10n.desktopChatsFileUnavailable);
+      return;
+    }
+    if (!mounted) return;
+    try {
+      final allowed = await mayOpenReceivedFile(
+        context,
+        file: file,
+        fileName: item.attachment.filename,
+        mime: item.attachment.mime,
+        blobId: item.attachment.blobId,
+      );
+      if (!allowed || !mounted) return;
+      final opening = await attachmentOpenCopy(
+        file: file,
+        suggestedName: _suggestedFileName(item),
+        blobId: item.attachment.blobId,
+      );
+      final ok = await launchUrl(
+        Uri.file(opening.path),
+        mode: LaunchMode.externalApplication,
+      );
+      if (!ok && mounted) _showToast(l10n.desktopChatsOpenFailed);
+    } catch (e) {
+      if (mounted) _showToast(l10n.desktopChatsOpenFailedShort(desktopErrorText(e)));
+    }
+  }
+
+  /// «Переслать»: просмотр закрывается, выбор переписки — в главном окне.
+  void _forward(DesktopPhotoItem item) {
+    final forward = widget.onForward;
+    if (forward == null) return;
+    _close();
+    forward(item);
+  }
+
+  /// Имя для «Сохранить как…», буфера и перетаскивания — настоящее, под
+  /// которым снимок прислали (как в ленте); придуманное — только если имени
+  /// нет вовсе.
+  String _suggestedFileName(DesktopPhotoItem item) => suggestedAttachmentFileName(
+    fileName: item.attachment.filename,
+    mime: item.attachment.mime,
+    blobId: item.attachment.blobId,
+  );
+
+  /// Снимок утащили мышью из просмотра — наружу уходит копия под настоящим
+  /// именем (`DesktopDragOut`).
+  Future<void> _dragOut(DesktopPhotoItem item) async {
+    if (DesktopDragOut.active.value) return;
+    final file = _files[item.attachment.blobId]?.file;
+    if (file == null) return;
+    try {
+      final out = await exportAttachmentsForHandOff([
+        (file: file, name: _suggestedFileName(item)),
+      ]);
+      if (out.isEmpty) return;
+      await DesktopDragOut.start([for (final f in out) f.path]);
+    } catch (_) {
+      // Не вышло — просто не тащится; снимок остаётся на экране.
+    }
   }
 
   @override
@@ -421,6 +490,7 @@ class _DesktopPhotoViewerState extends State<DesktopPhotoViewer> {
                           resolve: () => _resolve(widget.items[i]),
                           transform: _transformFor(widget.items[i].messageId),
                           onDoubleTap: _resetZoom,
+                          onDragOut: () => _dragOut(widget.items[i]),
                         );
                       },
                     ),
@@ -440,6 +510,10 @@ class _DesktopPhotoViewerState extends State<DesktopPhotoViewer> {
                   onCopy: () => _copyToClipboard(item),
                   onSave: () => _saveAs(item),
                   onReveal: () => _revealInFinder(item),
+                  onOpenExternally: () => _openExternally(item),
+                  onForward: widget.onForward == null
+                      ? null
+                      : () => _forward(item),
                   onZoomIn: () => _zoom(1.2),
                   onZoomOut: () => _zoom(1 / 1.2),
                   onZoomReset: _resetZoom,
@@ -558,6 +632,7 @@ class _PhotoPage extends StatelessWidget {
     required this.resolve,
     required this.transform,
     required this.onDoubleTap,
+    this.onDragOut,
   });
 
   final DesktopPhotoItem item;
@@ -565,6 +640,10 @@ class _PhotoPage extends StatelessWidget {
   final Future<File?> Function() resolve;
   final TransformationController transform;
   final VoidCallback onDoubleTap;
+
+  /// Снимок утащили мышью наружу. Только без приближения: приближенный
+  /// снимок тот же протяг двигает по экрану.
+  final VoidCallback? onDragOut;
 
   @override
   Widget build(BuildContext context) {
@@ -614,14 +693,23 @@ class _PhotoPage extends StatelessWidget {
         boundaryMargin: const EdgeInsets.all(80),
         clipBehavior: Clip.none,
         child: Center(
-          child: Image.file(
-            state!.file!,
-            fit: BoxFit.contain,
-            gaplessPlayback: true,
-            errorBuilder: (ctx, err, st) => const Icon(
-              FluentIcons.image_off_24_regular,
-              color: Colors.white70,
-              size: 48,
+          child: ValueListenableBuilder<Matrix4>(
+            valueListenable: transform,
+            builder: (context, matrix, child) => DesktopDragOutSource(
+              // Тот же протяг ловит и масштаб (2 точки) — успеваем раньше.
+              slop: 2,
+              onDragOut: matrix.getMaxScaleOnAxis() > 1.01 ? null : onDragOut,
+              child: child!,
+            ),
+            child: Image.file(
+              state!.file!,
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+              errorBuilder: (ctx, err, st) => const Icon(
+                FluentIcons.image_off_24_regular,
+                color: Colors.white70,
+                size: 48,
+              ),
             ),
           ),
         ),
@@ -638,6 +726,8 @@ class _Toolbar extends StatelessWidget {
     required this.onCopy,
     required this.onSave,
     required this.onReveal,
+    required this.onOpenExternally,
+    required this.onForward,
     required this.onZoomIn,
     required this.onZoomOut,
     required this.onZoomReset,
@@ -649,6 +739,8 @@ class _Toolbar extends StatelessWidget {
   final VoidCallback onCopy;
   final VoidCallback onSave;
   final VoidCallback onReveal;
+  final VoidCallback onOpenExternally;
+  final VoidCallback? onForward;
   final VoidCallback onZoomIn;
   final VoidCallback onZoomOut;
   final VoidCallback onZoomReset;
@@ -710,19 +802,35 @@ class _Toolbar extends StatelessWidget {
             onTap: onZoomIn,
           ),
           const SizedBox(width: 16),
+          if (onForward != null)
+            _ToolbarButton(
+              key: const ValueKey('photo-viewer-forward'),
+              icon: FluentIcons.share_24_regular,
+              tooltip: l10n.chatMenuForward,
+              onTap: onForward!,
+            ),
           _ToolbarButton(
             icon: FluentIcons.copy_24_regular,
-            tooltip: l10n.desktopPhotoCopy,
+            tooltip: '${l10n.desktopPhotoCopy} (${desktopShortcutLabel('C')})',
             onTap: onCopy,
           ),
           _ToolbarButton(
             icon: FluentIcons.save_24_regular,
-            tooltip: l10n.desktopViewerSaveAs,
+            tooltip:
+                '${l10n.desktopViewerSaveAs} (${desktopShortcutLabel('S')})',
             onTap: onSave,
           ),
           _ToolbarButton(
+            key: const ValueKey('photo-viewer-open-external'),
+            icon: FluentIcons.open_24_regular,
+            tooltip: l10n.desktopViewerOpenExternally,
+            onTap: onOpenExternally,
+          ),
+          _ToolbarButton(
             icon: FluentIcons.folder_24_regular,
-            tooltip: l10n.desktopGalleryRevealFinder,
+            tooltip: Platform.isWindows
+                ? l10n.desktopGalleryRevealExplorer
+                : l10n.desktopGalleryRevealFinder,
             onTap: onReveal,
           ),
           const SizedBox(width: 16),
@@ -739,6 +847,7 @@ class _Toolbar extends StatelessWidget {
 
 class _ToolbarButton extends StatefulWidget {
   const _ToolbarButton({
+    super.key,
     required this.icon,
     required this.tooltip,
     required this.onTap,

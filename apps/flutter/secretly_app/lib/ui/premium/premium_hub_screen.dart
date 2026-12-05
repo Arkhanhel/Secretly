@@ -311,7 +311,8 @@ class _PremiumHubScreenState extends State<PremiumHubScreen>
     final l10n = context.l10n;
     final paid = _paid;
     final pad = MediaQuery.paddingOf(context);
-    final topInset = pad.top + 64;
+    // Шапка (4 + остров) + 12 до содержимого: 64 при 48, 62 при 44 (v2).
+    final topInset = pad.top + 4 + kTopIslandInset + kTopIslandHeight + 12;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: t.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
       child: Scaffold(
@@ -376,8 +377,9 @@ class _PremiumHubScreenState extends State<PremiumHubScreen>
               Positioned(
                 left: 8,
                 right: 8,
-                top: pad.top + 4,
-                height: 48,
+                // v2: 44, как все верхние острова; центр прежний.
+                top: pad.top + 4 + kTopIslandInset,
+                height: kTopIslandHeight,
                 child: _header(t, l10n, paid),
               ),
               if (!paid)
@@ -421,11 +423,11 @@ class _PremiumHubScreenState extends State<PremiumHubScreen>
                 child: GestureDetector(
                   onTap: () => Navigator.of(context).maybePop(),
                   child: FrostedHeaderIsland(
-                    radius: 24,
-                    height: 48,
+                    radius: kTopIslandRadius,
+                    height: kTopIslandHeight,
                     child: SizedBox(
-                      width: 48,
-                      height: 48,
+                      width: kTopIslandHeight,
+                      height: kTopIslandHeight,
                       child: Icon(
                         appleBackIcon(AdaptiveIcons.arrow_back),
                         color: t.fg,
@@ -459,8 +461,8 @@ class _PremiumHubScreenState extends State<PremiumHubScreen>
                     child: GestureDetector(
                       onTap: _restoring ? null : _restore,
                       child: FrostedHeaderIsland(
-                        radius: 24,
-                        height: 48,
+                        radius: kTopIslandRadius,
+                        height: kTopIslandHeight,
                         padding: const EdgeInsets.symmetric(horizontal: 13),
                         child: Center(
                           child: _restoring

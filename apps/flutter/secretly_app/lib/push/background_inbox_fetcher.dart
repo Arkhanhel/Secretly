@@ -4,7 +4,8 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../diagnostics/diag_log.dart';
@@ -13,6 +14,7 @@ import '../security/device_keys.dart';
 import '../security/secure_secrets.dart';
 import '../storage/app_db.dart';
 import 'background_decrypt.dart';
+import 'background_queued_receipt.dart';
 import '../transport/resilient_http_client.dart';
 import '../version/app_package_info.dart';
 import 'background_worker.dart';
@@ -80,6 +82,14 @@ class BackgroundInboxFetcher {
   /// at least every ~10s while it is actually running (foreground or alive
   /// background), so 25s of silence ⇒ it is dead or frozen and cannot drain.
   static const int mainIsolateFreshMs = 25000;
+
+  /// Срок аренды храповика основного изолята — та же величина, что
+  /// `AppController._decryptLeaseTtlMs` (продлевается вместе с отметкой
+  /// живости). 🔴 Н-12 (28.11.2026): уступка ждала только отметку (25 с), а
+  /// аренда держалась ещё 5 с — повторный проход приходил в эту щель,
+  /// получал `bg_decrypt_lease_busy` и складывал конверты нерасшифрованными до
+  /// открытия приложения (журнал 780: 16 конвертов, 2,5 с до конца аренды).
+  static const int mainLeaseTtlMs = 30000;
 
   static const Duration _overallBudget = Duration(seconds: 12);
   static const Duration _httpTimeout = Duration(seconds: 8);
@@ -177,10 +187,11 @@ class BackgroundInboxFetcher {
     final now = DateTime.now().millisecondsSinceEpoch;
     final aliveAt = prefs.getInt(prefsMainIsolateAliveAtMsKey) ?? 0;
     final ageMs = now - aliveAt;
-    if (ageMs >= mainIsolateFreshMs) return true;
+    // Н-12: ждём не отметку, а конец аренды — её продлевают тем же ударом.
+    if (ageMs >= mainLeaseTtlMs) return true;
 
-    // Сколько отметке осталось жить, плюс небольшой запас на разъезд часов.
-    final remainingMs = mainIsolateFreshMs - ageMs + 500;
+    // Сколько аренде осталось жить, плюс небольшой запас на разъезд часов.
+    final remainingMs = mainLeaseTtlMs - ageMs + 500;
     final budgetMs = _overallBudget.inMilliseconds - _workReserve.inMilliseconds;
     if (remainingMs > budgetMs) {
       // Не влезает: уступаем как раньше. Ждать дольше бюджета бессмысленно —
@@ -336,10 +347,13 @@ class BackgroundInboxFetcher {
 
     // Stage ciphertexts. Passphrase strictly read-only: no key present (fresh
     // install pre-registration, keystore hiccup) ⇒ skip silently.
-    final dbPass = await SecureSecrets.create().readDbPassphraseIfExists();
+    final passRead = await SecureSecrets.create().readDbPassphraseWithReason();
+    final dbPass = passRead.value;
     if (dbPass == null) {
       client.close();
-      DiagLog.event('push', 'bg_fetch_skip_no_passphrase', const {});
+      DiagLog.event('push', 'bg_fetch_skip_no_passphrase', {
+        'reason': passRead.reason ?? 'absent',
+      });
       return 'skip_no_passphrase';
     }
     final AppDb db;
@@ -411,6 +425,54 @@ class BackgroundInboxFetcher {
         }
       }
 
+      // Э1: «доставлено» тем же ключом и той же схемой, что фоновая отправка
+      // исходящих (BackgroundWorker): msg_id уже в исходящих, relay отбросит
+      // повтор, если его потом отправит и приложение.
+      Future<bool> sendReceiptOne(BackgroundQueuedReceipt r) async {
+        try {
+          final resp = await sendSignedWithClockRetry((tsMs, _) async {
+            final nonceB64 = AuthSigner.randomNonceB64(bytes: 16);
+            final sigB64 = await AuthSigner.signEd25519B64(
+              identityKeyPair: identityKeyPair,
+              message: AuthSigner.relayHttpSendMessage(
+                fromDeviceId: deviceId,
+                toDeviceId: r.toDeviceId,
+                msgId: r.msgId,
+                ciphertextB64: r.ciphertextB64,
+                ttlSeconds: r.ttlSeconds,
+                transportMetaJson: null,
+                tsMs: tsMs,
+                nonceB64: nonceB64,
+              ),
+            );
+            return client
+                .post(
+                  base.resolve('/v1/send'),
+                  headers: <String, String>{
+                    'content-type': 'application/json',
+                    'x-secretly-device-id': deviceId,
+                    'x-secretly-ts-ms': tsMs.toString(),
+                    'x-secretly-nonce-b64': nonceB64,
+                    'x-secretly-signature-b64': sigB64,
+                    if (AppPackageInfo.buildNumberFromEnv.isNotEmpty)
+                      'x-secretly-client-build':
+                          AppPackageInfo.buildNumberFromEnv,
+                  },
+                  body: jsonEncode(<String, Object?>{
+                    'to_device_id': r.toDeviceId,
+                    'msg_id': r.msgId,
+                    'ciphertext_b64': r.ciphertextB64,
+                    'ttl_seconds': r.ttlSeconds,
+                  }),
+                )
+                .timeout(const Duration(seconds: 4));
+          }, retryOnlyWithin: const Duration(seconds: 1));
+          return resp.statusCode >= 200 && resp.statusCode < 300;
+        } catch (_) {
+          return false;
+        }
+      }
+
       Future<bool> yieldNow() async =>
           stop.stopped || await mainIsolateIsAlive(prefs);
       final decrypted = await BackgroundDecrypt.run(
@@ -423,6 +485,15 @@ class BackgroundInboxFetcher {
         nowMs: DateTime.now().millisecondsSinceEpoch,
         ack: ackOne,
         shouldYield: yieldNow,
+        // Э1 (Android) и Э2 (iPhone, 28.11.2026: замер показал, что iOS будит
+        // приложение на каждый пуш). Одна доля `bg_receipts_share` на обе
+        // платформы: блок `client3` заморожен подписью, отдельная доля iPhone —
+        // это новый блок и выкладка keys.
+        sendReceipt: defaultTargetPlatform == TargetPlatform.android ||
+                defaultTargetPlatform == TargetPlatform.iOS
+            ? sendReceiptOne
+            : null,
+        deadlineMs: stop.startedAtMs + _overallBudget.inMilliseconds,
       );
       if (decrypted != null) {
         DiagLog.event('push', 'bg_fetch_decrypted', {
@@ -463,6 +534,16 @@ class BackgroundInboxFetcher {
         'fetched': items.length,
         'from_seq': fromSeq,
       });
+      // Н-12: сложили, а приложение не открыто — разобрать некому, пока не
+      // придёт новый пуш (дедуп реле тех же конвертов не повторит). Заказать
+      // повторный проход: конверты не подтверждены, реле отдаст их снова.
+      // Частоту держит ограничитель заказов (не чаще раза в минуту).
+      if (staged > 0 && !await mainIsolateIsAlive(prefs)) {
+        await BackgroundWorker.scheduleStandDownRetry(
+          prefs: prefs,
+          delay: const Duration(seconds: 8),
+        );
+      }
       return 'staged_$staged';
     } finally {
       client.close();
@@ -474,4 +555,6 @@ class BackgroundInboxFetcher {
 /// Флаг остановки фонового прохода (вышло время прохода).
 class _PassStop {
   bool stopped = false;
+  /// Начало прохода — от него считается бюджет (Э1: хватит ли на отчёты).
+  final int startedAtMs = DateTime.now().millisecondsSinceEpoch;
 }

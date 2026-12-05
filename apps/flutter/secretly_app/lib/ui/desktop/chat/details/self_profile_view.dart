@@ -6,8 +6,8 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../../../app/app_controller.dart';
 import '../../../../app/elite_badges.dart';
@@ -61,10 +61,15 @@ class SelfProfileView extends StatefulWidget {
     required this.onClose,
     this.onOpenDeviceSettings,
     this.onOpenAppearanceSettings,
+    this.embedded = false,
   });
 
   final AppController controller;
   final VoidCallback onClose;
+
+  /// Раздел «Профиль» в окне настроек (02.12.2026): заголовок и крестик даёт
+  /// само окно, своя шапка панели здесь была бы вторым заголовком.
+  final bool embedded;
 
   /// Открыть настройки на разделе «Сессии и устройства».
   ///
@@ -537,6 +542,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
 
     return Column(
       children: [
+        if (!widget.embedded)
         DetailsHeader(
           title: l10n.desktopProfileMine,
           // Идентификатор переехал под имя (макет): здесь он был бы вторым
@@ -559,6 +565,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                   // чтобы с ним связались, и искать его в «Информации» ниже
                   // приходилось каждый раз.
                   idLine: _c.profileId,
+                  eliteProfileId: _c.profileId,
                   // ◆ «Редактировать» — ПЛИТКОЙ В ВЕРХНЕМ РЯДУ, слева от
                   // обложки (решение владельца 23.09.2026).
                   //
@@ -654,24 +661,24 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                 DetailsActionRow(
                   items: [
                     DetailsActionItem(
-                      icon: FluentIcons.image_24_regular,
+                      icon: CupertinoIcons.photo,
                       label: l10n.desktopChatsPhoto,
                       onPressed: () => unawaited(_pickAvatar()),
                     ),
                     DetailsActionItem(
-                      icon: FluentIcons.circle_24_regular,
+                      icon: CupertinoIcons.circle,
                       label: l10n.desktopProfileFrameShort,
                       onPressed: () => unawaited(_pickCosmetic(frame: true)),
                       active: _c.myFrameId != null,
                     ),
                     DetailsActionItem(
-                      icon: FluentIcons.panel_top_gallery_24_regular,
+                      icon: CupertinoIcons.photo_on_rectangle,
                       label: l10n.desktopProfileCoverShort,
                       onPressed: () => unawaited(_pickCosmetic(frame: false)),
                       active: _c.myCoverId != null,
                     ),
                     DetailsActionItem(
-                      icon: FluentIcons.emoji_24_regular,
+                      icon: CupertinoIcons.smiley,
                       label: l10n.desktopProfileStatus,
                       onPressed: () => unawaited(_pickEmojiStatus()),
                       active: (_c.myEmojiStatus ?? '').isNotEmpty,
@@ -691,7 +698,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                   DetailsInfoSection(
                     children: [
                       DetailsInfoRow(
-                        icon: FluentIcons.color_24_regular,
+                        icon: CupertinoIcons.paintbrush,
                         label: l10n.desktopSettingsAppearanceLabel,
                         value: l10n.desktopProfileAppearanceHint,
                         onTap: widget.onOpenAppearanceSettings,
@@ -702,7 +709,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                   title: l10n.desktopAccountProfile,
                   children: [
                     DetailsInfoRow(
-                      icon: FluentIcons.person_24_regular,
+                      icon: CupertinoIcons.person,
                       label: l10n.desktopProfileName,
                       value: display,
                       onTap: () => unawaited(
@@ -715,7 +722,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                       ),
                     ),
                     DetailsInfoRow(
-                      icon: FluentIcons.text_description_24_regular,
+                      icon: CupertinoIcons.text_alignleft,
                       label: l10n.desktopProfileAbout,
                       value: bio.isEmpty ? l10n.desktopProfileEmpty : bio,
                       multiline: true,
@@ -730,7 +737,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                       ),
                     ),
                     DetailsInfoRow(
-                      icon: FluentIcons.key_24_regular,
+                      icon: CupertinoIcons.lock,
                       label: 'Secretly ID',
                       value: id,
                       copyValue: id,
@@ -745,7 +752,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                     // пояснение. «Проверить контакт» в карточке собеседника
                     // устроен так же.
                     DetailsInfoRow(
-                      icon: FluentIcons.image_24_regular,
+                      icon: CupertinoIcons.photo,
                       value: hasAvatar ? l10n.desktopProfileReplacePhoto : l10n.desktopProfilePickPhoto,
                       // 🔴 «Убрать» убирает ФАЙЛ, выбранный здесь. Фотография,
                       // приехавшая с телефона, файлом на этом компьютере не
@@ -762,7 +769,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                     ),
                     if (hasLocalAvatar)
                       DetailsInfoRow(
-                        icon: FluentIcons.delete_24_regular,
+                        icon: CupertinoIcons.trash,
                         value: l10n.desktopProfileRemovePhoto,
                         label: l10n.desktopProfileInitialsStay,
                         onTap: () => unawaited(_removeAvatar()),
@@ -774,7 +781,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                   title: l10n.desktopProfileAccount,
                   children: [
                     DetailsInfoRow(
-                      icon: FluentIcons.phone_24_regular,
+                      icon: CupertinoIcons.phone,
                       label: l10n.desktopProfileRecovery,
                       value:
                           l10n.desktopProfileRecoveryHint,
@@ -782,7 +789,7 @@ class _SelfProfileViewState extends State<SelfProfileView> {
                     ),
                     if (widget.onOpenDeviceSettings != null)
                       DetailsInfoRow(
-                        icon: FluentIcons.qr_code_24_regular,
+                        icon: CupertinoIcons.qrcode,
                         label: l10n.desktopDevicesTitle,
                         value: l10n.desktopProfileDevicesHint,
                         onTap: widget.onOpenDeviceSettings,
@@ -828,7 +835,7 @@ class _EmojiStatusPickerBodyState extends State<_EmojiStatusPickerBody> {
           DesktopTextField(
             controller: _query,
             hintText: l10n.desktopEmojiSearchHint,
-            prefixIcon: FluentIcons.search_24_regular,
+            prefixIcon: CupertinoIcons.search,
             autofocus: true,
             onChanged: (v) => setState(() => _q = v),
           ),

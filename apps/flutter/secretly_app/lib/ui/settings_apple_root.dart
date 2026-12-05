@@ -24,12 +24,16 @@ import 'whats_new/pen_mark.dart';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
 
 import '../l10n/app_localizations.dart';
 import 'apple_glass.dart';
 import 'haptics.dart';
 import 'icons/app_icons.dart';
 import 'motion/motion.dart';
+import 'motion/press_feedback.dart';
+import 'home/home_islands.dart' show HomeTab;
+import 'home/home_shell_scope.dart';
 import 'settings_icons/settings_glyph_tile.dart';
 import 'settings_root_model.dart';
 import 'widgets/frosted_header_island.dart';
@@ -250,6 +254,25 @@ class _AppleSettingsRootState extends State<AppleSettingsRoot> {
     super.dispose();
   }
 
+  /// Настройки открыты поверх другого экрана — «Назад» закрывает их; живут
+  /// разделом главного экрана — возвращает в «Чаты» (как системный «назад»).
+  bool _canGoBack(BuildContext context) {
+    if (Navigator.of(context).canPop()) return true;
+    final shell = HomeShellScope.maybeOf(context);
+    return shell != null && shell.tab != HomeTab.chats;
+  }
+
+  void _goBack(BuildContext context) {
+    HapticFeedback.selectionClick();
+    _searchFocus.unfocus();
+    final nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.maybePop();
+      return;
+    }
+    HomeShellScope.maybeOf(context)?.select(HomeTab.chats);
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
@@ -276,11 +299,26 @@ class _AppleSettingsRootState extends State<AppleSettingsRoot> {
           ),
         ),
       ),
-      AppleSearchField(
-        controller: _query,
-        focusNode: _searchFocus,
-        hint: l10n.search,
-        onChanged: (_) => setState(() {}),
+      // 29.11.2026 (владелец: «пользователям сложно выходить назад»):
+      // «Назад» — отдельным островком слева от поиска.
+      Row(
+        children: [
+          if (_canGoBack(context)) ...[
+            _BackIsland(
+              tooltip: MaterialLocalizations.of(context).backButtonTooltip,
+              onTap: () => _goBack(context),
+            ),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: AppleSearchField(
+              controller: _query,
+              focusNode: _searchFocus,
+              hint: l10n.search,
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
+        ],
       ),
       const SizedBox(height: 16),
       if (searching)
@@ -723,5 +761,48 @@ class _PressableState extends State<_Pressable> {
       ),
     );
     return widget.merge ? MergeSemantics(child: pressable) : pressable;
+  }
+}
+
+/// Круглый островок «Назад» — того же стекла и высоты, что поле поиска рядом.
+class _BackIsland extends StatelessWidget {
+  const _BackIsland({required this.tooltip, required this.onTap});
+
+  final String tooltip;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Semantics(
+      button: true,
+      label: tooltip,
+      child: Tooltip(
+        message: tooltip,
+        triggerMode: TooltipTriggerMode.longPress,
+        child: PressFeedback(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: appleGlassFieldFill(dark),
+                shape: BoxShape.circle,
+              ),
+              foregroundDecoration: ShapeDecoration(
+                shape: AppleGlassBorder(radius: 19, dark: dark),
+              ),
+              child: Icon(
+                AdaptiveIcons.arrow_back_rounded,
+                size: 20,
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

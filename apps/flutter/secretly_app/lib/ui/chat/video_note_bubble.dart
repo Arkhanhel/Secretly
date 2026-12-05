@@ -18,6 +18,7 @@ import '../../build_variant.dart';
 import '../../media/video_thumbnail_cache.dart';
 import '../../models/e2e_payload_v1.dart';
 import '../l10n.dart';
+import '../motion/decoration_pacer.dart';
 import 'chat_media_circle.dart';
 import 'video_note_playback.dart';
 import 'package:secretly_app/ui/icons/adaptive_icons.dart';
@@ -55,7 +56,16 @@ class VideoNoteBubble extends StatefulWidget {
     this.authorName,
     this.onSoundStart,
     this.hapticsEnabled,
+    this.sideAffordance,
+    this.transcript,
   });
+
+  /// Кнопка сбоку от кружка (расшифровка, 29.11.2026) — со стороны края
+  /// экрана, как у голосовых. Скрыта, пока кружок раскрыт.
+  final Widget? sideAffordance;
+
+  /// Текст расшифровки под кружком; скрыт, пока кружок раскрыт.
+  final Widget? transcript;
 
   final AttachmentEventV1 attachment;
   final bool isMe;
@@ -184,6 +194,20 @@ class _VideoNoteBubbleState extends State<VideoNoteBubble>
     VideoNotePlayback.instance.register(this);
     unawaited(VideoNoteWatched.instance.ensureLoaded());
     if (kVideoToolsAvailable) unawaited(_loadPoster());
+    if (kContentRest) DecorationActivity.resting.addListener(_onContentRest);
+  }
+
+  /// 🔴 Покой ленты (03.12.2026, замер нагрева на Xiaomi): кружок без звука
+  /// по кругу держал отрисовку всего экрана на 14–43 % ядра и видеочип на
+  /// 57–74 %. Без касаний ([DecorationActivity.restAfter]) лента ставит его
+  /// на паузу на текущем кадре, касание продолжает. Раскрытый кружок со
+  /// звуком не трогаем.
+  bool get _contentResting => kContentRest && DecorationActivity.resting.value;
+
+  void _onContentRest() {
+    final c = _feed;
+    if (c == null || !_feedReady) return;
+    unawaited(_contentResting ? c.pause() : c.play());
   }
 
   @override
@@ -239,10 +263,12 @@ class _VideoNoteBubbleState extends State<VideoNoteBubble>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (kContentRest) DecorationActivity.resting.removeListener(_onContentRest);
     _tickerMode?.removeListener(_onTickerMode);
     VideoNotePlayback.instance.deactivate(this);
     VideoNotePlayback.instance.unregister(this);
-    _disposeFeed();
+    // Без перерисовки: в dispose() `mounted` ещё true, а setState уже нельзя.
+    _disposeFeed(rebuild: false);
     _disposeMain();
     _anim.dispose();
     _time.dispose();
@@ -308,7 +334,8 @@ class _VideoNoteBubbleState extends State<VideoNoteBubble>
       }
       await c.setVolume(0);
       await c.setLooping(true);
-      await c.play();
+      // Пришёл в покое (новое сообщение без касаний) — первый кадр, без игры.
+      if (!_contentResting) await c.play();
       if (mounted && identical(_feed, c)) setState(() => _feedReady = true);
     } catch (_) {
       if (identical(_feed, c)) {
@@ -319,11 +346,11 @@ class _VideoNoteBubbleState extends State<VideoNoteBubble>
     }
   }
 
-  void _disposeFeed({bool keepWanted = false}) {
+  void _disposeFeed({bool keepWanted = false, bool rebuild = true}) {
     if (!keepWanted) _feedWanted = false;
     final c = _feed;
     _feed = null;
-    if (_feedReady && mounted) {
+    if (_feedReady && mounted && rebuild) {
       setState(() => _feedReady = false);
     } else {
       _feedReady = false;
@@ -538,14 +565,41 @@ class _VideoNoteBubbleState extends State<VideoNoteBubble>
       child: OverlayPortal(
         controller: _portal,
         overlayChildBuilder: (context) => _MiniPlayerLayer(host: this),
-        child: AnimatedBuilder(
+        child: LayoutBuilder(
+          builder: (context, box) => AnimatedBuilder(
           animation: _t,
           builder: (context, _) {
             final t = _t.value;
             final leftPad = _lerp(widget.isMe ? 48 : 8, 12, t.clamp(0, 1));
             final rightPad = _lerp(widget.isMe ? 8 : 48, 12, t.clamp(0, 1));
-            final maxSide = math.max(0.0, media.size.width - leftPad - rightPad);
+            // 🔴 Ширина — та, что реально дана строке ленты, а не ширина
+            // экрана: в комнате слева аватар, у ленты свои поля, и раскрытый
+            // квадрат вылезал за правый край (владелец 04.12.2026). Боковая
+            // кнопка («переслать») сжимается вместе с исчезновением — её место
+            // тоже не выталкивает квадрат.
+            final width = box.maxWidth.isFinite
+                ? math.min(box.maxWidth, media.size.width)
+                : media.size.width;
+            final sideSlot = widget.sideAffordance == null
+                ? 0.0
+                : _kSideAffordanceSlot * _sideVisible(t);
+            final maxSide = math.max(
+              0.0,
+              width - leftPad - rightPad - sideSlot,
+            );
             final side = math.min(_lerp(smallSide, largeSide, t), maxSide);
+            // Строка ленты может начинаться не от края экрана — раскрытый
+            // квадрат центрируется по экрану, а не по строке (кадр прошлого
+            // расклада; в покое сдвига нет).
+            var shift = 0.0;
+            if (t > 0.001) {
+              final rb = context.findRenderObject();
+              if (rb is RenderBox && rb.attached && rb.hasSize) {
+                final left = rb.localToGlobal(Offset.zero).dx;
+                final rowCenter = left + leftPad + (width - leftPad - rightPad) / 2;
+                shift = (media.size.width / 2 - rowCenter) * t.clamp(0.0, 1.0);
+              }
+            }
             final align = Alignment.lerp(
               widget.isMe ? Alignment.centerRight : Alignment.centerLeft,
               Alignment.center,
@@ -561,16 +615,63 @@ class _VideoNoteBubbleState extends State<VideoNoteBubble>
                   ?widget.header,
                   SizedBox(
                     width: double.infinity,
-                    child: Align(alignment: align, child: _square(side, t)),
+                    child: Transform.translate(
+                      offset: Offset(shift, 0),
+                      child: Align(
+                      alignment: align,
+                      child: widget.sideAffordance == null
+                          ? _square(side, t)
+                          : Row(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                if (widget.isMe) _side(t),
+                                _square(side, t),
+                                if (!widget.isMe) _side(t),
+                              ],
+                            ),
+                      ),
+                    ),
                   ),
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
                     child: widget.footer,
                   ),
+                  if (widget.transcript != null && t < 0.01)
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: math.min(maxSide, math.max(side, 260)),
+                      ),
+                      child: widget.transcript,
+                    ),
                 ],
               ),
             );
           },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Видимая доля боковой кнопки: гаснет за первую четверть раскрытия.
+  static double _sideVisible(double t) => (1 - t * 4).clamp(0.0, 1.0);
+
+  /// Место, которое боковая кнопка занимает рядом с квадратом (с зазором).
+  static const double _kSideAffordanceSlot = 48;
+
+  /// Боковая кнопка: гаснет, сжимается по ширине и не ловит касаний, пока
+  /// кружок раскрывается.
+  Widget _side(double t) {
+    final visible = t < 0.01;
+    final k = _sideVisible(t);
+    return IgnorePointer(
+      ignoring: !visible,
+      child: ClipRect(
+        child: Align(
+          alignment: widget.isMe ? Alignment.centerRight : Alignment.centerLeft,
+          widthFactor: k,
+          child: Opacity(opacity: k, child: widget.sideAffordance),
         ),
       ),
     );

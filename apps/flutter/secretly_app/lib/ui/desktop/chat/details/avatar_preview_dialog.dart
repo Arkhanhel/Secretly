@@ -4,8 +4,8 @@
 import '../../../../l10n/app_localizations.dart';
 import 'dart:io';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 
 import '../../design/tokens.dart';
 import '../../primitives/avatar.dart';
@@ -106,7 +106,7 @@ class _AvatarPreviewDialog extends StatelessWidget {
                           border: Border.all(color: c.borderSubtle),
                         ),
                         child: Icon(
-                          FluentIcons.dismiss_24_regular,
+                          CupertinoIcons.xmark,
                           size: 20,
                           color: c.textPrimary,
                         ),

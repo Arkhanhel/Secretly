@@ -331,6 +331,75 @@ struct PrivacyPayload {
 /// `resumable_upload_share` — доля устройств (0..100), которые отправляют
 /// файлы через сессии реле (`/v1/blob/upload/session`). Остальные — прежней
 /// заливкой одним запросом. Умолчание 0 — ничего не меняется.
+/// Additive (27.11.2026, docs/TZ_AUDIT_REMAINING_2026-11-27.md §0.1): доли
+/// исправлений клиента по аудиту — одним блоком со своей подписью, потому что
+/// подписи прежних блоков заморожены. Все доли по умолчанию 0 (поведение
+/// прежнее); выключение — доля 0 на сервере. Подписываемое сообщение
+/// ЗАМОРОЖЕНО — договор с Dart `client2SigningMessage`; поэтому поля этапов
+/// 2–3 заведены сразу. Старые клиенты блок игнорируют.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct Client2Payload {
+    voice_lane_share: i64,
+    album_pipeline_share: i64,
+    durable_uploads_share: i64,
+    finalize_detach_share: i64,
+    download_raf_share: i64,
+    stable_part_share: i64,
+    quarantine_sql_filter_share: i64,
+    wake_single_flight_share: i64,
+    search_fts_share: i64,
+    streaming_upload_share: i64,
+    issued_at_ms: i64,
+}
+
+/// Блок `client3` (28.11.2026, docs/TZ_DELIVERED_WHEN_CLOSED_2026-11-28.md):
+/// доставка и сессии. `client2` заморожен, поэтому новые доли — своим блоком
+/// со своей подписью. Все по умолчанию 0; старые клиенты блок игнорируют.
+/// Подписываемое сообщение ЗАМОРОЖЕНО — договор с Dart `client3SigningMessage`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct Client3Payload {
+    ratchet_cas_share: i64,
+    nack_store_share: i64,
+    bg_receipts_share: i64,
+    issued_at_ms: i64,
+}
+
+/// Блок `heal1` (29.11.2026, docs/TZ_SESSION_RESET_STORM_2026-11-29.md, Э2):
+/// лишние сбросы сессии. `client3` заморожен, поэтому — своим блоком со своей
+/// подписью. Все по умолчанию 0; старые клиенты блок игнорируют.
+/// Подписываемое сообщение ЗАМОРОЖЕНО — договор с Dart `heal1SigningMessage`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct Heal1Payload {
+    resume_drain_gate_share: i64,
+    force_reset_leader_share: i64,
+    persisted_throttle_share: i64,
+    resend_held_gate_share: i64,
+    issued_at_ms: i64,
+}
+
+/// Блок `calls2` (30.11.2026, docs/TZ_CALLS_STAGE2_CLIENT_2026-11-30.md):
+/// доли исправлений звонков. Свой блок со своей подписью; все по умолчанию 0;
+/// старые клиенты блок игнорируют. Порядок полей и подписываемое сообщение
+/// ЗАМОРОЖЕНЫ — договор с Dart `calls2SigningMessage`; новое поле — блоком `calls3`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct Calls2Payload {
+    recovery_backoff_share: i64,
+    nego_drop_retry_share: i64,
+    signal_priority_share: i64,
+    resend_after_heal_share: i64,
+    ringing_share: i64,
+    ice_batch_share: i64,
+    glare_clock_share: i64,
+    ios_audio_keep_share: i64,
+    media_quality_share: i64,
+    accept_guard_share: i64,
+    group_no_auto_rejoin_share: i64,
+    group_connect_backoff_share: i64,
+    group_hold_on_1to1_share: i64,
+    group_poll_during_talk_share: i64,
+    issued_at_ms: i64,
+}
+
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 struct MediaPayload {
     resumable_upload_share: i64,
@@ -510,6 +579,22 @@ struct ConfigResponse {
     /// Старые клиенты игнорируют оба поля.
     media: MediaPayload,
     media_signature: String,
+    /// Additive (2026-11-27): доли исправлений по аудиту, см. [`Client2Payload`].
+    /// Старые клиенты игнорируют оба поля.
+    client2: Client2Payload,
+    client2_signature: String,
+    /// Additive (2026-11-28): доставка и сессии, см. [`Client3Payload`].
+    /// Старые клиенты игнорируют оба поля.
+    client3: Client3Payload,
+    client3_signature: String,
+    /// Additive (2026-11-29): лишние сбросы сессии, см. [`Heal1Payload`].
+    /// Старые клиенты игнорируют оба поля.
+    heal1: Heal1Payload,
+    heal1_signature: String,
+    /// Additive (2026-11-30): исправления звонков, см. [`Calls2Payload`].
+    /// Старые клиенты игнорируют оба поля.
+    calls2: Calls2Payload,
+    calls2_signature: String,
     /// Additive (2026-10-24): гигиена предключей, см. [`PrekeysPayload`].
     /// Старые клиенты игнорируют оба поля.
     prekeys: PrekeysPayload,
@@ -672,6 +757,60 @@ fn media_signing_message(p: &MediaPayload) -> String {
     format!(
         "secretly-media-v1|{}|{}",
         p.resumable_upload_share, p.issued_at_ms
+    )
+}
+
+/// Каноническое подписываемое сообщение блока `client2`. ОБЯЗАНО совпадать с
+/// Dart `client2SigningMessage` побайтово. Заморожено.
+fn client2_signing_message(p: &Client2Payload) -> String {
+    format!(
+        "secretly-client2-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        p.voice_lane_share, p.album_pipeline_share, p.durable_uploads_share, p.finalize_detach_share, p.download_raf_share, p.stable_part_share, p.quarantine_sql_filter_share, p.wake_single_flight_share, p.search_fts_share, p.streaming_upload_share, p.issued_at_ms,
+    )
+}
+
+/// Каноническое подписываемое сообщение блока `client3`. ОБЯЗАНО совпадать с
+/// Dart `client3SigningMessage` побайтово. Заморожено.
+fn client3_signing_message(p: &Client3Payload) -> String {
+    format!(
+        "secretly-client3-v1|{}|{}|{}|{}",
+        p.ratchet_cas_share, p.nack_store_share, p.bg_receipts_share, p.issued_at_ms,
+    )
+}
+
+/// Каноническое подписываемое сообщение блока `calls2`. ОБЯЗАНО совпадать с
+/// Dart `calls2SigningMessage` побайтово. Заморожено.
+fn calls2_signing_message(p: &Calls2Payload) -> String {
+    format!(
+        "secretly-calls2-v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        p.recovery_backoff_share,
+        p.nego_drop_retry_share,
+        p.signal_priority_share,
+        p.resend_after_heal_share,
+        p.ringing_share,
+        p.ice_batch_share,
+        p.glare_clock_share,
+        p.ios_audio_keep_share,
+        p.media_quality_share,
+        p.accept_guard_share,
+        p.group_no_auto_rejoin_share,
+        p.group_connect_backoff_share,
+        p.group_hold_on_1to1_share,
+        p.group_poll_during_talk_share,
+        p.issued_at_ms,
+    )
+}
+
+/// Каноническое подписываемое сообщение блока `heal1`. ОБЯЗАНО совпадать с
+/// Dart `heal1SigningMessage` побайтово. Заморожено.
+fn heal1_signing_message(p: &Heal1Payload) -> String {
+    format!(
+        "secretly-heal1-v1|{}|{}|{}|{}|{}",
+        p.resume_drain_gate_share,
+        p.force_reset_leader_share,
+        p.persisted_throttle_share,
+        p.resend_held_gate_share,
+        p.issued_at_ms,
     )
 }
 
@@ -1071,6 +1210,69 @@ async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
             .encode(sk.sign(media_signing_message(&media).as_bytes()).to_bytes()),
         None => String::new(),
     };
+    let client2 = Client2Payload {
+        voice_lane_share: state.client2.voice_lane_share,
+        album_pipeline_share: state.client2.album_pipeline_share,
+        durable_uploads_share: state.client2.durable_uploads_share,
+        finalize_detach_share: state.client2.finalize_detach_share,
+        download_raf_share: state.client2.download_raf_share,
+        stable_part_share: state.client2.stable_part_share,
+        quarantine_sql_filter_share: state.client2.quarantine_sql_filter_share,
+        wake_single_flight_share: state.client2.wake_single_flight_share,
+        search_fts_share: state.client2.search_fts_share,
+        streaming_upload_share: state.client2.streaming_upload_share,
+        issued_at_ms: payload.issued_at_ms,
+    };
+    let client2_signature = match state.config_signing_key.as_ref() {
+        Some(sk) => base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(client2_signing_message(&client2).as_bytes()).to_bytes()),
+        None => String::new(),
+    };
+    let client3 = Client3Payload {
+        ratchet_cas_share: state.client3.ratchet_cas_share,
+        nack_store_share: state.client3.nack_store_share,
+        bg_receipts_share: state.client3.bg_receipts_share,
+        issued_at_ms: payload.issued_at_ms,
+    };
+    let client3_signature = match state.config_signing_key.as_ref() {
+        Some(sk) => base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(client3_signing_message(&client3).as_bytes()).to_bytes()),
+        None => String::new(),
+    };
+    let heal1 = Heal1Payload {
+        resume_drain_gate_share: state.heal1.resume_drain_gate_share,
+        force_reset_leader_share: state.heal1.force_reset_leader_share,
+        persisted_throttle_share: state.heal1.persisted_throttle_share,
+        resend_held_gate_share: state.heal1.resend_held_gate_share,
+        issued_at_ms: payload.issued_at_ms,
+    };
+    let heal1_signature = match state.config_signing_key.as_ref() {
+        Some(sk) => base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(heal1_signing_message(&heal1).as_bytes()).to_bytes()),
+        None => String::new(),
+    };
+    let calls2 = Calls2Payload {
+        recovery_backoff_share: state.calls2.recovery_backoff_share,
+        nego_drop_retry_share: state.calls2.nego_drop_retry_share,
+        signal_priority_share: state.calls2.signal_priority_share,
+        resend_after_heal_share: state.calls2.resend_after_heal_share,
+        ringing_share: state.calls2.ringing_share,
+        ice_batch_share: state.calls2.ice_batch_share,
+        glare_clock_share: state.calls2.glare_clock_share,
+        ios_audio_keep_share: state.calls2.ios_audio_keep_share,
+        media_quality_share: state.calls2.media_quality_share,
+        accept_guard_share: state.calls2.accept_guard_share,
+        group_no_auto_rejoin_share: state.calls2.group_no_auto_rejoin_share,
+        group_connect_backoff_share: state.calls2.group_connect_backoff_share,
+        group_hold_on_1to1_share: state.calls2.group_hold_on_1to1_share,
+        group_poll_during_talk_share: state.calls2.group_poll_during_talk_share,
+        issued_at_ms: payload.issued_at_ms,
+    };
+    let calls2_signature = match state.config_signing_key.as_ref() {
+        Some(sk) => base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(calls2_signing_message(&calls2).as_bytes()).to_bytes()),
+        None => String::new(),
+    };
     let stickers = StickersPayload {
         pack_access_percent: state.stickers.pack_access_percent,
         public_publish_percent: state.stickers.public_publish_percent,
@@ -1247,6 +1449,14 @@ async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
             stickers_signature,
             media,
             media_signature,
+            client2,
+            client2_signature,
+            client3,
+            client3_signature,
+            heal1,
+            heal1_signature,
+            calls2,
+            calls2_signature,
             prekeys,
             prekeys_signature,
             server_auth,
@@ -2220,6 +2430,10 @@ struct AppState {
     disappearing: Arc<DisappearingServerConfig>,
     privacy: Arc<PrivacyServerConfig>,
     media: Arc<MediaServerConfig>,
+    client2: Arc<Client2ServerConfig>,
+    client3: Arc<Client3ServerConfig>,
+    heal1: Arc<Heal1ServerConfig>,
+    calls2: Arc<Calls2ServerConfig>,
     stickers: Arc<StickersServerConfig>,
     prekeys: Arc<PrekeysServerConfig>,
     server_auth: Arc<ServerAuthServerConfig>,
@@ -2710,6 +2924,160 @@ impl MediaServerConfig {
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .unwrap_or(0)
                 .clamp(0, 100),
+        }
+    }
+}
+
+/// Источник блока `client2`. Только из `SECRETLY_KEYS_CLIENT2_<ДОЛЯ>` (накладка
+/// `70-client2.conf`); без переменных — всё 0. Опечатка — 0, доли в 0..100.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Client2ServerConfig {
+    voice_lane_share: i64,
+    album_pipeline_share: i64,
+    durable_uploads_share: i64,
+    finalize_detach_share: i64,
+    download_raf_share: i64,
+    stable_part_share: i64,
+    quarantine_sql_filter_share: i64,
+    wake_single_flight_share: i64,
+    search_fts_share: i64,
+    streaming_upload_share: i64,
+}
+
+impl Client2ServerConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let share = |name: &str| {
+            get(&format!("SECRETLY_KEYS_CLIENT2_{name}"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .clamp(0, 100)
+        };
+        Client2ServerConfig {
+            voice_lane_share: share("VOICE_LANE_SHARE"),
+            album_pipeline_share: share("ALBUM_PIPELINE_SHARE"),
+            durable_uploads_share: share("DURABLE_UPLOADS_SHARE"),
+            finalize_detach_share: share("FINALIZE_DETACH_SHARE"),
+            download_raf_share: share("DOWNLOAD_RAF_SHARE"),
+            stable_part_share: share("STABLE_PART_SHARE"),
+            quarantine_sql_filter_share: share("QUARANTINE_SQL_FILTER_SHARE"),
+            wake_single_flight_share: share("WAKE_SINGLE_FLIGHT_SHARE"),
+            search_fts_share: share("SEARCH_FTS_SHARE"),
+            streaming_upload_share: share("STREAMING_UPLOAD_SHARE"),
+        }
+    }
+}
+
+/// Источник блока `client3`. Только из `SECRETLY_KEYS_CLIENT3_<ДОЛЯ>`; без
+/// переменных — всё 0. Опечатка — 0, доли в 0..100.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Client3ServerConfig {
+    ratchet_cas_share: i64,
+    nack_store_share: i64,
+    bg_receipts_share: i64,
+}
+
+impl Client3ServerConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let share = |name: &str| {
+            get(&format!("SECRETLY_KEYS_CLIENT3_{name}"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .clamp(0, 100)
+        };
+        Client3ServerConfig {
+            ratchet_cas_share: share("RATCHET_CAS_SHARE"),
+            nack_store_share: share("NACK_STORE_SHARE"),
+            bg_receipts_share: share("BG_RECEIPTS_SHARE"),
+        }
+    }
+}
+
+/// Источник блока `heal1`. Только из `SECRETLY_KEYS_HEAL1_<ДОЛЯ>`; без
+/// переменных — всё 0. Опечатка — 0, доли в 0..100.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Heal1ServerConfig {
+    resume_drain_gate_share: i64,
+    force_reset_leader_share: i64,
+    persisted_throttle_share: i64,
+    resend_held_gate_share: i64,
+}
+
+impl Heal1ServerConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let share = |name: &str| {
+            get(&format!("SECRETLY_KEYS_HEAL1_{name}"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .clamp(0, 100)
+        };
+        Heal1ServerConfig {
+            resume_drain_gate_share: share("RESUME_DRAIN_GATE_SHARE"),
+            force_reset_leader_share: share("FORCE_RESET_LEADER_SHARE"),
+            persisted_throttle_share: share("PERSISTED_THROTTLE_SHARE"),
+            resend_held_gate_share: share("RESEND_HELD_GATE_SHARE"),
+        }
+    }
+}
+
+/// Источник блока `calls2`. Только из `SECRETLY_KEYS_CALLS2_<ИМЯ>_SHARE`
+/// (накладка `72-calls2.conf`); без переменных — всё 0. Опечатка — 0, доли в 0..100.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Calls2ServerConfig {
+    recovery_backoff_share: i64,
+    nego_drop_retry_share: i64,
+    signal_priority_share: i64,
+    resend_after_heal_share: i64,
+    ringing_share: i64,
+    ice_batch_share: i64,
+    glare_clock_share: i64,
+    ios_audio_keep_share: i64,
+    media_quality_share: i64,
+    accept_guard_share: i64,
+    group_no_auto_rejoin_share: i64,
+    group_connect_backoff_share: i64,
+    group_hold_on_1to1_share: i64,
+    group_poll_during_talk_share: i64,
+}
+
+impl Calls2ServerConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let share = |name: &str| {
+            get(&format!("SECRETLY_KEYS_CALLS2_{name}_SHARE"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .clamp(0, 100)
+        };
+        Calls2ServerConfig {
+            recovery_backoff_share: share("RECOVERY_BACKOFF"),
+            nego_drop_retry_share: share("NEGO_DROP_RETRY"),
+            signal_priority_share: share("SIGNAL_PRIORITY"),
+            resend_after_heal_share: share("RESEND_AFTER_HEAL"),
+            ringing_share: share("RINGING"),
+            ice_batch_share: share("ICE_BATCH"),
+            glare_clock_share: share("GLARE_CLOCK"),
+            ios_audio_keep_share: share("IOS_AUDIO_KEEP"),
+            media_quality_share: share("MEDIA_QUALITY"),
+            accept_guard_share: share("ACCEPT_GUARD"),
+            group_no_auto_rejoin_share: share("GROUP_NO_AUTO_REJOIN"),
+            group_connect_backoff_share: share("GROUP_CONNECT_BACKOFF"),
+            group_hold_on_1to1_share: share("GROUP_HOLD_ON_1TO1"),
+            group_poll_during_talk_share: share("GROUP_POLL_DURING_TALK"),
         }
     }
 }
@@ -7834,6 +8202,10 @@ async fn main() {
         disappearing: Arc::new(DisappearingServerConfig::from_env()),
         privacy: Arc::new(PrivacyServerConfig::from_env()),
         media: Arc::new(MediaServerConfig::from_env()),
+        client2: Arc::new(Client2ServerConfig::from_env()),
+        client3: Arc::new(Client3ServerConfig::from_env()),
+        heal1: Arc::new(Heal1ServerConfig::from_env()),
+        calls2: Arc::new(Calls2ServerConfig::from_env()),
         stickers: Arc::new(StickersServerConfig::from_env()),
         prekeys: Arc::new(PrekeysServerConfig::from_env()),
         server_auth: Arc::new(ServerAuthServerConfig::from_env()),
@@ -8222,6 +8594,10 @@ mod tests {
             disappearing: Arc::new(DisappearingServerConfig::default()),
             privacy: Arc::new(PrivacyServerConfig::default()),
             media: Arc::new(MediaServerConfig::default()),
+            client2: Arc::new(Client2ServerConfig::default()),
+            client3: Arc::new(Client3ServerConfig::default()),
+            heal1: Arc::new(Heal1ServerConfig::default()),
+            calls2: Arc::new(Calls2ServerConfig::default()),
             stickers: Arc::new(StickersServerConfig::default()),
             prekeys: Arc::new(PrekeysServerConfig::default()),
             server_auth: Arc::new(ServerAuthServerConfig::default()),
@@ -8578,6 +8954,243 @@ mod tests {
         assert_eq!(PrivacyServerConfig::from_lookup(get(" 25 ")).pad_send_share, 25);
     }
 
+    /// Блок `client2`: подпись побайтово (тот же образец — в Dart
+    /// `client2_flags_test.dart`), зажим опечаток, умолчание 0.
+    #[test]
+    fn client2_signing_message_is_byte_stable_and_config_clamps() {
+        let p = Client2Payload {
+            voice_lane_share: 1,
+            album_pipeline_share: 2,
+            durable_uploads_share: 3,
+            finalize_detach_share: 4,
+            download_raf_share: 5,
+            stable_part_share: 6,
+            quarantine_sql_filter_share: 7,
+            wake_single_flight_share: 8,
+            search_fts_share: 9,
+            streaming_upload_share: 10,
+            issued_at_ms: 1_760_000_000_123,
+        };
+        assert_eq!(
+            client2_signing_message(&p),
+            "secretly-client2-v1|1|2|3|4|5|6|7|8|9|10|1760000000123"
+        );
+        assert_eq!(
+            Client2ServerConfig::from_lookup(|_| None),
+            Client2ServerConfig::default()
+        );
+        let get = |v: &'static str| {
+            move |k: &str| (k == "SECRETLY_KEYS_CLIENT2_WAKE_SINGLE_FLIGHT_SHARE").then(|| v.to_string())
+        };
+        assert_eq!(Client2ServerConfig::from_lookup(get("150")).wake_single_flight_share, 100);
+        assert_eq!(Client2ServerConfig::from_lookup(get("-3")).wake_single_flight_share, 0);
+        assert_eq!(Client2ServerConfig::from_lookup(get("ten")).wake_single_flight_share, 0);
+        assert_eq!(Client2ServerConfig::from_lookup(get(" 10 ")).wake_single_flight_share, 10);
+        assert_eq!(Client2ServerConfig::from_lookup(get("10")).search_fts_share, 0);
+    }
+
+    #[test]
+    fn heal1_signing_message_is_byte_stable_and_config_clamps() {
+        let p = Heal1Payload {
+            resume_drain_gate_share: 5,
+            force_reset_leader_share: 0,
+            persisted_throttle_share: 25,
+            resend_held_gate_share: 100,
+            issued_at_ms: 1700,
+        };
+        // Тот же образец — в Dart `heal1_flags_test.dart`.
+        assert_eq!(heal1_signing_message(&p), "secretly-heal1-v1|5|0|25|100|1700");
+        assert_eq!(
+            Heal1ServerConfig::from_lookup(|_| None),
+            Heal1ServerConfig::default()
+        );
+        let get = |v: &'static str| {
+            move |k: &str| (k == "SECRETLY_KEYS_HEAL1_RESEND_HELD_GATE_SHARE").then(|| v.to_string())
+        };
+        assert_eq!(Heal1ServerConfig::from_lookup(get("150")).resend_held_gate_share, 100);
+        assert_eq!(Heal1ServerConfig::from_lookup(get("-3")).resend_held_gate_share, 0);
+        assert_eq!(Heal1ServerConfig::from_lookup(get("ten")).resend_held_gate_share, 0);
+        assert_eq!(Heal1ServerConfig::from_lookup(get(" 7 ")).resend_held_gate_share, 7);
+        assert_eq!(Heal1ServerConfig::from_lookup(get("7")).resume_drain_gate_share, 0);
+    }
+
+    #[test]
+    fn client3_signing_message_is_byte_stable_and_config_clamps() {
+        let p = Client3Payload {
+            ratchet_cas_share: 5,
+            nack_store_share: 0,
+            bg_receipts_share: 25,
+            issued_at_ms: 1700,
+        };
+        // Тот же образец — в Dart `stage0_delivery_safety_test.dart`.
+        assert_eq!(client3_signing_message(&p), "secretly-client3-v1|5|0|25|1700");
+        assert_eq!(
+            Client3ServerConfig::from_lookup(|_| None),
+            Client3ServerConfig::default()
+        );
+        let get = |v: &'static str| {
+            move |k: &str| (k == "SECRETLY_KEYS_CLIENT3_NACK_STORE_SHARE").then(|| v.to_string())
+        };
+        assert_eq!(Client3ServerConfig::from_lookup(get("150")).nack_store_share, 100);
+        assert_eq!(Client3ServerConfig::from_lookup(get("-3")).nack_store_share, 0);
+        assert_eq!(Client3ServerConfig::from_lookup(get("ten")).nack_store_share, 0);
+        assert_eq!(Client3ServerConfig::from_lookup(get(" 7 ")).nack_store_share, 7);
+        assert_eq!(Client3ServerConfig::from_lookup(get("7")).ratchet_cas_share, 0);
+    }
+
+    #[test]
+    fn client2_drop_in_names_only_known_variables() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ops/vps/units/secretly-keys.service.d/70-client2.conf"
+        );
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let env: std::collections::HashMap<String, String> = text
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix("Environment="))
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        let mut keys = env.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        let mut want = [
+            "VOICE_LANE_SHARE", "ALBUM_PIPELINE_SHARE", "DURABLE_UPLOADS_SHARE",
+            "FINALIZE_DETACH_SHARE", "DOWNLOAD_RAF_SHARE", "STABLE_PART_SHARE",
+            "QUARANTINE_SQL_FILTER_SHARE", "WAKE_SINGLE_FLIGHT_SHARE",
+            "SEARCH_FTS_SHARE", "STREAMING_UPLOAD_SHARE",
+        ]
+        .iter()
+        .map(|n| format!("SECRETLY_KEYS_CLIENT2_{n}"))
+        .collect::<Vec<_>>();
+        want.sort();
+        assert_eq!(keys, want);
+        // Накладка в репозитории — всё выключено, как умолчание.
+        assert_eq!(
+            Client2ServerConfig::from_lookup(|k| env.get(k).cloned()),
+            Client2ServerConfig::default()
+        );
+    }
+
+    #[test]
+    fn calls2_signing_message_is_byte_stable_and_config_clamps() {
+        let p = Calls2Payload {
+            recovery_backoff_share: 1,
+            nego_drop_retry_share: 2,
+            signal_priority_share: 3,
+            resend_after_heal_share: 4,
+            ringing_share: 5,
+            ice_batch_share: 6,
+            glare_clock_share: 7,
+            ios_audio_keep_share: 8,
+            media_quality_share: 9,
+            accept_guard_share: 10,
+            group_no_auto_rejoin_share: 11,
+            group_connect_backoff_share: 12,
+            group_hold_on_1to1_share: 13,
+            group_poll_during_talk_share: 14,
+            issued_at_ms: 1700,
+        };
+        // Тот же образец — в Dart `calls2_flags_test.dart`.
+        assert_eq!(calls2_signing_message(&p), "secretly-calls2-v1|1|2|3|4|5|6|7|8|9|10|11|12|13|14|1700");
+        assert_eq!(
+            Calls2ServerConfig::from_lookup(|_| None),
+            Calls2ServerConfig::default()
+        );
+        let get = |v: &'static str| {
+            move |k: &str| (k == "SECRETLY_KEYS_CALLS2_RINGING_SHARE").then(|| v.to_string())
+        };
+        assert_eq!(Calls2ServerConfig::from_lookup(get("150")).ringing_share, 100);
+        assert_eq!(Calls2ServerConfig::from_lookup(get("-3")).ringing_share, 0);
+        assert_eq!(Calls2ServerConfig::from_lookup(get("ten")).ringing_share, 0);
+        assert_eq!(Calls2ServerConfig::from_lookup(get(" 7 ")).ringing_share, 7);
+        assert_eq!(Calls2ServerConfig::from_lookup(get("7")).ice_batch_share, 0);
+    }
+
+    /// Накладка `72-calls2.conf`: только известные имена, всё 0.
+    #[test]
+    fn calls2_drop_in_names_only_known_variables() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ops/vps/units/secretly-keys.service.d/72-calls2.conf"
+        );
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let env: std::collections::HashMap<String, String> = text
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix("Environment="))
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        let mut keys = env.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        let mut want = [
+            "RECOVERY_BACKOFF",
+            "NEGO_DROP_RETRY",
+            "SIGNAL_PRIORITY",
+            "RESEND_AFTER_HEAL",
+            "RINGING",
+            "ICE_BATCH",
+            "GLARE_CLOCK",
+            "IOS_AUDIO_KEEP",
+            "MEDIA_QUALITY",
+            "ACCEPT_GUARD",
+            "GROUP_NO_AUTO_REJOIN",
+            "GROUP_CONNECT_BACKOFF",
+            "GROUP_HOLD_ON_1TO1",
+            "GROUP_POLL_DURING_TALK"
+        ]
+        .iter()
+        .map(|n| format!("SECRETLY_KEYS_CALLS2_{n}_SHARE"))
+        .collect::<Vec<_>>();
+        want.sort();
+        assert_eq!(keys, want);
+        assert_eq!(
+            Calls2ServerConfig::from_lookup(|k| env.get(k).cloned()),
+            Calls2ServerConfig::default()
+        );
+    }
+
+    /// Накладка `71-heal1.conf`: только известные имена, всё 0.
+    #[test]
+    fn heal1_drop_in_names_only_known_variables() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ops/vps/units/secretly-keys.service.d/71-heal1.conf"
+        );
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let env: std::collections::HashMap<String, String> = text
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix("Environment="))
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        let mut keys = env.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        let mut want = [
+            "RESUME_DRAIN_GATE_SHARE",
+            "FORCE_RESET_LEADER_SHARE",
+            "PERSISTED_THROTTLE_SHARE",
+            "RESEND_HELD_GATE_SHARE",
+        ]
+        .iter()
+        .map(|n| format!("SECRETLY_KEYS_HEAL1_{n}"))
+        .collect::<Vec<_>>();
+        want.sort();
+        assert_eq!(keys, want);
+        assert_eq!(
+            Heal1ServerConfig::from_lookup(|k| env.get(k).cloned()),
+            Heal1ServerConfig::default()
+        );
+    }
+
     /// Блок `media`: подпись побайтово, зажим опечаток.
     #[test]
     fn media_signing_message_is_byte_stable_and_config_clamps() {
@@ -8621,10 +9234,13 @@ mod tests {
             env.keys().cloned().collect::<Vec<_>>(),
             vec!["SECRETLY_KEYS_MEDIA_RESUMABLE_UPLOAD_SHARE".to_string()]
         );
+        // 27.11.2026: накладка = прод (100), а не умолчание кода (0) — см.
+        // комментарий в самом файле.
         assert_eq!(
-            MediaServerConfig::from_lookup(|k| env.get(k).cloned()),
-            MediaServerConfig::default()
+            MediaServerConfig::from_lookup(|k| env.get(k).cloned()).resumable_upload_share,
+            100
         );
+        assert_eq!(MediaServerConfig::default().resumable_upload_share, 0);
     }
 
     #[test]

@@ -111,6 +111,8 @@ class _FakeController extends AppController {
   Future<String?> searchChatFirstMatch({
     required String convoId,
     required String query,
+    int scanLimit = 200,
+    bool Function()? isCancelled,
   }) async {
     if (convoId == 'alexey' && 'тестировал сборку'.contains(query)) {
       return 'Тестировал сборку, всё ок';
@@ -290,7 +292,8 @@ void main() {
     for (final w in [320.0, 360.0, 375.0, 393.0, 430.0, 440.0]) {
       test('ширина $w', () {
         final g = HomeIslandsGeometry.forWidth(w);
-        expect(g.size, inInclusiveRange(48, 62));
+        // v2 (03.12.2026): 46…56 — острова как у Telegram.
+        expect(g.size, inInclusiveRange(46, 56));
         // Покой: профиль | поиск ... [Чаты|Комнаты], без наложений.
         expect(g.profileLeft + g.size + g.gap,
             closeTo(g.searchIdleLeft, 0.01));
@@ -305,16 +308,18 @@ void main() {
         expect(g.mergedWidth, greaterThan(g.size * 2));
       });
     }
-    test('макет 5C: 393 pt', () {
+    // Макет 5C (58/62/77×52) уменьшен в v2 по разбору против Telegram
+    // (TZ_MOTION_TELEGRAM_2026-12 § 11.5): круги 54, переключатель 58.
+    test('макет 5C: 393 pt (v2)', () {
       final g = HomeIslandsGeometry.forWidth(393);
-      expect(g.size, closeTo(58, 0.01));
-      expect(g.tabsHeight, closeTo(62, 0.01));
-      expect(g.knobWidth, closeTo(77, 0.01));
-      expect(g.knobHeight, closeTo(52, 0.01));
-      expect(g.tabsWidth, closeTo(164, 0.01));
-      expect(g.tabsLeft, closeTo(213, 0.01));
-      expect(g.mergedWidth, closeTo(187, 0.01));
-      expect(g.cancelLeft, closeTo(315, 0.01));
+      expect(g.size, closeTo(54, 0.01));
+      expect(g.tabsHeight, closeTo(58, 0.01));
+      expect(g.knobWidth, closeTo(71.69, 0.01));
+      expect(g.knobHeight, closeTo(48, 0.01));
+      expect(g.tabsWidth, closeTo(153.38, 0.01));
+      expect(g.tabsLeft, closeTo(223.62, 0.01));
+      expect(g.mergedWidth, closeTo(198.31, 0.01));
+      expect(g.cancelLeft, closeTo(319, 0.01));
     });
   });
 
@@ -373,9 +378,9 @@ void main() {
         final tabs = _rect(t, 'island-tabs');
         final profile = _rect(t, 'island-profile');
         expect(profile.left, closeTo(16, 0.5));
-        expect(search.width, closeTo(58, 0.5));
-        expect(tabs.left, closeTo(213, 0.5));
-        expect(tabs.width, closeTo(164, 0.5));
+        expect(search.width, closeTo(54, 0.5));
+        expect(tabs.left, closeTo(223.6, 0.5));
+        expect(tabs.width, closeTo(153.4, 0.5));
         expect(tabs.right, closeTo(393 - 16, 0.5));
         expect(tabs.bottom, lessThanOrEqualTo(852 - 30 + 0.5));
         expect(find.text('Чаты'), findsWidgets); // крупный заголовок
@@ -400,7 +405,7 @@ void main() {
         expect(islands.mode, HomeIslandsMode.merged);
         final merged = _rect(t, 'island-search');
         expect(merged.left, closeTo(16, 0.5));
-        expect(merged.width, closeTo(187, 0.5));
+        expect(merged.width, closeTo(198.3, 0.5));
         expect(find.text('Search'), findsWidgets);
         await _shoot(t, 'islands_${tag}_${bt}_2_merged');
 
@@ -412,12 +417,12 @@ void main() {
         await _settle(t);
         expect(islands.searching, isTrue);
         final field = _rect(t, 'island-search');
-        expect(field.width, closeTo(293, 1));
+        expect(field.width, closeTo(297.4, 1));
         expect(field.bottom, closeTo(852 - 336 - 10 - 3, 0.5));
         // Островок Чаты|Комнаты сжался в круг крестика.
         final x0 = _rect(t, 'island-tabs');
-        expect(x0.width, closeTo(62, 0.5));
-        expect(x0.left, closeTo(315, 0.5));
+        expect(x0.width, closeTo(58, 0.5));
+        expect(x0.left, closeTo(319, 0.5));
         await _shoot(t, 'islands_${tag}_${bt}_3_search_empty');
 
         // Общий поиск: раскладка «vbhf» → «мира», чат и контакт сразу.
@@ -744,6 +749,55 @@ void main() {
     await _settle(t);
     expect(t.takeException(), isNull);
     await _shoot(t, 'islands_se_search');
+    await t.pumpWidget(const SizedBox());
+    await _settle(t, 3);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  // 🔴 04.12.2026, владелец: «плашка Личных внезапно застревает, особенно
+  // если быстро оттягивать». Быстрый бросок вниз — открыта сразу; бросок
+  // вверх — закрыта; ни разу не остаётся на полпути.
+  testWidgets('«Личные»: быстрый бросок открывает и закрывает без застревания',
+      (t) async {
+    _phone(t, const Size(393, 852));
+    final islands = HomeIslandsController();
+    addTearDown(islands.dispose);
+    final c = _FakeController();
+    await t.pumpWidget(
+      _app(
+        HomeShellScope(
+          tab: HomeTab.chats,
+          select: (_) {},
+          islands: islands,
+          child: ChatsScreen(controller: c),
+        ),
+        Brightness.dark,
+      ),
+    );
+    await _settle(t, 4);
+    double shown() {
+      final f = find.text('Личные');
+      if (f.evaluate().isEmpty) return 0;
+      return t
+          .getSize(find.ancestor(of: f, matching: find.byType(ClipRect)).first)
+          .height;
+    }
+
+    final list = find.byType(ListView).first;
+    await t.fling(list, const Offset(0, 90), 2200);
+    // Пружина доезжает за ~0,7 с — не ждёт конца отскока списка.
+    for (var i = 0; i < 45; i++) {
+      await t.pump(const Duration(milliseconds: 16));
+    }
+    expect(shown(), greaterThan(84));
+    await _settle(t, 6);
+    expect(shown(), closeTo(88, 1.5));
+
+    await t.fling(list, const Offset(0, -80), 2200);
+    for (var i = 0; i < 45; i++) {
+      await t.pump(const Duration(milliseconds: 16));
+    }
+    expect(find.text('Личные'), findsNothing);
+    expect(t.takeException(), isNull);
     await t.pumpWidget(const SizedBox());
     await _settle(t, 3);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));

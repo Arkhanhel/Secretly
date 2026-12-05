@@ -91,6 +91,82 @@ class MusicTagReader {
   }
 }
 
+/// 🔴 ОБЛОЖКА ПЕСНИ (04.12.2026, владелец: «у отправленной музыки нет фото,
+/// которое должно быть на самом деле»).
+///
+/// Картинка уже лежит ВНУТРИ файла (ID3 APIC, MP4 covr) — у отправителя и у
+/// получателя, как только файл скачан. Поэтому в сообщение ничего не
+/// добавляется: старые сборки и протокол не меняются, обложку каждый
+/// телефон достаёт из файла сам.
+///
+/// iPhone и Android — система (AVFoundation / MediaMetadataRetriever, тот же
+/// канал `secretly/music_tags`, метод `artwork`), уже уменьшенная до 256 px.
+/// ПК — библиотека тегов. Старая сборка без метода — просто `null`.
+///
+/// Память по пути файла: тот же пузырь при перестройке получает обложку
+/// сразу ([cached]), без мигания «круг → обложка».
+class MusicArtworkReader {
+  MusicArtworkReader._();
+
+  static const MethodChannel _channel = MethodChannel('secretly/music_tags');
+
+  /// Подмена для тестов.
+  @visibleForTesting
+  static Future<Uint8List?> Function(String path)? readOverride;
+
+  static const int _memoLimit = 48;
+  static final Map<String, Uint8List?> _memo = <String, Uint8List?>{};
+  static final Map<String, Future<Uint8List?>> _inFlight =
+      <String, Future<Uint8List?>>{};
+
+  /// Уже прочитано: `true` — ответ в [cached] (может быть `null`: обложки нет).
+  static bool isKnown(String path) => _memo.containsKey(path);
+
+  static Uint8List? cached(String path) => _memo[path];
+
+  @visibleForTesting
+  static void resetForTest() {
+    _memo.clear();
+    _inFlight.clear();
+  }
+
+  static Future<Uint8List?> read(String path) {
+    if (path.trim().isEmpty || kIsWeb) return Future<Uint8List?>.value(null);
+    if (_memo.containsKey(path)) return Future<Uint8List?>.value(_memo[path]);
+    return _inFlight[path] ??= _readUncached(path).then((bytes) {
+      _inFlight.remove(path);
+      if (_memo.length >= _memoLimit) _memo.remove(_memo.keys.first);
+      _memo[path] = bytes;
+      return bytes;
+    });
+  }
+
+  static Future<Uint8List?> _readUncached(String path) async {
+    final override = readOverride;
+    if (override != null) return override(path);
+    final mobile =
+        defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android;
+    if (!mobile) {
+      try {
+        final tag = await AudioTags.read(path);
+        final pics = tag?.pictures ?? const [];
+        if (pics.isNotEmpty && pics.first.bytes.isNotEmpty) {
+          return pics.first.bytes;
+        }
+      } catch (_) {}
+    }
+    try {
+      final raw = await _channel
+          .invokeMethod<Uint8List>('artwork', <String, Object?>{'path': path})
+          .timeout(MusicTagReader.systemReadTimeout);
+      return (raw == null || raw.isEmpty) ? null : raw;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 /// Подпись из тега без лишних пробелов; пустая — `null`.
 String? normalizeMusicLabel(String? value) {
   if (value == null) return null;

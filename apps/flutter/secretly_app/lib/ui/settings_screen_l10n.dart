@@ -458,6 +458,46 @@ const Map<String, Map<_SettingsLocale, String>> _presetTranslations = {
     _SettingsLocale.fr: 'Orange',
     _SettingsLocale.de: 'Orange',
   },
+  'indicator_silver': {
+    _SettingsLocale.uk: 'Сріблястий',
+    _SettingsLocale.es: 'Plateado',
+    _SettingsLocale.pt: 'Prateado',
+    _SettingsLocale.ptBR: 'Prateado',
+    _SettingsLocale.fr: 'Argenté',
+    _SettingsLocale.de: 'Silber',
+  },
+  'indicator_light_grey': {
+    _SettingsLocale.uk: 'Світло-сірий',
+    _SettingsLocale.es: 'Gris claro',
+    _SettingsLocale.pt: 'Cinza-claro',
+    _SettingsLocale.ptBR: 'Cinza-claro',
+    _SettingsLocale.fr: 'Gris clair',
+    _SettingsLocale.de: 'Hellgrau',
+  },
+  'indicator_grey': {
+    _SettingsLocale.uk: 'Сірий',
+    _SettingsLocale.es: 'Gris',
+    _SettingsLocale.pt: 'Cinza',
+    _SettingsLocale.ptBR: 'Cinza',
+    _SettingsLocale.fr: 'Gris',
+    _SettingsLocale.de: 'Grau',
+  },
+  'indicator_steel': {
+    _SettingsLocale.uk: 'Сталь',
+    _SettingsLocale.es: 'Acero',
+    _SettingsLocale.pt: 'Aço',
+    _SettingsLocale.ptBR: 'Aço',
+    _SettingsLocale.fr: 'Acier',
+    _SettingsLocale.de: 'Stahl',
+  },
+  'indicator_dark_grey': {
+    _SettingsLocale.uk: 'Темно-сірий',
+    _SettingsLocale.es: 'Gris oscuro',
+    _SettingsLocale.pt: 'Cinza-escuro',
+    _SettingsLocale.ptBR: 'Cinza-escuro',
+    _SettingsLocale.fr: 'Gris foncé',
+    _SettingsLocale.de: 'Dunkelgrau',
+  },
 };
 
 const Map<_SettingsLocale, Map<String, String>> _settingsTranslations = {

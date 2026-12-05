@@ -21,18 +21,23 @@
 /// сплошные острова — без чтения фона под ними (дёшево на любом телефоне).
 library;
 
+import 'package:secretly_app/perf/perf_switches.dart';
 import '../whats_new/pen_mark.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../icons/app_icons.dart';
 import '../liquid_glass_flags.dart';
 import '../motion/motion.dart';
+import '../motion/glass_touch.dart';
+import '../motion/marmalade_icons.dart';
 import '../motion/press_feedback.dart';
+import '../motion/spring_value.dart';
 import '../widgets/frosted_header_island.dart'
     show GlassHighlightBorderPainter, MatteIslandLook, kMatteIslandsLikeChat;
 import '../widgets/app_background.dart' show AppBackground;
@@ -134,7 +139,14 @@ class HomeIslandsGeometry {
   factory HomeIslandsGeometry.forWidth(double width) {
     // Узкий экран сжимает острова, но не меньше 48 (палец); широкий не
     // раздувает больше 62.
-    final size = (width * 58 / 393).clamp(48.0, 62.0);
+    //
+    // v2 (03.12.2026, разбор против Telegram iOS 26): круги 54 при 393 pt
+    // (переключатель 58, ползунок 72×48) и не больше 56 на широком
+    // Android — было 58/62, а на 411 dp раздувалось до 60,6/64,6. Зазоры
+    // считаются от размера и сжимаются вместе с островами.
+    final size = motionV2Active
+        ? (width * 54 / 393).clamp(46.0, 56.0)
+        : (width * 58 / 393).clamp(48.0, 62.0);
     final margin = (width * 16 / 393).clamp(12.0, 20.0);
     final gap = (size * 10 / 58).clamp(8.0, 12.0);
     return HomeIslandsGeometry._(width, size, margin, gap);
@@ -240,7 +252,8 @@ class HomeIslandsLabels {
 }
 
 class _HomeBottomIslandsState extends State<HomeBottomIslands>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin
+    implements GlassTouchHandle {
   // Своя анимация ползунка — когда оболочка не дала положение ряда.
   late final AnimationController _pos = AnimationController(
     vsync: this,
@@ -252,11 +265,92 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
   static const Curve _popCurve = Cubic(0.3, 1.3, 0.5, 1.0);
   static const Duration _shapeDur = Duration(milliseconds: 550);
 
+  // Движение v2 (docs/TZ_MOTION_TELEGRAM_2026-12.md): палец на вкладке —
+  // линза-ползунок «поднимается» (×1,15, пружина 0,25 с без отскока, как
+  // `LiquidLensView` Telegram), отпустил — опускается (0,4 с). Сама кнопка
+  // вкладки при этом не сжимается: её `PressFeedback` передаёт касание сюда.
+  late final SpringValue _lift = SpringValue(
+    vsync: this,
+    spring: Springs.lensLift,
+  );
+  // Движение v2, «Мармелад» (03.12.2026): линза тянется по СКОРОСТИ ряда
+  // (w = 77·(1 + 0,3·th), h = 52 − 7·th, th = tanh(|v|/700)) — медленный
+  // палец не растягивает её, резкий перелёт растягивает.
+  final ValueNotifier<double> _stretch = ValueNotifier<double>(0);
+  late final Ticker _stretchTicker;
+  double? _stretchPos;
+  Duration _stretchLast = Duration.zero;
+  double _knobW = 77;
+
+  late final Listenable _tick = Listenable.merge([
+    _pos,
+    _lift.animation,
+    _stretch,
+  ]);
+
+  void _wakeStretch() {
+    if (!motionV2Active || _stretchTicker.isActive) return;
+    _stretchPos = _position;
+    _stretchLast = Duration.zero;
+    _stretchTicker.start();
+  }
+
+  void _onStretchTick(Duration elapsed) {
+    final dt = (elapsed - _stretchLast).inMicroseconds / 1e6;
+    _stretchLast = elapsed;
+    if (dt <= 0) return;
+    final pos = _position;
+    final v = (pos - (_stretchPos ?? pos)) / dt;
+    _stretchPos = pos;
+    final target = _tanh((v * _knobW).abs() / 700);
+    final k = 1 - math.exp(-dt.clamp(0.0, 0.05) / 0.05);
+    final next = _stretch.value + (target - _stretch.value) * k;
+    _stretch.value = next < 0.002 && target < 0.002 ? 0 : next;
+    if (_stretch.value == 0 && v.abs() < 1e-3) _stretchTicker.stop();
+  }
+
+  static double _tanh(double x) {
+    final e = math.exp(-2 * x);
+    return (1 - e) / (1 + e);
+  }
+  int? _liftPointer;
+
+  /// Профиль: аватар (ведущий) и стекло под ним растут вместе.
+  final GlassTouchLink _profileLink = GlassTouchLink();
+
+  /// В поиске на месте «Комнат» — крестик: он жмётся как обычная кнопка.
+  @override
+  bool get acceptsPress => widget.controller.mode != HomeIslandsMode.search;
+
+  @override
+  void pressDown(PointerDownEvent e) {
+    if (_liftPointer != null || motionReduced(context)) return;
+    _liftPointer = e.pointer;
+    _lift.to(1, using: Springs.lensLift);
+  }
+
+  @override
+  void pressMove(PointerMoveEvent e) {}
+
+  @override
+  void pressUp(PointerEvent e) {
+    if (e.pointer != _liftPointer) return;
+    pressCancel();
+  }
+
+  @override
+  void pressCancel() {
+    _liftPointer = null;
+    _lift.to(0, using: Springs.lensDrop);
+  }
+
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_onChanged);
+    _stretchTicker = createTicker(_onStretchTick);
     widget.pagePosition?.addListener(_onChanged);
+    _pos.addListener(_wakeStretch);
   }
 
   @override
@@ -283,15 +377,44 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
   }
 
   void _onChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    _wakeStretch();
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_onChanged);
     widget.pagePosition?.removeListener(_onChanged);
+    _lift.dispose();
+    _stretchTicker.dispose();
+    _stretch.dispose();
+    _profileLink.dispose();
     _pos.dispose();
     super.dispose();
+  }
+
+  /// Стекло острова: двигается вместе с кнопкой над ним ([follow]) или
+  /// само ловит касания ([touch] — вся капсула кнопка). Форма дерева
+  /// постоянна: `touch` меняет только `enabled`.
+  Widget _withTouch({
+    required Widget child,
+    GlassTouchLink? follow,
+    bool? touch,
+  }) {
+    if (follow != null) return GlassTouchFollower(link: follow, child: child);
+    if (touch == null) return child;
+    return GlassTouch(enabled: touch, child: child);
+  }
+
+  /// Вкладка: касание поднимает линзу ([GlassTouchHandle] — это состояние),
+  /// а не сжимает кнопку. Вне v2 — кнопка как была.
+  Widget _lensScope({required Widget child}) {
+    if (!GlassTouch.active) return child;
+    // Форма дерева постоянна (иначе кнопка пересоздалась бы при входе в
+    // поиск и потеряла превращение в крестик); в поиске [acceptsPress]
+    // = false — крестик жмётся сам.
+    return GlassTouchScope(handle: this, child: child);
   }
 
   void _select(HomeTab tab) {
@@ -308,13 +431,18 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
     final search = mode == HomeIslandsMode.search;
     final merged = mode == HomeIslandsMode.merged;
     final reduce = motionReduced(context);
-    final shapeDur = reduce ? Duration.zero : _shapeDur;
+    // v2: острова меняют форму пружиной островов (0,416 с, отскок 0,39).
+    final v2 = motionV2Active;
+    final shapeCurve = v2 ? Springs.island.curve : _shapeCurve;
+    final shapeDur = reduce
+        ? Duration.zero
+        : (v2 ? Springs.island.settle : _shapeDur);
     final popDur = reduce ? Duration.zero : const Duration(milliseconds: 450);
     final fadeDur = reduce ? Duration.zero : const Duration(milliseconds: 280);
     final palette = _IslandPalette.of(context, glass: widget.glass);
 
     return AnimatedBuilder(
-      animation: _pos,
+      animation: _tick,
       builder: (context, _) => LayoutBuilder(
         builder: (context, constraints) {
           final g = HomeIslandsGeometry.forWidth(constraints.maxWidth);
@@ -333,21 +461,27 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
             required double height,
             Widget child = const SizedBox.expand(),
             bool visible = true,
+            GlassTouchLink? follow,
+            bool? touch,
           }) {
             final cx = left + width / 2;
             return AnimatedPositioned(
               key: key,
               duration: shapeDur,
-              curve: _shapeCurve,
+              curve: shapeCurve,
               left: visible ? left : cx,
               width: visible ? width : 0,
               bottom: visible ? (rowH - height) / 2 : rowH / 2,
               height: visible ? height : 0,
-              child: _IslandSurface(
-                glass: widget.glass,
-                palette: palette,
-                radius: height / 2,
-                child: child,
+              child: _withTouch(
+                follow: follow,
+                touch: touch,
+                child: _IslandSurface(
+                  glass: widget.glass,
+                  palette: palette,
+                  radius: height / 2,
+                  child: child,
+                ),
               ),
             );
           }
@@ -368,11 +502,21 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
             curve: knobVisible ? _popCurve : Curves.easeInCubic,
             builder: (context, vis, _) {
               final kw = g.knobWidth, kh = g.knobHeight;
+              _knobW = kw;
               final x0 = g.chatsKnobLeft, x1 = g.roomsKnobLeft;
               final cx = x0 + (x1 - x0) * pos + kw / 2;
-              final stretch = math.sin(math.pi * pos);
-              final w = (kw + stretch * kw * 0.28) * vis;
-              final h = (kh - stretch * 6) * vis;
+              // Поднятая линза — ×1,15 (Telegram, таб под пальцем).
+              final up = 1 + 0.15 * _lift.value;
+              final double w, h;
+              if (v2) {
+                final th = _stretch.value;
+                w = kw * (1 + 0.3 * th) * vis * up;
+                h = (kh - kh * 7 / 52 * th) * vis * up;
+              } else {
+                final stretch = math.sin(math.pi * pos);
+                w = (kw + stretch * kw * 0.28) * vis * up;
+                h = (kh - stretch * 6) * vis * up;
+              }
               if (w <= 0.5 || h <= 0.5) return const SizedBox.shrink();
               final moving = pos > 0.002 && pos < 0.998;
               return Positioned(
@@ -403,10 +547,11 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
             required double left,
             required bool visible,
             required Widget child,
+            double on = 0,
           }) => AnimatedPositioned(
             key: key,
             duration: shapeDur,
-            curve: _shapeCurve,
+            curve: shapeCurve,
             left: left,
             width: g.knobWidth,
             bottom: (rowH - g.knobHeight) / 2,
@@ -420,7 +565,14 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
                   duration: popDur,
                   curve: _popCurve,
                   scale: visible ? 1 : 0.4,
-                  child: child,
+                  // v2: вкладка под поднятой линзой растёт с ней (×1,15);
+                  // касание поднимает линзу, а не сжимает кнопку.
+                  child: _lensScope(
+                    child: Transform.scale(
+                      scale: 1 + 0.15 * _lift.value * on.clamp(0.0, 1.0),
+                      child: child,
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -436,12 +588,15 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
                 width: s,
                 height: s,
                 visible: !search && !merged,
+                follow: _profileLink,
               ),
               island(
                 key: const ValueKey('island-search'),
                 left: searchLeft,
                 width: searchWidth,
                 height: s,
+                // Закрытая капсула — сама стеклянная кнопка.
+                touch: !search,
                 child: _SearchContent(
                   controller: widget.controller,
                   hint: widget.searchHint,
@@ -468,11 +623,13 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
                 key: const ValueKey('tab-chats'),
                 left: g.chatsKnobLeft,
                 visible: !search,
+                on: chatsOn,
                 child: _TabButton(
                   semantics: widget.labels.chats,
                   label: widget.labels.chats,
                   selected: widget.tab == HomeTab.chats,
                   icon: AppIcons.chatsFilled,
+                  glyph: v2 ? MarmaladeKind.chats : null,
                   color: tint(chatsOn),
                   badge: widget.chatsBadge,
                   palette: palette,
@@ -485,6 +642,7 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
                     ? g.cancelLeft + (g.tabsHeight - g.knobWidth) / 2
                     : g.roomsKnobLeft,
                 visible: true,
+                on: roomsOn,
                 child: _TabButton(
                   semantics: search
                       ? widget.labels.cancel
@@ -492,6 +650,7 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
                   label: widget.labels.rooms,
                   selected: widget.tab == HomeTab.rooms,
                   icon: AppIcons.groupsFilled,
+                  glyph: v2 ? MarmaladeKind.rooms : null,
                   color: tint(roomsOn),
                   badge: search ? 0 : widget.roomsBadge,
                   live: widget.roomLive && !search,
@@ -508,7 +667,7 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
               AnimatedPositioned(
                 key: const ValueKey('island-profile'),
                 duration: shapeDur,
-                curve: _shapeCurve,
+                curve: shapeCurve,
                 left: g.profileLeft,
                 bottom: (rowH - s) / 2,
                 width: s,
@@ -526,7 +685,12 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
                       scale: search ? 0.4 : 1,
                       child: IgnorePointer(
                         ignoring: search,
-                        child: _ProfileButton(
+                        child: GlassTouch(
+                          link: _profileLink,
+                          listen: false,
+                          highlight: false,
+                          shape: const CircleBorder(),
+                          child: _ProfileButton(
                           semantics: widget.labels.profile,
                           palette: palette,
                           merged: merged,
@@ -535,6 +699,7 @@ class _HomeBottomIslandsState extends State<HomeBottomIslands>
                           frame: widget.avatarFrame,
                           size: s,
                           onTap: () => _select(HomeTab.profile),
+                        ),
                         ),
                       ),
                     ),
@@ -685,10 +850,14 @@ class _IslandSurface extends StatelessWidget {
         ],
       );
     }
+    // v2: тень мягче и ближе — остров легче «висит» над списком.
+    final v2 = motionV2Active;
     final shadow = BoxShadow(
-      color: Colors.black.withValues(alpha: palette.dark ? 0.28 : 0.08),
-      blurRadius: 16,
-      offset: const Offset(0, 6),
+      color: Colors.black.withValues(
+        alpha: palette.dark ? (v2 ? 0.22 : 0.28) : (v2 ? 0.06 : 0.08),
+      ),
+      blurRadius: v2 ? 14 : 16,
+      offset: Offset(0, v2 ? 4 : 6),
     );
     final plate = CustomPaint(
       foregroundPainter: palette.frosted
@@ -712,7 +881,7 @@ class _IslandSurface extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: r,
-        child: palette.frosted
+        child: palette.frosted && !PerfOverrides.noBackdrop
             ? BackdropFilter.grouped(
                 filter: islandBackdropFilter(sigmaX: 22, sigmaY: 22),
                 child: plate,
@@ -745,7 +914,11 @@ class _GlassDrop extends StatelessWidget {
         decoration: BoxDecoration(
           color: palette.dropFill,
           borderRadius: BorderRadius.circular(radius),
-          border: Border.all(color: palette.highlight, width: 0.6),
+          // v2: кромка ползунка — волосок.
+          border: Border.all(
+            color: palette.highlight,
+            width: motionV2Active ? 0.5 : 0.6,
+          ),
         ),
       );
     }
@@ -776,12 +949,17 @@ class _TabButton extends StatelessWidget {
     this.cancel = false,
     this.duration = const Duration(milliseconds: 450),
     this.fade = const Duration(milliseconds: 280),
+    this.glyph,
   });
 
   final String semantics;
   final String label;
   final bool selected;
   final IconData icon;
+
+  /// v2: живой значок «Мармелад» вместо [icon] (налит, когда выбран; Комнаты
+  /// в поиске тают в крестик).
+  final MarmaladeKind? glyph;
   final Color color;
   final int badge;
   final _IslandPalette palette;
@@ -804,10 +982,14 @@ class _TabButton extends StatelessWidget {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
-          child: Stack(
+          child: MarmaladeTapArea(
+            child: Stack(
             clipBehavior: Clip.none,
             fit: StackFit.expand,
             children: [
+              if (glyph != null)
+                Center(child: _glyphBody(context, scaler))
+              else ...[
               Center(
                 child: AnimatedOpacity(
                   duration: fade,
@@ -861,6 +1043,7 @@ class _TabButton extends StatelessWidget {
                   ),
                 ),
               ),
+              ],
               // Счётчик непрочитанного — всегда, и на выбранном разделе тоже.
               if (badge > 0)
                 Positioned(
@@ -884,8 +1067,62 @@ class _TabButton extends StatelessWidget {
                 ),
             ],
           ),
+          ),
         ),
       ),
+    );
+  }
+
+  /// v2: живой значок и подпись. В поиске подпись уходит вверх и гаснет,
+  /// значок опускается в середину и тает в крестик (макет «Мармелад»).
+  Widget _glyphBody(BuildContext context, TextScaler scaler) {
+    final reduce = motionReduced(context);
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(end: cancel ? 0 : 1),
+      duration: reduce ? Duration.zero : Springs.island.settle,
+      curve: Springs.island.curve,
+      builder: (context, lb, _) {
+        final l = lb.clamp(0.0, 1.0);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Transform.translate(
+              offset: Offset(0, (1 - lb) * 7.25),
+              child: MarmaladeIcon(
+                glyph!,
+                size: 21,
+                color: color,
+                filled: selected,
+                cancel: cancel,
+                cancelColor: palette.ink,
+              ),
+            ),
+            const SizedBox(height: 3),
+            Transform.translate(
+              offset: Offset(0, -(1 - lb) * 10),
+              child: Transform.scale(
+                scale: math.max(0.0, lb),
+                child: Opacity(
+                  opacity: l,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.fade,
+                    softWrap: false,
+                    textScaler: scaler,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: color,
+                      height: 1.1,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

@@ -73,9 +73,15 @@ class AttachmentService {
   /// месте, чем копировать в изолят.
   static const int offMainThreadMinBytes = 256 * 1024;
 
-  /// Считает [work] в отдельном изоляте, а при любом сбое там — на месте.
-  /// Ошибка самой криптографии (неверная метка подлинности) поэтому всегда
-  /// приходит из расчёта на месте — с тем же типом и текстом, что и раньше.
+  /// Считает [work] в отдельном изоляте, а при сбое самого изолята — на
+  /// месте.
+  ///
+  /// 🔴 27.11.2026 (аудит, п. 5): на месте повторялся ЛЮБОЙ сбой, в том числе
+  /// неверная метка подлинности. Испорченный или подменённый большой файл
+  /// расшифровывался второй раз — уже на главном потоке, до самого места
+  /// порчи: кадры вставали. Такая ошибка — свойство данных, повтор её не
+  /// исправит; она приходит из изолята с тем же типом (см.
+  /// `attachment_crypto_isolate_test.dart`).
   static Future<Uint8List> _offMainThread(
     int size,
     Future<Uint8List> Function() work,
@@ -84,12 +90,129 @@ class AttachmentService {
     try {
       return await Isolate.run(work, debugName: 'attachment-crypto');
     } catch (e) {
+      if (isDataDecryptFailure(e)) rethrow;
       DiagLog.event('attachments', 'crypto_isolate_fallback', {
         'bytes': size,
         'reason': e.runtimeType.toString(),
       });
       return work();
     }
+  }
+
+  /// Ошибка ДАННЫХ при расшифровке: повтор на месте её не исправит (п. 5).
+  /// Сбой самого изолята (не удалось запустить, не передать) сюда не входит.
+  @visibleForTesting
+  static bool isDataDecryptFailure(Object e) {
+    if (e is SecretBoxAuthenticationError) return true;
+    if (e is StateError) {
+      final m = e.message;
+      return m == 'truncated attachment' ||
+          m == 'bad chunk size' ||
+          m == 'ciphertext too short' ||
+          m.startsWith('unsupported attachment version');
+    }
+    return false;
+  }
+
+  /// Размер куска формата v1 по заголовку шифротекста; `null` — не v1.
+  static int? v1ChunkSizeOf(List<int> header) {
+    if (header.length < 10 || !_hasV1Magic(header) || header[5] != 0x01) {
+      return null;
+    }
+    final cs = ByteData.sublistView(
+      Uint8List.fromList(header.sublist(6, 10)),
+    ).getUint32(0, Endian.big);
+    return cs > 0 ? cs : null;
+  }
+
+  /// То же по файлу шифротекста.
+  static Future<int?> v1ChunkSizeOfFile(File ciphertext) async {
+    try {
+      final f = await ciphertext.open();
+      try {
+        return v1ChunkSizeOf(await f.read(10));
+      } finally {
+        await f.close();
+      }
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 🔴 Аудит 27.11.2026, п. 11. У формата v1 нет метки последнего куска:
+  /// шифротекст, обрезанный ровно по границе куска (сломанное хранилище или
+  /// недобросовестное реле), расшифровывается без ошибки — просто короче,
+  /// вплоть до пустого файла. Размер от отправителя ([expected], лежит в
+  /// E2EE-сообщении, подделать его реле не может) это выдаёт.
+  ///
+  /// Старые сборки могли объявить размер до очистки метаданных — тогда файл
+  /// честно короче на произвольную величину. Поэтому отказ только когда
+  /// итог ровно кратен куску: у такого расхождения шанс ≈ 1 к 65 536, а у
+  /// обрезки по границе — всегда. У формата v0 (одна метка на весь файл)
+  /// обрезка невозможна — [chunkSize] `null`, проверки нет.
+  static bool looksTruncatedAtChunkBoundary({
+    required int expected,
+    required int actual,
+    required int? chunkSize,
+  }) {
+    if (chunkSize == null || chunkSize <= 0 || expected <= 0) return false;
+    return actual < expected && actual % chunkSize == 0;
+  }
+
+  /// ТЗ остатка аудита, Т0.2: каким путём ушла загрузка. Без этого нельзя
+  /// сравнивать скорость и решать про потоковую загрузку: путь частями
+  /// (доля в подписанном конфиге), обычный и молчаливый откат на обычный при
+  /// старом реле выглядели в журнале одинаково. Без номеров и точных
+  /// размеров — только ведро.
+  @visibleForTesting
+  static Map<String, Object?> uploadResultFields({
+    required String mode,
+    required String? why,
+    required bool ok,
+    required int bytes,
+    required int encryptMs,
+    required int uploadMs,
+    Object? error,
+  }) => <String, Object?>{
+    'mode': mode,
+    if (why != null) 'why': why,
+    'ok': ok,
+    'size': switch (bytes) {
+      < 1024 * 1024 => '<1M',
+      < 8 * 1024 * 1024 => '1-8M',
+      < 24 * 1024 * 1024 => '8-24M',
+      < 100 * 1024 * 1024 => '24-100M',
+      _ => '>100M',
+    },
+    'encrypt_ms': encryptMs,
+    'upload_ms': uploadMs,
+    if (error != null) 'err': error.runtimeType.toString(),
+  };
+
+  static void logUploadResult({
+    required String mode,
+    required String? why,
+    required bool ok,
+    required int bytes,
+    required int encryptMs,
+    required int uploadMs,
+    Object? error,
+  }) {
+    try {
+      DiagLog.event(
+        'attachments',
+        'upload_result',
+        uploadResultFields(
+          mode: mode,
+          why: why,
+          ok: ok,
+          bytes: bytes,
+          encryptMs: encryptMs,
+          uploadMs: uploadMs,
+          error: error,
+        ),
+      );
+    } catch (_) {}
   }
 
   /// v1: chunked file encryption to avoid loading large files into memory.
@@ -302,45 +425,71 @@ class AttachmentService {
     void Function(int sentBytes, int totalBytes)? onUploadProgress,
     BlobUploadCancelToken? cancelToken,
   }) async {
+    final encryptWatch = Stopwatch()..start();
     final bundle = await encryptForUpload(plaintext, mime: mime);
+    final encryptMs = encryptWatch.elapsedMilliseconds;
     final blobAccessTokenB64 = base64Encode(_randomBytes(_blobAccessTokenLen));
     final cipher = bundle.ciphertext;
+    final uploadWatch = Stopwatch()..start();
+    String? why = resumable ? null : 'flag_off';
     BlobUploadResult? viaSession;
-    if (resumable) {
-      try {
-        viaSession = await blobClient.uploadCiphertextResumable(
-          length: cipher.length,
-          read: (offset, n) async => Uint8List.sublistView(
-            cipher,
-            offset,
-            offset + n,
-          ),
-          ttlSeconds: ttlSeconds,
-          bodySha256B64: await AuthSigner.sha256B64(cipher),
-          accessTokenB64: blobAccessTokenB64,
-          onProgress: onUploadProgress,
-          cancelToken: cancelToken,
-        );
-      } on BlobResumableUnsupported {
-        viaSession = null;
+    try {
+      if (resumable) {
+        try {
+          viaSession = await blobClient.uploadCiphertextResumable(
+            length: cipher.length,
+            read: (offset, n) async => Uint8List.sublistView(
+              cipher,
+              offset,
+              offset + n,
+            ),
+            ttlSeconds: ttlSeconds,
+            bodySha256B64: await AuthSigner.sha256B64(cipher),
+            accessTokenB64: blobAccessTokenB64,
+            onProgress: onUploadProgress,
+            cancelToken: cancelToken,
+          );
+        } on BlobResumableUnsupported {
+          viaSession = null;
+          why = 'relay_unsupported';
+        }
       }
+      final upload =
+          viaSession ??
+          await blobClient.uploadCiphertext(
+            cipher,
+            ttlSeconds: ttlSeconds,
+            accessTokenB64: blobAccessTokenB64,
+          );
+      logUploadResult(
+        mode: viaSession != null ? 'session' : 'plain_mem',
+        why: viaSession != null ? null : why,
+        ok: true,
+        bytes: cipher.length,
+        encryptMs: encryptMs,
+        uploadMs: uploadWatch.elapsedMilliseconds,
+      );
+      return EncryptedAttachment(
+        blobId: upload.blobId,
+        ciphertextSizeBytes: upload.sizeBytes,
+        expiresAtMs: upload.expiresAtMs,
+        fileKeyB64: bundle.fileKeyB64,
+        blobAccessTokenB64: blobAccessTokenB64,
+        mime: mime,
+        debugTag: _randTag(),
+      );
+    } catch (e) {
+      logUploadResult(
+        mode: resumable && why == null ? 'session' : 'plain_mem',
+        why: why,
+        ok: false,
+        bytes: cipher.length,
+        encryptMs: encryptMs,
+        uploadMs: uploadWatch.elapsedMilliseconds,
+        error: e,
+      );
+      rethrow;
     }
-    final upload =
-        viaSession ??
-        await blobClient.uploadCiphertext(
-          cipher,
-          ttlSeconds: ttlSeconds,
-          accessTokenB64: blobAccessTokenB64,
-        );
-    return EncryptedAttachment(
-      blobId: upload.blobId,
-      ciphertextSizeBytes: upload.sizeBytes,
-      expiresAtMs: upload.expiresAtMs,
-      fileKeyB64: bundle.fileKeyB64,
-      blobAccessTokenB64: blobAccessTokenB64,
-      mime: mime,
-      debugTag: _randTag(),
-    );
   }
 
   Future<EncryptedAttachment> encryptFileAndUpload(
@@ -360,12 +509,14 @@ class AttachmentService {
         name: 'AttachmentService',
       );
     }
+    final encryptWatch = Stopwatch()..start();
     final bundle = await encryptFileForUpload(
       plaintextFile,
       tempDir: tempDir,
       chunkSize: chunkSize,
       mime: mime,
     );
+    final encryptMs = encryptWatch.elapsedMilliseconds;
     if (!kReleaseMode) {
       developer.log(
         'ATTACH_FLOW encrypt.done cipher=${bundle.ciphertextSizeBytes}',
@@ -385,6 +536,9 @@ class AttachmentService {
     // отправки двухсотмегабайтного видео — почти шестьсот мегабайт мусора,
     // который не уберёт никто.
     BlobUploadResult? upload;
+    final uploadWatch = Stopwatch()..start();
+    String? why = resumable ? null : 'flag_off';
+    var viaSession = false;
     try {
       if (resumable) {
         final raf = await bundle.ciphertextFile.open();
@@ -401,8 +555,10 @@ class AttachmentService {
             onProgress: onUploadProgress,
             cancelToken: cancelToken,
           );
+          viaSession = true;
         } on BlobResumableUnsupported {
           upload = null;
+          why = 'relay_unsupported';
         } finally {
           await raf.close();
         }
@@ -415,6 +571,25 @@ class AttachmentService {
         onProgress: onUploadProgress,
         cancelToken: cancelToken,
       );
+      logUploadResult(
+        mode: viaSession ? 'session' : 'plain_file',
+        why: viaSession ? null : why,
+        ok: true,
+        bytes: bundle.ciphertextSizeBytes,
+        encryptMs: encryptMs,
+        uploadMs: uploadWatch.elapsedMilliseconds,
+      );
+    } catch (e) {
+      logUploadResult(
+        mode: resumable && why == null ? 'session' : 'plain_file',
+        why: why,
+        ok: false,
+        bytes: bundle.ciphertextSizeBytes,
+        encryptMs: encryptMs,
+        uploadMs: uploadWatch.elapsedMilliseconds,
+        error: e,
+      );
+      rethrow;
     } finally {
       // Шифртекст нужен только на время заливки: сервер его уже принял, а
       // повтор шифрует заново. Удаление намеренно без throw — потерять
@@ -597,8 +772,17 @@ class AttachmentService {
               debugName: 'attachment-crypto-file',
             );
             return outputFile;
+          } on _DecryptFailure catch (f) {
+            // Аудит п. 5: сбой ДАННЫХ — повтор на главном потоке его не
+            // исправит, а кадры остановит. Тот же журнал и та же ошибка.
+            DiagLog.event('attachment', 'decrypt_failed', {
+              'reason': f.cause.runtimeType.toString(),
+              'chunks_ok': f.chunksDecoded,
+              'bytes_written': f.bytesWritten,
+            });
+            Error.throwWithStackTrace(f.cause, f.stackTrace);
           } catch (_) {
-            // На месте — ниже.
+            // Сбой самого изолята — на месте, ниже.
           }
         }
         try {

@@ -28,6 +28,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 
+import '../gpu_image_guard.dart';
+
 /// Все параметры эффекта в одном месте — единая точка тюнинга.
 class WallpaperBlurConfig {
   // Тюнинг 2026-07-05/06 (анимированные обои).
@@ -143,9 +145,11 @@ class WallpaperBlurController extends ChangeNotifier {
   bool _notifyScheduled = false;
 
   double? _lastAnimPhase;
+
+  bool _lastAnimLight = false;
   int _lastAnimFrameMs = 0;
   Timer? _animTrailingTimer;
-  ({List<Color> colors, double blobOpacity, List<Offset> loop, double phase})?
+  ({List<Color> colors, double blobOpacity, List<Offset> loop, double phase, bool light})?
   _pendingAnim;
 
   /// Обычные (статичные) обои из картинки: asset / file / server-файл.
@@ -247,9 +251,10 @@ class WallpaperBlurController extends ChangeNotifier {
     required double blobOpacity,
     required List<Offset> loop,
     required double phase,
+    bool light = false,
   }) {
     if (_disposed || !_animated || _viewportSize.isEmpty) return;
-    if (phase == _lastAnimPhase) return;
+    if (phase == _lastAnimPhase && light == _lastAnimLight) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final waitMs =
         _lastAnimFrameMs + config.animFrameThrottle.inMilliseconds - nowMs;
@@ -261,6 +266,7 @@ class WallpaperBlurController extends ChangeNotifier {
         blobOpacity: blobOpacity,
         loop: loop,
         phase: phase,
+        light: light,
       );
       _animTrailingTimer ??= Timer(Duration(milliseconds: waitMs), () {
         _animTrailingTimer = null;
@@ -272,6 +278,7 @@ class WallpaperBlurController extends ChangeNotifier {
             blobOpacity: pending.blobOpacity,
             loop: pending.loop,
             phase: pending.phase,
+            light: pending.light,
           );
         }
       });
@@ -279,13 +286,24 @@ class WallpaperBlurController extends ChangeNotifier {
     }
     _pendingAnim = null;
     _lastAnimPhase = phase;
+    _lastAnimLight = light;
     _lastAnimFrameMs = nowMs;
 
     final (texW, texH) = _textureSize();
     final rect = Rect.fromLTWH(0, 0, texW.toDouble(), texH.toDouble());
     final recorder = ui.PictureRecorder();
     final canvas = ui.Canvas(recorder);
-    canvas.drawRect(rect, ui.Paint()..color = const Color(0xFF000000));
+    // Тёмная тема (29.11.2026): чёрный фон, цвет — только в линиях узора,
+    // поэтому стеклу достаётся приглушённый цвет. Светлая — полный градиент:
+    // основа — средний цвет палитры, пятна — полной силы.
+    final base = light
+        ? Color.lerp(
+            Color.lerp(colors[0], colors[1 % colors.length], 0.5),
+            Color.lerp(colors[2 % colors.length], colors[3 % colors.length], 0.5),
+            0.5,
+          )!
+        : const Color(0xFF000000);
+    canvas.drawRect(rect, ui.Paint()..color = base);
     canvas.saveLayer(
       rect,
       ui.Paint()
@@ -313,9 +331,9 @@ class WallpaperBlurController extends ChangeNotifier {
       canvas.drawRect(
         rect,
         ui.Paint()
-          ..blendMode = BlendMode.plus
+          ..blendMode = light ? BlendMode.srcOver : BlendMode.plus
           ..shader = ui.Gradient.radial(pos, radius, <Color>[
-            colors[i].withValues(alpha: blobOpacity * config.animGlow),
+            colors[i].withValues(alpha: blobOpacity * (light ? 1.0 : config.animGlow)),
             colors[i].withValues(alpha: 0.0),
           ], const <double>[0.0, 1.0]),
       );
@@ -437,7 +455,13 @@ class WallpaperBlurController extends ChangeNotifier {
   void _swapTexture(ui.Image image) {
     final old = _texture;
     _texture = image;
-    old?.dispose();
+    // 🔴 29.11.2026 (владелец: «фиолетовые рамки вокруг фото», два разных
+    // iPhone): живые обои присылают новый кадр размытой текстуры, и прежняя
+    // уничтожалась сразу. Записанный кадр, который видеокарта ещё рисует,
+    // держит её в стекле пузырей — у пузыря с фото это рамка вокруг снимка;
+    // на iPhone (Impeller) на месте уничтоженной картинки — розово-фиолетовая
+    // заливка. Освобождаем через два кадра, как рамки и обложки (26.11).
+    GpuImageGuard.disposeAfterFrames(old);
     _notifySoon();
   }
 
@@ -459,7 +483,8 @@ class WallpaperBlurController extends ChangeNotifier {
     _animTrailingTimer?.cancel();
     _animTrailingTimer = null;
     _pendingAnim = null;
-    _texture?.dispose();
+    // Чат закрывается — последний кадр с этим стеклом ещё может рисоваться.
+    GpuImageGuard.disposeAfterFrames(_texture);
     _texture = null;
     super.dispose();
   }

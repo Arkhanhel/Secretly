@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../app/desktop_app_view_model.dart';
 import '../app/desktop_selector.dart';
 export 'sidebar.dart' show RailSnapshot, RailSpace;
 
+import 'nav_islands.dart';
 import 'sidebar.dart';
 
 /// Рейка, подключённая к живым данным.
@@ -104,6 +106,57 @@ class _DesktopLiveRailState extends State<DesktopLiveRail> {
       selfFrameId: snap.selfFrameId,
       supportUnread: snap.supportUnread,
       supportAwaiting: snap.supportAwaiting,
+    );
+  }
+}
+
+/// Нижние острова, подключённые к живым данным (см. [kDesktopIslandsNav]).
+///
+/// 🔴 Снимок — ОДИН на окно и приходит готовым ([snapshot]): острова
+/// строятся заново при каждой смене раздела (они часть панели списка), и свой
+/// выборщик у каждого экземпляра начинал бы с пустого снимка — счётчики
+/// мигали бы нулём на каждом переключении.
+class DesktopLiveNavIslands extends StatelessWidget {
+  const DesktopLiveNavIslands({
+    super.key,
+    required this.snapshot,
+    required this.active,
+    required this.onSelect,
+    required this.connectionStatus,
+    required this.compact,
+    this.onOpenSettings,
+    this.onOpenProfile,
+  });
+
+  final ValueListenable<RailSnapshot> snapshot;
+  final DesktopSection active;
+  final ValueChanged<DesktopSection> onSelect;
+  final ConnectionStatus connectionStatus;
+  final bool compact;
+  final VoidCallback? onOpenSettings;
+  final VoidCallback? onOpenProfile;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<RailSnapshot>(
+      valueListenable: snapshot,
+      builder: (ctx, snap, _) => DesktopNavIslands(
+        active: active,
+        onSelect: onSelect,
+        compact: compact,
+        onOpenProfile: onOpenProfile,
+        onOpenSettings: onOpenSettings,
+        data: NavIslandsData(
+          chatsUnread: snap.directUnread,
+          roomsUnread: snap.roomUnread,
+          selfName: snap.selfName,
+          selfAvatarPath: snap.selfAvatarPath,
+          selfFrameId: snap.selfFrameId,
+          supportUnread: snap.supportUnread,
+          supportAwaiting: snap.supportAwaiting,
+          connectionStatus: connectionStatus,
+        ),
+      ),
     );
   }
 }

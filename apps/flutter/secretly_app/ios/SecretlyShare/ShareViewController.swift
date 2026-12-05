@@ -50,16 +50,24 @@ final class ShareViewController: UIViewController {
 
     var files: [[String: String]] = []
     var texts: [String] = []
+    // Аудит 27.11.2026, п. 17: файл, который не удалось скопировать, выпадал
+    // молча. Счёт уходит в манифест — приложение скажет «Файл больше
+    // недоступен».
+    var failed = 0
     for item in items {
       for provider in item.attachments ?? [] {
-        if let file = await copyFile(provider, into: dir, index: files.count) {
-          files.append(file)
+        if fileType(of: provider) != nil {
+          if let file = await copyFile(provider, into: dir, index: files.count) {
+            files.append(file)
+          } else {
+            failed += 1
+          }
         } else if let text = await loadText(provider) {
           texts.append(text)
         }
       }
     }
-    if files.isEmpty && texts.isEmpty {
+    if files.isEmpty && texts.isEmpty && failed == 0 {
       try? fm.removeItem(at: dir)
       finish()
       return
@@ -67,10 +75,25 @@ final class ShareViewController: UIViewController {
     let manifest: [String: Any] = [
       "files": files,
       "text": texts.joined(separator: "\n"),
+      "failed": failed,
       "created_at_ms": Int(Date().timeIntervalSince1970 * 1000),
     ]
-    if let data = try? JSONSerialization.data(withJSONObject: manifest) {
-      try? data.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
+    // Аудит п. 17: сбой записи манифеста не проверялся — приложение
+    // открывалось пустым, а папка лежала сутки. Теперь — честное сообщение.
+    let written: Bool = {
+      guard let data = try? JSONSerialization.data(withJSONObject: manifest) else { return false }
+      return (try? data.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)) != nil
+    }()
+    if !written {
+      try? fm.removeItem(at: dir)
+      label.text = NSLocalizedString(
+        "share.failed",
+        value: "Не удалось передать в Secretly. Попробуйте ещё раз.",
+        comment: ""
+      )
+      try? await Task.sleep(nanoseconds: 1_600_000_000)
+      finish()
+      return
     }
     if openHostApp(URL(string: "secretly://share-inbox")!) {
       finish()
@@ -91,6 +114,21 @@ final class ShareViewController: UIViewController {
     extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
   }
 
+  /// Тип файла, который отдаёт [provider]; `nil` — это не файл (ссылка на
+  /// страницу, простой текст).
+  private func fileType(of provider: NSItemProvider) -> UTType? {
+    let preferred: [UTType] = [.movie, .image, .pdf, .fileURL, .data]
+    return preferred.first(where: { t in
+      provider.registeredTypeIdentifiers.contains { id in
+        guard let u = UTType(id) else { return false }
+        // Ссылка на страницу (public.url без файла) и текст — не файл.
+        if u.conforms(to: .url) && !u.conforms(to: .fileURL) { return false }
+        if u.conforms(to: .plainText) { return false }
+        return u.conforms(to: t)
+      }
+    })
+  }
+
   /// Файл (снимок, ролик, документ) — копия в папку с исходным именем.
   /// Ссылка на страницу и простой текст — не файлы: вернёт `nil`.
   private func copyFile(
@@ -98,18 +136,7 @@ final class ShareViewController: UIViewController {
     into dir: URL,
     index: Int
   ) async -> [String: String]? {
-    let preferred: [UTType] = [.movie, .image, .pdf, .fileURL, .data]
-    guard
-      let type = preferred.first(where: { t in
-        provider.registeredTypeIdentifiers.contains { id in
-          guard let u = UTType(id) else { return false }
-          // Ссылка на страницу (public.url без файла) и текст — не файл.
-          if u.conforms(to: .url) && !u.conforms(to: .fileURL) { return false }
-          if u.conforms(to: .plainText) { return false }
-          return u.conforms(to: t)
-        }
-      })
-    else { return nil }
+    guard let type = fileType(of: provider) else { return nil }
     return await withCheckedContinuation { cont in
       _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
         guard let url else {

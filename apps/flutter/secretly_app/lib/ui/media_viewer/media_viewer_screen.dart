@@ -59,6 +59,7 @@ import 'media_flight.dart';
 import 'media_sheet.dart';
 import 'media_viewer_tokens.dart';
 import 'media_viewer_video.dart';
+import '../motion/glass_touch.dart';
 
 /// О-1 (разбор медиа 22.11.2026): пока просмотр готовит перелёт (до 450 мс:
 /// файл, пропорция, декод), страницы НЕ рисуются. Раньше они были видны
@@ -2737,6 +2738,15 @@ class _PressableState extends State<_Pressable> {
 
   @override
   Widget build(BuildContext context) {
+    // Движение v2: стеклянная кнопка просмотра растёт и тянется за пальцем,
+    // как стекло Telegram iOS 26 (GlassTouch), а не сжимается.
+    if (GlassTouch.active) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: GlassTouch(child: widget.child),
+      );
+    }
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapDown: (_) => setState(() => _down = true),

@@ -36,10 +36,17 @@ import 'media_group_layout.dart' show mediaGroupSize;
 import 'message_media.dart';
 import 'message_selection.dart';
 import '../../../models/e2e_payload_v1.dart';
+import '../../chat/media_spoiler_once.dart' show MediaSpoilerCover, ViewOnceTile;
+import '../../voice/voice_transcription_toggle.dart'
+    show
+        VoiceTranscriptionBody,
+        VoiceTranscriptionController,
+        VoiceTranscriptionIconButton;
 import 'message_rich_text.dart';
 import 'noto_emoji_lottie.dart';
 import 'screen_gradient.dart';
 import 'voice_waveform.dart';
+import 'desktop_drag_out.dart';
 import 'disappearing_banner.dart' show DesktopDisappearMark;
 
 enum DeliveryStatus { sending, scheduled, sent, delivered, read, failed }
@@ -256,7 +263,26 @@ class MessageAttachment {
     this.musicArtist,
     this.downloadProgress,
     this.uploadProgress,
+    this.spoiler = false,
+    this.viewOnce = false,
+    this.captionAbove = false,
+    this.source,
   });
+
+  /// · СПОЙЛЕР И ОДНОРАЗОВОЕ (01.12.2026, как на телефоне: cbe50fa1).
+  ///
+  /// Спойлер — снимок под размытием до нажатия. Одноразовое — вместо снимка
+  /// плашка «Одноразовое фото», открывается один раз и только получателем;
+  /// миниатюры, сохранения, пересылки, галереи у него нет.
+  final bool spoiler;
+  final bool viewOnce;
+
+  /// Подпись над снимком, а не под ним.
+  final bool captionAbove;
+
+  /// Запечатанное вложение — для плашки и просмотра одноразового (общие с
+  /// телефоном `ViewOnceTile` / `openViewOnceMedia`).
+  final AttachmentEventV1? source;
 
   final MessageAttachmentKind kind;
   final String blobId;
@@ -371,6 +397,10 @@ class MessageAttachment {
           ? null
           : (downloadProgress ?? this.downloadProgress),
       uploadProgress: uploadProgress,
+      spoiler: spoiler,
+      viewOnce: viewOnce,
+      captionAbove: captionAbove,
+      source: source,
     );
   }
 }
@@ -746,7 +776,10 @@ class MessageBubble extends StatefulWidget {
     this.onTextSelectionChanged,
     this.onDownloadAttachment,
     this.onRevealAttachment,
+    this.onDragOutAttachment,
     this.onCancelUpload,
+    this.onOpenViewOnce,
+    this.voiceTranscription,
   });
 
   /// Скачать вложение по нажатию («Загрузить») или повторить неудавшуюся
@@ -756,8 +789,20 @@ class MessageBubble extends StatefulWidget {
   /// Отменить отправку заготовки (кольцо с крестиком).
   final ValueChanged<MessageData>? onCancelUpload;
 
+  /// Открыть одноразовое (только получатель, только один раз).
+  final ValueChanged<MessageData>? onOpenViewOnce;
+
+  /// · РАСШИФРОВКА ГОЛОСОВОГО (01.12.2026, телефон: 9b6cb9f6). Общий
+  /// контроллер телефона — тот же кэш, Premium и пробные; `null` — кнопки нет
+  /// (Windows: распознавания на устройстве там нет).
+  final VoiceTranscriptionController? voiceTranscription;
+
   /// «Показать в Finder»: положить копию файла в «Загрузки» и показать её.
   final ValueChanged<MessageData>? onRevealAttachment;
+
+  /// Вложение утащили мышью из ленты — хозяин отдаёт файл системе
+  /// (`DesktopDragOut`). У альбома — своё сообщение у каждой плитки.
+  final ValueChanged<MessageData>? onDragOutAttachment;
 
   /// Выделенный мышью текст сообщения (или перевода, или подписи к медиа).
   /// Пустая строка — выделения больше нет. Лента кладёт его в пункт меню
@@ -1503,7 +1548,8 @@ class _MessageBubbleState extends State<MessageBubble> {
       body = _visualMessage(c, isSelf, fg, fgSoft, br, decoration, maxWidth);
       hasBubble = _mediaNeedsBubble(isSelf);
     } else if (att != null && att.kind == MessageAttachmentKind.voice) {
-      body = _voiceBubble(c, isSelf, fg, fgSoft, br, decoration, att);
+      // Голосовое утаскивается за пузырь; протяг по волне — перемотка.
+      body = _dragOut(m, _voiceBubble(c, isSelf, fg, fgSoft, br, decoration, att));
     } else if (att != null && att.kind == MessageAttachmentKind.audio) {
       body = _audioBubble(c, isSelf, fg, fgSoft, decoration, maxWidth);
     } else if (att != null) {
@@ -1743,6 +1789,7 @@ class _MessageBubbleState extends State<MessageBubble> {
       l10n: null,
       isRu: m.isRu,
       direction: ev.direction,
+      endReason: ev.endReason,
       isVideo: ev.hadVideo,
     );
     final accent = _callAccentColor(ev.result);
@@ -2004,6 +2051,18 @@ class _MessageBubbleState extends State<MessageBubble> {
     return () => cancel(item);
   }
 
+  /// Утащить вложение наружу. Одноразовое и спрятанное под спойлер — нет:
+  /// первое не сохраняется вовсе, второе ещё не открыто.
+  Widget _dragOut(MessageData item, Widget child) {
+    final drag = widget.onDragOutAttachment;
+    final a = item.attachment;
+    final allowed = drag != null && a != null && !a.viewOnce && !a.spoiler;
+    return DesktopDragOutSource(
+      onDragOut: allowed ? () => drag(item) : null,
+      child: child,
+    );
+  }
+
   /// Снимок, ролик или альбом из них.
   ///
   /// Без подписи, ответа и имени автора — прямо на ленте, со скруглением
@@ -2024,18 +2083,43 @@ class _MessageBubbleState extends State<MessageBubble> {
     final inBubble = _mediaNeedsBubble(isSelf);
     final hasHeader = _hasMediaHeader(isSelf);
     final hasCaption = m.text.trim().isNotEmpty;
+    // Подпись над снимком (телефон: у альбома — если хоть у одного снимка).
+    final captionAbove =
+        hasCaption && items.any((it) => it.attachment?.captionAbove ?? false);
+    final squareTop = hasHeader || captionAbove;
+    final squareBottom = hasCaption && !captionAbove;
     final outer = !inBubble
         ? br
         : BorderRadius.only(
-            topLeft: hasHeader ? Radius.zero : br.topLeft,
-            topRight: hasHeader ? Radius.zero : br.topRight,
-            bottomLeft: hasCaption ? Radius.zero : br.bottomLeft,
-            bottomRight: hasCaption ? Radius.zero : br.bottomRight,
+            topLeft: squareTop ? Radius.zero : br.topLeft,
+            topRight: squareTop ? Radius.zero : br.topRight,
+            bottomLeft: squareBottom ? Radius.zero : br.bottomLeft,
+            bottomRight: squareBottom ? Radius.zero : br.bottomRight,
           );
 
-    final Widget media;
+    Widget media;
     final double mediaWidth;
-    if (items.length == 1) {
+    final once = items.length == 1 ? items.first.attachment!.source : null;
+    if (items.length == 1 &&
+        items.first.attachment!.viewOnce &&
+        once != null) {
+      // Одноразовое: плашка вместо снимка (та же, что у телефона).
+      // Открывает только получатель и только один раз — см.
+      // [MessageBubble.onOpenViewOnce].
+      final item = items.first;
+      mediaWidth = math.min(maxWidth, 260.0);
+      final open = widget.onOpenViewOnce;
+      media = SizedBox(
+        width: mediaWidth,
+        child: ViewOnceTile(
+          key: ValueKey('once_${item.id}'),
+          attachment: once,
+          isMe: item.isSelf,
+          color: c.textPrimary,
+          onOpen: open == null ? () {} : () => open(item),
+        ),
+      );
+    } else if (items.length == 1) {
       final item = items.first;
       final att = item.attachment!;
       var size = singleMediaSize(
@@ -2053,15 +2137,18 @@ class _MessageBubbleState extends State<MessageBubble> {
         size = Size(size.width, h);
       }
       mediaWidth = size.width;
-      media = DesktopMediaTile(
-        key: ValueKey('tile_${item.id}'),
-        attachment: att,
-        size: size,
-        radius: outer,
-        onOpen: _openFor(item),
-        onRetry: _downloadFor(item),
-        onCancelUpload: _cancelFor(item),
-        placeholder: c.elevated,
+      media = _dragOut(
+        item,
+        DesktopMediaTile(
+          key: ValueKey('tile_${item.id}'),
+          attachment: att,
+          size: size,
+          radius: outer,
+          onOpen: _openFor(item),
+          onRetry: _downloadFor(item),
+          onCancelUpload: _cancelFor(item),
+          placeholder: c.elevated,
+        ),
       );
     } else {
       final sizes = [for (final it in items) it.attachment!.mediaSize];
@@ -2070,17 +2157,32 @@ class _MessageBubbleState extends State<MessageBubble> {
         attachments: [for (final it in items) it.attachment!],
         width: maxWidth,
         outerRadius: outer,
-        tileBuilder: (i, size, radius, fullWidth) => DesktopMediaTile(
-          key: ValueKey('tile_${items[i].id}'),
-          attachment: items[i].attachment!,
-          size: size,
-          radius: radius,
-          showVideoBadge: fullWidth,
-          onOpen: _openFor(items[i]),
-          onRetry: _downloadFor(items[i]),
-          onCancelUpload: _cancelFor(items[i]),
-          placeholder: c.elevated,
+        tileBuilder: (i, size, radius, fullWidth) => _dragOut(
+          items[i],
+          DesktopMediaTile(
+            key: ValueKey('tile_${items[i].id}'),
+            attachment: items[i].attachment!,
+            size: size,
+            radius: radius,
+            showVideoBadge: fullWidth,
+            onOpen: _openFor(items[i]),
+            onRetry: _downloadFor(items[i]),
+            onCancelUpload: _cancelFor(items[i]),
+            placeholder: c.elevated,
+          ),
         ),
+      );
+    }
+
+    // Спойлер: снимок (или весь альбом) под размытием до нажатия — одна
+    // обложка на сетку, как у телефона.
+    final spoilerItem = items
+        .where((it) => it.attachment?.spoiler ?? false)
+        .firstOrNull;
+    if (spoilerItem != null && !spoilerItem.attachment!.viewOnce) {
+      media = MediaSpoilerCover(
+        eventId: spoilerItem.payloadId ?? spoilerItem.id,
+        child: media,
       );
     }
 
@@ -2117,14 +2219,22 @@ class _MessageBubbleState extends State<MessageBubble> {
               padding: const EdgeInsets.fromLTRB(13, 10, 13, 6),
               child: _mediaHeader(c, isSelf),
             ),
-          if (hasCaption) media else withBadge,
-          if (hasCaption)
+          if (captionAbove) ...[
             Padding(
-              padding: const EdgeInsets.fromLTRB(13, 6, 13, 8),
+              padding: const EdgeInsets.fromLTRB(13, 8, 13, 6),
               child: _textWithMeta(c, isSelf, fg, fgSoft),
-            )
-          else
-            _reactionsSlot(c, isSelf, inset: true),
+            ),
+            media,
+          ] else ...[
+            if (hasCaption) media else withBadge,
+            if (hasCaption)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(13, 6, 13, 8),
+                child: _textWithMeta(c, isSelf, fg, fgSoft),
+              )
+            else
+              _reactionsSlot(c, isSelf, inset: true),
+          ],
         ],
       ),
     );
@@ -2144,15 +2254,18 @@ class _MessageBubbleState extends State<MessageBubble> {
       children: [
         Stack(
           children: [
-            DesktopMediaTile(
-              key: ValueKey('note_${m.id}'),
-              attachment: att,
-              size: const Size.square(side),
-              radius: BorderRadius.circular(side / 2),
-              showVideoBadge: false,
-              onOpen: _openFor(m),
-              onRetry: _downloadFor(m),
-              placeholder: c.elevated,
+            _dragOut(
+              m,
+              DesktopMediaTile(
+                key: ValueKey('note_${m.id}'),
+                attachment: att,
+                size: const Size.square(side),
+                radius: BorderRadius.circular(side / 2),
+                showVideoBadge: false,
+                onOpen: _openFor(m),
+                onRetry: _downloadFor(m),
+                placeholder: c.elevated,
+              ),
             ),
             if (duration != null && duration > 0)
               Positioned(
@@ -2206,21 +2319,24 @@ class _MessageBubbleState extends State<MessageBubble> {
             ],
             for (var i = 0; i < items.length; i++) ...[
               if (i > 0) const SizedBox(height: 6),
-              DesktopFileRow(
-                key: ValueKey('file_${items[i].id}'),
-                attachment: items[i].attachment!,
-                fg: fg,
-                fgSoft: fgSoft,
-                accent: link,
-                iconBg: iconBg,
-                iconFg: Colors.white,
-                grouped: grouped,
-                onDownload: _downloadFor(items[i]),
-                onOpen: _openFor(items[i]),
-                onReveal: widget.onRevealAttachment == null
-                    ? null
-                    : () => widget.onRevealAttachment!(items[i]),
-                onCancelUpload: _cancelFor(items[i]),
+              _dragOut(
+                items[i],
+                DesktopFileRow(
+                  key: ValueKey('file_${items[i].id}'),
+                  attachment: items[i].attachment!,
+                  fg: fg,
+                  fgSoft: fgSoft,
+                  accent: link,
+                  iconBg: iconBg,
+                  iconFg: Colors.white,
+                  grouped: grouped,
+                  onDownload: _downloadFor(items[i]),
+                  onOpen: _openFor(items[i]),
+                  onReveal: widget.onRevealAttachment == null
+                      ? null
+                      : () => widget.onRevealAttachment!(items[i]),
+                  onCancelUpload: _cancelFor(items[i]),
+                ),
               ),
             ],
             if (hasCaption) ...[
@@ -2352,6 +2468,14 @@ class _MessageBubbleState extends State<MessageBubble> {
                 // 🔴 Показан только у ЗВУЧАЩЕЙ записи: у молчащей менять
                 // нечего, а кнопка рядом с каждым голосовым в ленте — это
                 // тридцать кнопок, из которых работает одна.
+                // Расшифровка — справа, как у телефона («перевод у текста»).
+                if (widget.voiceTranscription != null) ...[
+                  const SizedBox(width: 6),
+                  VoiceTranscriptionIconButton(
+                    tx: widget.voiceTranscription!,
+                    color: fg,
+                  ),
+                ],
                 if (isActive && widget.onSetVoiceSpeed != null) ...[
                   const SizedBox(width: 8),
                   _SpeedButton(
@@ -2364,6 +2488,8 @@ class _MessageBubbleState extends State<MessageBubble> {
                 ],
               ],
             ),
+            if (widget.voiceTranscription != null)
+              VoiceTranscriptionBody(tx: widget.voiceTranscription!, color: fg),
             if (m.text.trim().isNotEmpty) ...[
               const SizedBox(height: 6),
               Text(m.text, style: DType.body.copyWith(color: fg)),
@@ -2415,7 +2541,7 @@ class _MessageBubbleState extends State<MessageBubble> {
               ],
               for (var i = 0; i < items.length; i++) ...[
                 if (i > 0) const SizedBox(height: 10),
-                _audioRow(c, isSelf, fg, fgSoft, items[i]),
+                _dragOut(items[i], _audioRow(c, isSelf, fg, fgSoft, items[i])),
               ],
               if (m.text.trim().isNotEmpty) ...[
                 const SizedBox(height: 6),

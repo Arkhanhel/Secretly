@@ -26,7 +26,10 @@ import 'package:flutter/material.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../icons/adaptive_icons.dart';
+import '../motion/glyph_swap.dart';
 import '../motion/motion.dart';
+import '../motion/press_feedback.dart';
+import 'record_aura.dart';
 import '../widgets/island_backdrop.dart' show PanelPrefs;
 import 'video_note_controller.dart';
 import 'video_note_playback.dart' show VideoNotePlayback;
@@ -404,13 +407,16 @@ class _BackdropState extends State<_Backdrop> {
                 controller.light.value &&
                 controller.front.value &&
                 _recordingPhase(controller.phase.value);
+            final v2 = motionV2Active;
             return AnimatedContainer(
               duration: const Duration(milliseconds: 200),
               color: lit
                   ? const Color(0xF5FFFFFF)
                   : (frosted
-                        ? const Color(0x8C080C11)
-                        : const Color(0xC7080C11)),
+                        ? (v2 ? const Color(0x9E05080C) : const Color(0x8C080C11))
+                        : (v2
+                              ? const Color(0xD105080C)
+                              : const Color(0xC7080C11))),
             );
           },
         );
@@ -420,7 +426,11 @@ class _BackdropState extends State<_Backdrop> {
       // размытия на каждый кадр записи.
       child: frosted
           ? BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              // v2: глубже размытие — чат уходит в мягкий фон, квадрат
+              // остаётся единственным предметом на экране.
+              filter: motionV2Active
+                  ? ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28)
+                  : ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
               child: dim,
             )
           : dim,
@@ -492,14 +502,20 @@ class _TimerPill extends StatelessWidget {
           limit = '/ ${_fmt(c.maxDuration)}';
         }
         final warn = c.nearLimit.value && !preview;
+        final v2 = motionV2Active;
         return DecoratedBox(
           decoration: BoxDecoration(
-            color: _kChip,
+            color: v2 ? const Color(0x47000000) : _kChip,
             borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: v2 ? 0.07 : 0.10),
+              width: v2 ? 0.5 : 1,
+            ),
           ),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            padding: v2
+                ? const EdgeInsets.symmetric(horizontal: 13, vertical: 7)
+                : const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -516,24 +532,29 @@ class _TimerPill extends StatelessWidget {
                               size: 15,
                               color: _kWarn,
                             )
-                          : const RecordDot(key: ValueKey('dot'), size: 9),
+                          : RecordDot(key: const ValueKey('dot'), size: v2 ? 7 : 9),
                     ),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Text(
                   time,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: Colors.white,
                     fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                    fontWeight: v2 ? FontWeight.w600 : FontWeight.w700,
+                    letterSpacing: v2 ? 0.2 : null,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
                 const SizedBox(width: 6),
                 // Цвет плавно — стиль наследует шрифт приложения.
                 TweenAnimationBuilder<Color?>(
-                  tween: ColorTween(end: warn ? _kWarn : _kMuted),
+                  tween: ColorTween(
+                    end: warn
+                        ? _kWarn
+                        : (v2 ? const Color(0x6BFFFFFF) : _kMuted),
+                  ),
                   duration: const Duration(milliseconds: 250),
                   builder: (context, color, _) => Text(
                     limit,
@@ -692,6 +713,7 @@ class _Square extends StatelessWidget {
     final k = edge / 312;
     final inset = 12 * k;
     final innerRadius = 50 * k;
+    final v2 = motionV2Active;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -702,8 +724,12 @@ class _Square extends StatelessWidget {
               painter: VideoNoteRingPainter(
                 ranges: c.ranges.value,
                 maxSeconds: c.maxDuration.inMicroseconds / 1e6,
-                color: c.nearLimit.value ? _kWarn : _kAccent,
+                color: c.nearLimit.value
+                    ? _kWarn
+                    : (v2 ? const Color(0xF2FFFFFF) : _kAccent),
                 radius: 59 * k,
+                strokeWidth: v2 ? 2.5 : VideoNoteRingPainter.stroke,
+                trackColor: v2 ? const Color(0x17FFFFFF) : null,
               ),
             ),
           ),
@@ -713,17 +739,38 @@ class _Square extends StatelessWidget {
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(innerRadius),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x73000000),
-                  blurRadius: 60,
-                  offset: Offset(0, 20),
-                ),
-              ],
+              boxShadow: v2
+                  ? const [
+                      BoxShadow(
+                        color: Color(0x52000000),
+                        blurRadius: 44,
+                        offset: Offset(0, 16),
+                      ),
+                    ]
+                  : const [
+                      BoxShadow(
+                        color: Color(0x73000000),
+                        blurRadius: 60,
+                        offset: Offset(0, 20),
+                      ),
+                    ],
             ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(innerRadius),
-              child: _SquareContent(controller: c, strings: strings),
+            // v2: волосяная светлая кромка по краю кадра — стеклянная грань.
+            child: DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: v2
+                  ? BoxDecoration(
+                      borderRadius: BorderRadius.circular(innerRadius),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.10),
+                        width: 0.5,
+                      ),
+                    )
+                  : const BoxDecoration(),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(innerRadius),
+                child: _SquareContent(controller: c, strings: strings),
+              ),
             ),
           ),
         ),
@@ -1070,12 +1117,20 @@ class VideoNoteRingPainter extends CustomPainter {
     required this.maxSeconds,
     required this.color,
     required this.radius,
+    this.strokeWidth = stroke,
+    this.trackColor,
   });
 
   final List<VideoNoteRange> ranges;
   final double maxSeconds;
   final Color color;
   final double radius;
+
+  /// Толщина контура; дорожка и отрезки — по одной линии [perimeter].
+  final double strokeWidth;
+
+  /// Цвет дорожки (по умолчанию — белый 14 %).
+  final Color? trackColor;
 
   static const double stroke = 4;
 
@@ -1107,15 +1162,15 @@ class VideoNoteRingPainter extends CustomPainter {
       path,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = stroke
-        ..color = const Color(0x24FFFFFF),
+        ..strokeWidth = strokeWidth
+        ..color = trackColor ?? const Color(0x24FFFFFF),
     );
     if (ranges.isEmpty || maxSeconds <= 0) return;
     final metric = path.computeMetrics().first;
     final len = metric.length;
     final paint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = stroke
+      ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round
       ..color = color;
     for (var i = 0; i < ranges.length; i++) {
@@ -1130,7 +1185,11 @@ class VideoNoteRingPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(VideoNoteRingPainter old) =>
-      old.ranges != ranges || old.color != color || old.radius != radius;
+      old.ranges != ranges ||
+      old.color != color ||
+      old.radius != radius ||
+      old.strokeWidth != strokeWidth ||
+      old.trackColor != trackColor;
 }
 
 /// Под квадратом во время записи: смена камеры и подсветка.
@@ -1159,7 +1218,7 @@ class _CameraControls extends StatelessWidget {
               icon: VideoNoteIcons.flip,
               onTap: c.canFlip && !c.flipping.value ? c.flip : null,
             ),
-            const SizedBox(width: 16),
+            SizedBox(width: motionV2Active ? 22 : 16),
             _RoundButton(
               label: strings.light,
               icon: front
@@ -1190,6 +1249,7 @@ class _RoundButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (motionV2Active) return _buildV2(context);
     return Semantics(
       button: true,
       label: label,
@@ -1214,6 +1274,52 @@ class _RoundButton extends StatelessWidget {
               icon,
               size: 23,
               color: active ? const Color(0xFF1B1405) : Colors.white,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Движение v2: тонкое матовое стекло, белый значок; включённый свет —
+  /// белая заливка с тёмным значком (без жёлтого пятна), нажатие сжимает.
+  Widget _buildV2(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: label,
+      toggled: active,
+      child: PressFeedback(
+        enabled: onTap != null,
+        child: GestureDetector(
+          onTap: onTap,
+          child: AnimatedOpacity(
+            duration: const Duration(milliseconds: 180),
+            opacity: onTap == null ? 0.4 : 1,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 260),
+              curve: Springs.glassMorph.curve,
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: active
+                    ? const Color(0xF2FFFFFF)
+                    : const Color(0x1FFFFFFF),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: active ? 0 : 0.10),
+                  width: 0.5,
+                ),
+              ),
+              child: Center(
+                child: GlyphSwap(
+                  child: Icon(
+                    icon,
+                    key: ValueKey(icon),
+                    size: 21,
+                    color: active ? const Color(0xFF10151B) : Colors.white,
+                  ),
+                ),
+              ),
             ),
           ),
         ),
@@ -1695,9 +1801,21 @@ class _BigButton extends StatelessWidget {
           const size = 84.0;
           final top = armed ? const Color(0xFFFF7A7E) : _kAccent;
           final bottom = armed ? const Color(0xFFE0404A) : _kAccentDeep;
+          final v2 = motionV2Active;
           return Stack(
             clipBehavior: Clip.none,
             children: [
+              // Движение v2: спокойные капли-волны вокруг кнопки (уровня
+              // звука у камеры нет — дышат сами, без рывков).
+              if (v2)
+                Positioned.fill(
+                  child: RecordAuraView(
+                    center: p,
+                    radius: 38 * grow,
+                    color: armed ? kVoiceRed : _kAccent,
+                    presence: grow.clamp(0.0, 1.0),
+                  ),
+                ),
               Positioned(
                 left: p.dx - size / 2,
                 top: p.dy - size / 2,
@@ -1716,8 +1834,8 @@ class _BigButton extends StatelessWidget {
                       ),
                       boxShadow: [
                         BoxShadow(
-                          color: bottom.withValues(alpha: 0.35),
-                          blurRadius: 18,
+                          color: bottom.withValues(alpha: v2 ? 0.22 : 0.35),
+                          blurRadius: v2 ? 24 : 18,
                           offset: const Offset(0, 6),
                         ),
                       ],

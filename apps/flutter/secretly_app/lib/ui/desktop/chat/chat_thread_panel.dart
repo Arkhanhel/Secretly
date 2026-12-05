@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart'
     show ValueListenable, setEquals, visibleForTesting;
 import 'package:flutter/gestures.dart';
 import 'package:intl/intl.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderMetaData;
 import 'package:flutter/services.dart';
@@ -37,6 +38,9 @@ import '../../disappearing_messages_ui.dart' show formatDisappearDuration;
 import '../../../models/link_preview_v1.dart';
 import 'attachments_drop_zone.dart';
 import 'composer.dart';
+import 'list_top_islands.dart' show IslandIconButton, listIslandShadow;
+import '../../voice/voice_transcription_toggle.dart'
+    show VoiceTranscriptionController;
 import 'desktop_wallpaper.dart';
 import 'bubble_look.dart';
 import '../services/desktop_ui_prefs.dart';
@@ -50,6 +54,7 @@ import 'schedule_send_dialog.dart';
 import 'message_bubble.dart';
 import 'desktop_mentions.dart';
 import 'message_context_menu.dart';
+import 'desktop_drag_out.dart';
 import 'media_albums.dart';
 import 'message_selection.dart';
 import 'outgoing_media.dart';
@@ -130,7 +135,19 @@ class DesktopComposerSubmission {
     this.editPayloadEventId,
     this.scheduledAtMs,
     this.linkPreview,
+    this.onNotSent,
+    this.onSentLater,
   });
+
+  /// Не ушло и пузыря не появилось (комната без сети, блокировка, нет
+  /// транспорта): вернуть текст, ответ и правку в поле — как на телефоне
+  /// (1497f1e1). Поле очищается сразу при отправке, и без этого текст
+  /// пропадал.
+  final VoidCallback? onNotSent;
+
+  /// Вернувшийся в поле текст всё-таки ушёл («Отправить всё равно») —
+  /// убрать его из поля, если человек его не трогал.
+  final VoidCallback? onSentLater;
 
   final String text;
   final String? replyToPayloadEventId;
@@ -157,6 +174,8 @@ class ChatThreadPanel extends StatefulWidget {
     required this.messages,
     this.onSend,
     this.onDeleteMessage,
+    this.onRetrySend,
+    this.onCancelSend,
     this.onForwardMessage,
     this.onSaveMessage,
     this.onDeleteMessages,
@@ -187,6 +206,7 @@ class ChatThreadPanel extends StatefulWidget {
     this.callBanner,
     this.disappearingBanner,
     this.pinnedPayloadEventId,
+    this.pins = const <DesktopPin>[],
     this.onTogglePinMessage,
     this.composerTopicTitle,
     this.wallpaperAnimMode = ChatWallpaperAnimMode.onEnter,
@@ -203,7 +223,15 @@ class ChatThreadPanel extends StatefulWidget {
     this.onOpenProfile,
     this.onSetVoiceSpeed,
     this.onLoadOlder,
+    this.onRevealMessage,
+    this.onSearchHistory,
+    this.hasNewerBeyondWindow = false,
+    this.onLoadNewer,
+    this.onReturnToLatest,
     this.onOpenImage,
+    this.onOpenViewOnce,
+    this.mediaSpoilerSupported = false,
+    this.voiceTranscriptionFor,
     this.onOpenVideo,
     this.onOpenFile,
     this.onOpenStickerPack,
@@ -218,6 +246,9 @@ class ChatThreadPanel extends StatefulWidget {
     this.onSaveAttachment,
     this.onDownloadAttachment,
     this.onRevealAttachment,
+    this.onCopyAttachmentImage,
+    this.onCopyAttachmentFiles,
+    this.onDragOutAttachment,
     this.sharedAudio,
     this.isDirect = false,
   });
@@ -241,6 +272,10 @@ class ChatThreadPanel extends StatefulWidget {
   /// Fired when the user picks «Удалить» from a message's context menu. The
   /// host shows the for-me / for-everyone confirm and performs the deletion.
   final ValueChanged<MessageData>? onDeleteMessage;
+
+  /// Красное (не ушедшее) своё сообщение: отправить ещё раз / отменить.
+  final ValueChanged<MessageData>? onRetrySend;
+  final ValueChanged<MessageData>? onCancelSend;
 
   /// F-01/F-03: «Переслать». Host resolves the message payload, asks for a
   /// target and re-sends it there. Null → the menu item is omitted entirely
@@ -389,6 +424,12 @@ class ChatThreadPanel extends StatefulWidget {
   /// `null` — ничего не закреплено (или это личная переписка).
   final String? pinnedPayloadEventId;
 
+  /// · ЗАКРЕПЛЁННЫЕ КАК НА ТЕЛЕФОНЕ (01.12.2026; 212aa143, 3db2060b).
+  ///
+  /// Общий с телефоном список (новые первыми). Пусто — показывается старое
+  /// одиночное [pinnedPayloadEventId].
+  final List<DesktopPin> pins;
+
   /// Закрепить/открепить сообщение. `null` — действие недоступно (личная
   /// переписка или у человека нет на это права), и пункт меню не рисуется.
   final void Function(MessageData message, bool pin)? onTogglePinMessage;
@@ -470,8 +511,41 @@ class ChatThreadPanel extends StatefulWidget {
   /// top of the local DB and stops there.
   final Future<void> Function()? onLoadOlder;
 
+  /// · ЛЕНТА КАК У TELEGRAM (01.12.2026, телефон: cf7d7250, 8218015c).
+  ///
+  /// Загрузить окно ленты вокруг сообщения, которого нет среди загруженных
+  /// (ответ на давнее, закреплённое, совпадение поиска). `false` — такого
+  /// сообщения на этом устройстве нет.
+  final Future<bool> Function(String payloadOrEventId)? onRevealMessage;
+
+  /// Поиск по ВСЕЙ истории переписки (телефон: 1e5eaf79, c816a8fd). Отдаёт
+  /// номера найденных сообщений, старые первыми. `null` — ищем только среди
+  /// загруженного, как раньше.
+  final Future<List<String>> Function(String query, bool Function() cancelled)?
+  onSearchHistory;
+
+  /// Окно стоит в прошлом: ниже загруженного есть сообщения новее.
+  final bool hasNewerBeyondWindow;
+
+  /// Догрузить новее, когда человек докрутил до низа окна.
+  final Future<void> Function()? onLoadNewer;
+
+  /// «Вниз» и своя отправка из прошлого — вернуть окно к последним.
+  final Future<void> Function()? onReturnToLatest;
+
   /// PR8: bubble's image tap. Host opens the fullscreen photo viewer.
   final ValueChanged<MessageData>? onOpenImage;
+
+  /// Открыть одноразовое — см. `MessageAttachment.viewOnce`.
+  final ValueChanged<MessageData>? onOpenViewOnce;
+
+  /// Все устройства собеседника умеют спойлер и одноразовое (`msx1`) —
+  /// окно отправки предлагает их только тогда.
+  final bool mediaSpoilerSupported;
+
+  /// Расшифровка голосового — контроллер на сообщение (держит хозяин).
+  final VoiceTranscriptionController? Function(MessageData m)?
+  voiceTranscriptionFor;
 
   /// PR8: bubble's video tap. Host opens the fullscreen video player.
   final ValueChanged<MessageData>? onOpenVideo;
@@ -517,6 +591,15 @@ class ChatThreadPanel extends StatefulWidget {
 
   /// «Показать в Finder» у скачанного файла.
   final ValueChanged<MessageData>? onRevealAttachment;
+
+  /// «Копировать изображение» — снимок в буфер обмена картинкой.
+  final ValueChanged<MessageData>? onCopyAttachmentImage;
+
+  /// «Копировать файл» — вложение (весь альбом) в буфер обмена файлами.
+  final ValueChanged<MessageData>? onCopyAttachmentFiles;
+
+  /// Вложение утащили мышью наружу — см. `MessageBubble.onDragOutAttachment`.
+  final ValueChanged<MessageData>? onDragOutAttachment;
 
   /// PR8: shared audio player snapshot. We rebuild each bubble with the
   /// current value via [ValueListenableBuilder] so the bubble knows whether
@@ -812,6 +895,53 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     _autoScrollTimer?.cancel();
     _autoScrollTimer = null;
     _autoScrollSpeed = 0;
+  }
+
+  /// Мягкое исчезновение пузырей у шапки и у поля ввода — маской по самой
+  /// ленте, а не полосой цвета холста поверх неё: обои у краёв остаются
+  /// видны как есть (02.12.2026).
+  Widget _bubbleEdgeFade(Widget child) {
+    final top = _topHeight;
+    final bottom = _composerHeight;
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (bounds) {
+        final h = bounds.height;
+        if (h <= 0) {
+          return const LinearGradient(
+            colors: [Colors.white, Colors.white],
+          ).createShader(bounds);
+        }
+        double at(double y) => (y / h).clamp(0.0, 1.0);
+        // Сверху пузырь под стеклом шапки ещё различим, к краю гаснет.
+        final topClear = at(top * 0.35);
+        final topSolid = at(top + 24);
+        // Снизу — уходит под поле ввода и гаснет к краю окна.
+        final bottomSolid = at(h - bottom - 20);
+        final bottomClear = at(h - bottom * 0.25);
+        if (!(topClear <= topSolid &&
+            topSolid <= bottomSolid &&
+            bottomSolid <= bottomClear)) {
+          return const LinearGradient(
+            colors: [Colors.white, Colors.white],
+          ).createShader(bounds);
+        }
+        return LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: const [
+            Color(0x00FFFFFF),
+            Color(0x00FFFFFF),
+            Colors.white,
+            Colors.white,
+            Color(0x00FFFFFF),
+            Color(0x00FFFFFF),
+          ],
+          stops: [0, topClear, topSolid, bottomSolid, bottomClear, 1],
+        ).createShader(bounds);
+      },
+      child: child,
+    );
   }
 
   Widget _withRowDragSelect(Widget list) => Listener(
@@ -1118,6 +1248,28 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
   /// правка уйдёт или её отменят.
   String? _draftBeforeEdit;
   bool _dropVisible = false;
+
+  /// Зона под курсором при перетаскивании файлов — «без сжатия» или
+  /// «быстро» ([AttachmentsDropZones]).
+  DesktopDropChoice? _dropChoice;
+  final GlobalKey _dropZonesKey = GlobalKey(debugLabel: 'drop-zones');
+
+  /// Над какой зоной [global] — по настоящему размеру слоя зон.
+  DesktopDropChoice _dropChoiceAt(Offset global) {
+    final box = _dropZonesKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return DesktopDropChoice.quick;
+    return desktopDropChoiceAt(box.globalToLocal(global), box.size);
+  }
+
+  void _trackDropChoice(Offset global) {
+    final choice = _dropChoiceAt(global);
+    if (!_dropVisible || choice != _dropChoice) {
+      setState(() {
+        _dropVisible = true;
+        _dropChoice = choice;
+      });
+    }
+  }
   bool _scrolledUp = false;
 
   /// Id of the message currently flashing (jump-to-reply highlight). Mirrors
@@ -1138,6 +1290,40 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
   /// when the host future resolves (success or error).
   bool _loadingOlder = false;
 
+  /// Догрузка новее (окно в прошлом) — защита от повторного вызова.
+  bool _loadingNewer = false;
+
+  /// Какое закреплённое показывает плашка (0 — самое новое). Нажатие ведёт
+  /// к нему и переключает на следующее, как у Telegram.
+  int _pinCursor = 0;
+
+  /// Закреплённые: общий список, а без него — старое одиночное.
+  ///
+  /// Не загруженное закреплённое показывается, только если хозяин умеет
+  /// загрузить окно вокруг него ([ChatThreadPanel.onRevealMessage]): иначе
+  /// плашка была бы мёртвой кнопкой «перейти».
+  List<DesktopPin> get _pinList {
+    final single = (widget.pinnedPayloadEventId ?? '').trim();
+    final all = widget.pins.isNotEmpty
+        ? widget.pins
+        : (single.isEmpty
+              ? const <DesktopPin>[]
+              : <DesktopPin>[DesktopPin(id: single)]);
+    if (widget.onRevealMessage != null) return all;
+    return <DesktopPin>[
+      for (final p in all)
+        if (indexOfRowContaining(widget.messages, payloadId: p.id) >= 0) p,
+    ];
+  }
+
+  bool _isPinned(MessageData m) {
+    final id = m.payloadId ?? m.id;
+    return _pinList.any((p) => p.id == id);
+  }
+
+  /// Чат уже поставлен на первое непрочитанное — один раз за открытие.
+  bool _unreadPositioned = false;
+
   GlobalKey _anchorForBubble(String messageId) {
     return _bubbleAnchors.putIfAbsent(messageId, () => GlobalKey());
   }
@@ -1148,6 +1334,15 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
   String _searchQuery = '';
   // Indices into widget.messages where text matches the query.
   List<int> _matchIndices = const [];
+
+  /// Поиск по истории: номера найденных сообщений (старые первыми). Курсор и
+  /// счётчик идут по ним; [_matchIndices] — те из них, что уже в ленте (для
+  /// подсветки).
+  List<String> _matchIds = const <String>[];
+  bool get _historySearch => widget.onSearchHistory != null;
+  int get _matchCount => _historySearch ? _matchIds.length : _matchIndices.length;
+  int _searchRun = 0;
+  Timer? _searchDebounce;
   int _matchCursor = 0;
 
   @override
@@ -1173,10 +1368,27 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     _composer.addListener(_syncLinkDraft);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _toBottom(jump: true);
+      if (mounted) _maybePositionAtUnread();
       // После кадра, а не прямо здесь: черновик будит слушателей, а во время
       // построения дерева будить чужие виджеты нельзя. Сохранённый черновик
       // со ссылкой получает карточку так же, как набранный.
       if (mounted) _syncLinkDraft();
+    });
+  }
+
+  /// · ОТКРЫТИЕ НА ПЕРВОМ НЕПРОЧИТАННОМ (01.12.2026, как на телефоне):
+  /// много пришло, пока человека не было, — чат открывается там, где он
+  /// остановился, а не в самом низу. Один раз за открытие.
+  void _maybePositionAtUnread() {
+    if (_unreadPositioned || widget.messages.isEmpty) return;
+    _unreadPositioned = true;
+    if (_openedUnread <= 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final row = _firstUnreadRow();
+      if (row >= 0) {
+        unawaited(_scrollToRow(row, alignment: 0.92, animate: false));
+      }
     });
   }
 
@@ -1249,6 +1461,8 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     _lastMessageCount = count;
     _lastNewestId = newestId;
 
+    _maybePositionAtUnread();
+
     // Удалённое (здесь или на другом устройстве) из выделения уходит само:
     // иначе счётчик в панели обещал бы действие над тем, чего уже нет.
     if (_selected.isNotEmpty && !identical(widget.messages, oldWidget.messages)) {
@@ -1267,6 +1481,9 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
       _searchCtl.clear();
       _searchQuery = '';
       _matchIndices = const [];
+      _matchIds = const <String>[];
+      _searchRun++;
+      _searchDebounce?.cancel();
       _matchCursor = 0;
     }
     // Re-run an active search if the message list changed under us.
@@ -1284,6 +1501,30 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     if (up != _scrolledUp) {
       setState(() => _scrolledUp = up);
       widget.onNearLatestChanged?.call(!up);
+    }
+
+    // Окно в прошлом: у нижнего края догружаем новее и оставляем на месте
+    // то, что человек читал (иначе лента прыгнула бы на сотню сообщений).
+    final newer = widget.onLoadNewer;
+    if (widget.hasNewerBeyondWindow &&
+        newer != null &&
+        !_loadingNewer &&
+        _scroll.position.pixels <= 240 &&
+        widget.messages.isNotEmpty) {
+      _loadingNewer = true;
+      final keepId = widget.messages.last.id;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        try {
+          await newer();
+          await WidgetsBinding.instance.endOfFrame;
+          if (!mounted) return;
+          final idx = widget.messages.indexWhere((m) => m.id == keepId);
+          if (idx >= 0) await _scrollToRow(idx, alignment: 0.1, animate: false);
+        } catch (_) {
+        } finally {
+          _loadingNewer = false;
+        }
+      });
     }
 
     // PR7: "Load older" trigger. Because the list is reversed,
@@ -1317,6 +1558,16 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
 
   void _toBottom({bool jump = false}) {
     if (!_scroll.hasClients) return;
+    // Окно в прошлом: сначала вернуть последние, потом встать вниз.
+    final back = widget.onReturnToLatest;
+    if (widget.hasNewerBeyondWindow && back != null) {
+      unawaited(() async {
+        await back();
+        await WidgetsBinding.instance.endOfFrame;
+        if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
+      }());
+      return;
+    }
     if (jump) {
       _scroll.jumpTo(0);
     } else {
@@ -1338,6 +1589,7 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     _searchCtl.dispose();
     _searchFocus.dispose();
     _panelFocus.dispose();
+    _searchDebounce?.cancel();
     _highlightTimer?.cancel();
     _stopAutoScroll();
     // Окно отправки файлов из этой переписки закрывается вместе с ней.
@@ -1351,10 +1603,38 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
   void _runSearch(String raw, {bool preserveCursor = false}) {
     final q = raw.trim().toLowerCase();
     if (q.isEmpty) {
+      _searchRun++;
+      _searchDebounce?.cancel();
       setState(() {
         _searchQuery = '';
         _matchIndices = const [];
+        _matchIds = const <String>[];
         _matchCursor = 0;
+      });
+      return;
+    }
+    if (_historySearch) {
+      // Лента сменилась — новые совпадения не ищем заново, только
+      // пересчитываем, какие из найденных теперь в ленте.
+      if (preserveCursor && q == _searchQuery) {
+        setState(_recountLoadedMatches);
+        return;
+      }
+      _searchQuery = q;
+      final run = ++_searchRun;
+      _searchDebounce?.cancel();
+      _searchDebounce = Timer(const Duration(milliseconds: 250), () async {
+        final ids = await widget.onSearchHistory!(
+          raw.trim(),
+          () => run != _searchRun || !mounted,
+        );
+        if (!mounted || run != _searchRun) return;
+        setState(() {
+          _matchIds = ids;
+          _matchCursor = ids.isEmpty ? 0 : ids.length - 1;
+          _recountLoadedMatches();
+        });
+        if (ids.isNotEmpty) _scrollToCurrent();
       });
       return;
     }
@@ -1382,24 +1662,48 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     }
   }
 
+  /// Какие из найденных в истории уже в ленте — их подсвечиваем.
+  void _recountLoadedMatches() {
+    final rows = <int>{};
+    for (final id in _matchIds) {
+      final i = indexOfRowContaining(widget.messages, payloadId: id);
+      if (i >= 0) rows.add(i);
+    }
+    _matchIndices = rows.toList()..sort();
+  }
+
+  /// Строка ленты текущего совпадения; -1 — не в ленте (или поиска нет).
+  int _currentMatchRow() {
+    if (_historySearch) {
+      if (_matchIds.isEmpty) return -1;
+      return indexOfRowContaining(
+        widget.messages,
+        payloadId: _matchIds[_matchCursor],
+      );
+    }
+    return _matchIndices.isEmpty ? -1 : _matchIndices[_matchCursor];
+  }
+
   void _prevMatch() {
-    if (_matchIndices.isEmpty) return;
-    setState(() {
-      _matchCursor =
-          (_matchCursor - 1 + _matchIndices.length) % _matchIndices.length;
-    });
+    final n = _matchCount;
+    if (n == 0) return;
+    setState(() => _matchCursor = (_matchCursor - 1 + n) % n);
     _scrollToCurrent();
   }
 
   void _nextMatch() {
-    if (_matchIndices.isEmpty) return;
-    setState(() {
-      _matchCursor = (_matchCursor + 1) % _matchIndices.length;
-    });
+    final n = _matchCount;
+    if (n == 0) return;
+    setState(() => _matchCursor = (_matchCursor + 1) % n);
     _scrollToCurrent();
   }
 
   void _scrollToCurrent() {
+    if (_historySearch) {
+      if (_matchIds.isEmpty) return;
+      unawaited(_goToMessage(_matchIds[_matchCursor], alignment: 0.5));
+      return;
+    }
     if (_matchIndices.isEmpty) return;
     _scrollToMessage(_matchIndices[_matchCursor]);
   }
@@ -1408,21 +1712,97 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
   /// перехода к дате: два способа доехать до одного и того же места разошлись
   /// бы, как разошлись когда-то две копии галочек доставки.
   void _scrollToMessage(int msgIdx) {
-    if (msgIdx < 0 || msgIdx >= widget.messages.length) return;
-    final id = widget.messages[msgIdx].id;
-    // Use the same anchor GlobalKey we attach to the bubble for popovers —
-    // avoids allocating a parallel GlobalObjectKey set, which used to cause
-    // re-parenting jitter when the list rebuilt during typing.
-    final anchorKey = _bubbleAnchors[id];
-    final ctx = anchorKey?.currentContext;
-    if (ctx != null) {
-      Scrollable.ensureVisible(
-        ctx,
-        alignment: 0.5,
-        duration: DMotion.fast,
-        curve: DMotion.easeOutCubic,
-      );
+    unawaited(_scrollToRow(msgIdx));
+  }
+
+  /// Довести ленту до строки [msgIdx], даже если она ещё не построена.
+  ///
+  /// 🔴 Лента ленивая: строки далеко от экрана не построены, и
+  /// `ensureVisible` по ним молчал — переход к ответу, к дате и к совпадению
+  /// поиска «ничего не делал». Теперь лента шагает в нужную сторону на
+  /// измеренное расстояние (средняя высота построенных строк × сколько их
+  /// между), пока строка не построится, и уже тогда доводит её точно.
+  ///
+  /// [alignment] — для перевёрнутой ленты: 0 — у нижнего края, 1 — у верхнего.
+  Future<void> _scrollToRow(
+    int msgIdx, {
+    double alignment = 0.5,
+    bool animate = true,
+  }) async {
+    for (var attempt = 0; attempt < 24; attempt++) {
+      if (!mounted || !_scroll.hasClients) return;
+      final rows = widget.messages;
+      if (msgIdx < 0 || msgIdx >= rows.length) return;
+      final ctx = _bubbleAnchors[rows[msgIdx].id]?.currentContext;
+      if (ctx != null && ctx.mounted) {
+        await Scrollable.ensureVisible(
+          ctx,
+          alignment: alignment,
+          duration: animate ? DMotion.medium : Duration.zero,
+          curve: DMotion.easeOutCubic,
+        );
+        return;
+      }
+      int? minBuilt;
+      int? maxBuilt;
+      for (var i = 0; i < rows.length; i++) {
+        if (_bubbleAnchors[rows[i].id]?.currentContext == null) continue;
+        minBuilt ??= i;
+        maxBuilt = i;
+      }
+      final pos = _scroll.position;
+      final builtCount = minBuilt == null ? 0 : maxBuilt! - minBuilt + 1;
+      final avg = builtCount > 0
+          ? math.max(40.0, pos.viewportDimension / builtCount)
+          : 90.0;
+      double target;
+      if (minBuilt == null) {
+        target = (rows.length - 1 - msgIdx) * avg;
+      } else if (msgIdx < minBuilt) {
+        // Старее построенного — выше, то есть дальше от нуля.
+        target = pos.pixels + (minBuilt - msgIdx) * avg;
+      } else {
+        target = pos.pixels - (msgIdx - maxBuilt!) * avg;
+      }
+      _scroll.jumpTo(target.clamp(pos.minScrollExtent, pos.maxScrollExtent));
+      await WidgetsBinding.instance.endOfFrame;
     }
+  }
+
+  /// Перейти к сообщению по его логическому номеру: ответ, закреплённое,
+  /// совпадение поиска. Нет среди загруженных — хозяин загружает окно
+  /// вокруг него ([ChatThreadPanel.onRevealMessage]).
+  Future<bool> _goToMessage(String payloadId, {double alignment = 0.4}) async {
+    if (payloadId.isEmpty) return false;
+    var index = indexOfRowContaining(widget.messages, payloadId: payloadId);
+    if (index < 0) {
+      final reveal = widget.onRevealMessage;
+      final ok = reveal != null && await reveal(payloadId);
+      if (!mounted) return false;
+      if (ok) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted) return false;
+        index = indexOfRowContaining(widget.messages, payloadId: payloadId);
+      }
+      if (index < 0) {
+        DesktopSnackbar.show(
+          context,
+          message: l10n.desktopThreadMessageGone,
+          kind: DSnackKind.info,
+        );
+        return false;
+      }
+    }
+    final msg = widget.messages[index];
+    await _scrollToRow(index, alignment: alignment);
+    if (!mounted) return true;
+    _highlightTimer?.cancel();
+    setState(() => _highlightedMessageId = msg.id);
+    _highlightTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (!mounted) return;
+      setState(() => _highlightedMessageId = null);
+    });
+    return true;
   }
 
   /// «Перейти к дате»: календарь вместо барабана.
@@ -1499,7 +1879,7 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
       return KeyEventResult.handled;
     }
     if (widget.searchOpen &&
-        _matchIndices.isNotEmpty &&
+        _matchCount > 0 &&
         event.logicalKey == LogicalKeyboardKey.f3) {
       if (HardwareKeyboard.instance.isShiftPressed) {
         _prevMatch();
@@ -1545,9 +1925,7 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
 
   Widget _buildPanel(BuildContext context) {
     final c = DColors.of(context);
-    final currentMatchMsgIdx = (widget.searchOpen && _matchIndices.isNotEmpty)
-        ? _matchIndices[_matchCursor]
-        : -1;
+    final currentMatchMsgIdx = widget.searchOpen ? _currentMatchRow() : -1;
     final matchSet = (widget.searchOpen && _matchIndices.isNotEmpty)
         ? _matchIndices.toSet()
         : const <int>{};
@@ -1562,13 +1940,29 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
         enable:
             widget.onSendMedia != null &&
             (ModalRoute.isCurrentOf(context) ?? true),
-        onDragEntered: (_) => setState(() => _dropVisible = true),
+        // 🔴 Своё же вложение, утащенное из ленты (`DesktopDragOut`), над
+        // той же перепиской не принимаем: отпущенное над ней ушло бы туда
+        // повторно.
+        onDragEntered: (detail) {
+          if (DesktopDragOut.active.value) return;
+          _trackDropChoice(detail.globalPosition);
+        },
+        onDragUpdated: (detail) {
+          if (DesktopDragOut.active.value) return;
+          _trackDropChoice(detail.globalPosition);
+        },
         onDragExited: (_) {
           if (_dropVisible) setState(() => _dropVisible = false);
         },
         onDragDone: (detail) {
+          // Зона — по месту броска: последнее «над чем» могло отстать.
+          final choice = _dropChoiceAt(detail.globalPosition);
           if (_dropVisible) setState(() => _dropVisible = false);
-          _onDropPaths([for (final f in detail.files) f.path]);
+          if (DesktopDragOut.active.value) return;
+          _onDropPaths(
+            [for (final f in detail.files) f.path],
+            sendAsFiles: choice == DesktopDropChoice.files,
+          );
         },
         child: DecoratedBox(
           // 🔴 ХОЛСТ ПЕРЕПИСКИ — НЕ ОДНА ЗАЛИВКА.
@@ -1604,13 +1998,16 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                     if (widget.wallpaperId != null)
                       Positioned.fill(
                         child: IgnorePointer(
-                          child: buildDesktopChatWallpaper(
-                            context,
-                            wallpaperId: widget.wallpaperId!,
-                            palette: c,
-                            animKey: _wallpaperKey,
-                            animMode: widget.wallpaperAnimMode,
-                            conduct: widget.wallpaperConduct,
+                          // Свой слой: движение обоев не перерисовывает ленту.
+                          child: RepaintBoundary(
+                            child: buildDesktopChatWallpaper(
+                              context,
+                              wallpaperId: widget.wallpaperId!,
+                              palette: c,
+                              animKey: _wallpaperKey,
+                              animMode: widget.wallpaperAnimMode,
+                              conduct: widget.wallpaperConduct,
+                            ),
                           ),
                         ),
                       ),
@@ -1644,7 +2041,7 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                     // Открытая переписка проявляется и мягко поднимается на
                     // место (05.10.2026). Только лента: обои и поле ввода
                     // стоят — окно не мигает при переходе между чатами.
-                    DAppear(
+                    _bubbleEdgeFade(DAppear(
                       offset: const Offset(0, 12),
                       child: ScrollConfiguration(
                       behavior: ScrollConfiguration.of(
@@ -1750,8 +2147,12 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                                 _onBubbleTextSelection(m.id, text),
                             sharedAudio: snap,
                             onOpenImage: widget.onOpenImage,
+                            onOpenViewOnce: widget.onOpenViewOnce,
+                            voiceTranscription: widget.voiceTranscriptionFor
+                                ?.call(m),
                             onDownloadAttachment: widget.onDownloadAttachment,
                             onRevealAttachment: widget.onRevealAttachment,
+                            onDragOutAttachment: widget.onDragOutAttachment,
                             onCancelUpload: widget.onCancelUpload,
                             onOpenVideo: widget.onOpenVideo,
                             onOpenFile: widget.onOpenFile,
@@ -1852,15 +2253,12 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                                   // refuses non-text payloads (payload is! MsgEventV1).
                                   canEdit: m.isSelf && m.isTextMessage,
                                   canDelete: true,
-                                  canPin:
-                                      (m.payloadId ?? m.id) !=
-                                      widget.pinnedPayloadEventId,
+                                  canPin: !_isPinned(m),
                                   onPin: widget.onTogglePinMessage == null
                                       ? null
                                       : () => widget.onTogglePinMessage!(
                                           m,
-                                          (m.payloadId ?? m.id) !=
-                                              widget.pinnedPayloadEventId,
+                                          !_isPinned(m),
                                         ),
                                   onReply: () => _replyTo(m),
                                   onEdit: () => setState(() {
@@ -1890,12 +2288,40 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                                           ClipboardData(text: selectedText),
                                         ),
                                   onCopy: () => _copyMessageText(m),
+                                  onRetrySend: (m.isSelf &&
+                                          m.delivery == DeliveryStatus.failed &&
+                                          widget.onRetrySend != null)
+                                      ? () => widget.onRetrySend!(m)
+                                      : null,
+                                  onCancelSend: (m.isSelf &&
+                                          m.delivery == DeliveryStatus.failed &&
+                                          widget.onCancelSend != null)
+                                      ? () => widget.onCancelSend!(m)
+                                      : null,
                                   // «Сохранить как…» — у одиночного вложения.
+                                  // Одноразовое не сохраняется и не
+                                  // пересылается — как на телефоне.
                                   onSaveAs:
                                       (m.attachment != null &&
+                                          !m.attachment!.viewOnce &&
                                           m.albumItems == null &&
                                           widget.onSaveAttachment != null)
                                       ? () => widget.onSaveAttachment!(m)
+                                      : null,
+                                  // Снимок — в буфер картинкой; любое
+                                  // вложение (и альбом целиком) — файлами,
+                                  // как в Telegram Desktop. Одноразовое — нет.
+                                  onCopyImage: (m.attachment?.kind ==
+                                              MessageAttachmentKind.image &&
+                                          !m.attachment!.viewOnce &&
+                                          m.albumItems == null &&
+                                          widget.onCopyAttachmentImage != null)
+                                      ? () => widget.onCopyAttachmentImage!(m)
+                                      : null,
+                                  onCopyFile: (m.attachment != null &&
+                                          !m.attachment!.viewOnce &&
+                                          widget.onCopyAttachmentFiles != null)
+                                      ? () => widget.onCopyAttachmentFiles!(m)
                                       : null,
                                   // 🔴 Перевод предлагаем только там, где он
                                   // осмыслен: чужое ТЕКСТОВОЕ сообщение. Своё
@@ -1932,7 +2358,8 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                                   // голосовые и наклейки пересылаются давно, и
                                   // одно меню на двух устройствах предлагало
                                   // разное. Заливку взял на себя хозяин окна.
-                                  onForward: widget.onForwardMessage == null
+                                  onForward: (widget.onForwardMessage == null ||
+                                          (m.attachment?.viewOnce ?? false))
                                       ? null
                                       : () => _onRowItems(
                                           m,
@@ -2059,48 +2486,12 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                         )),
                       ),
                     ),
-                    ),
-                    // 🔴 ЗАТЕНЕНИЕ К НИЖНЕЙ ГРАНИЦЕ. Лежит НАД сообщениями и
-                    // ПОД полем ввода: сообщение, уходящее вниз, не
-                    // обрывается ровной чертой, а гаснет — как и просили в
-                    // макете. Сквозное для мыши, иначе оно съедало бы
-                    // нажатия по последнему пузырю.
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      height: _composerHeight + 28,
-                      child: IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                // Гасим В ЦВЕТ ДАЛЬНЕГО УГЛА холста, а не в
-                                // средний тон: холст под затенением сам уже
-                                // темнеет к низу (см. RadialGradient выше), и
-                                // заливка средним тоном оставляла бы у самого
-                                // края светлую полосу.
-                                c.threadEdge.withValues(alpha: 0),
-                                c.threadEdge.withValues(alpha: 0.75),
-                                c.threadEdge,
-                              ],
-                              stops: const [0, 0.45, 1],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    // Затенение под верхом: мягче, чем у края списка чатов, —
-                    // стекло шапки должно показывать проезжающие сообщения.
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      top: 0,
-                      height: _topHeight + 28,
-                      child: DesktopEdgeShade(color: c.thread, strength: 0.72),
-                    ),
+                    )),
+                    // 02.12.2026 (владелец: «убери серое затенение вверху и
+                    // снизу, достаточно мягкого исчезновения пузырей»): две
+                    // полосы цвета холста поверх ленты сняты. Пузыри у шапки и
+                    // у поля ввода гаснут сами (см. [_bubbleEdgeFade]), обои
+                    // под ними не темнеют.
                     Positioned(
                       left: 0,
                       right: 0,
@@ -2165,19 +2556,8 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                 child: widget.disappearingBanner ?? const SizedBox.shrink(),
               ),
               DExpand(
-                open: _pinnedMessage != null,
-                child: _pinnedMessage == null
-                    ? const SizedBox.shrink()
-                    : _PinnedBar(
-                  message: _pinnedMessage!,
-                  onTap: () => _jumpToReply(widget.pinnedPayloadEventId!),
-                  onUnpin: widget.onTogglePinMessage == null
-                      ? null
-                      : () => widget.onTogglePinMessage!(
-                          _pinnedMessage!,
-                          false,
-                        ),
-                ),
+                open: _pinList.isNotEmpty,
+                child: _pinList.isEmpty ? const SizedBox.shrink() : _pinBar(),
               ),
               AnimatedSize(
                 duration: DMotion.medium,
@@ -2187,15 +2567,15 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                     ? _SearchBanner(
                         controller: _searchCtl,
                         focusNode: _searchFocus,
-                        matches: _matchIndices.length,
-                        current: _matchIndices.isEmpty ? 0 : _matchCursor + 1,
+                        matches: _matchCount,
+                        current: _matchCount == 0 ? 0 : _matchCursor + 1,
                         hasQuery: _searchQuery.isNotEmpty,
                         onChanged: _runSearch,
                         onGoToDate: widget.messages.isEmpty
                             ? null
                             : () => unawaited(_goToDate()),
-                        onPrev: _matchIndices.isEmpty ? null : _prevMatch,
-                        onNext: _matchIndices.isEmpty ? null : _nextMatch,
+                        onPrev: _matchCount == 0 ? null : _prevMatch,
+                        onNext: _matchCount == 0 ? null : _nextMatch,
                         onClose: widget.onToggleSearch,
                       )
                     : const SizedBox(width: double.infinity, height: 0),
@@ -2214,7 +2594,11 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                         child: _buildComposer(),
                       ),
                     ),
-                    AttachmentsDropZone(visible: _dropVisible),
+                    AttachmentsDropZones(
+                      key: _dropZonesKey,
+                      visible: _dropVisible,
+                      hovered: _dropVisible ? _dropChoice : null,
+                    ),
             ],
           ),
         ),
@@ -2285,18 +2669,36 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     );
   }
 
-  /// Закреплённое сообщение среди тех, что сейчас в ленте.
-  ///
-  /// Плашка показывает то, что человек может открыть нажатием. Сообщения,
-  /// выпавшего из загруженного окна, здесь нет — и плашки тоже: обещать
-  /// переход туда, куда перейти нельзя, хуже, чем промолчать.
-  MessageData? get _pinnedMessage {
-    final target = (widget.pinnedPayloadEventId ?? '').trim();
-    if (target.isEmpty) return null;
-    // Закреплённым может быть и снимок внутри альбома — плашка ведёт к
-    // альбому целиком.
-    final i = indexOfRowContaining(widget.messages, payloadId: target);
-    return i < 0 ? null : widget.messages[i];
+  /// Плашка закреплённых. Сообщение не в окне — плашка всё равно есть
+  /// (текст из списка), а нажатие загрузит окно вокруг него.
+  Widget _pinBar() {
+    final pins = _pinList;
+    final cursor = _pinCursor.clamp(0, pins.length - 1);
+    final pin = pins[cursor];
+    // Закреплённым может быть и снимок внутри альбома — ведём к альбому.
+    final i = indexOfRowContaining(widget.messages, payloadId: pin.id);
+    final loaded = i < 0 ? null : widget.messages[i];
+    final text = (loaded?.text.trim().isNotEmpty ?? false)
+        ? loaded!.text.trim()
+        : (pin.preview.trim().isNotEmpty
+              ? pin.preview.trim()
+              : (loaded?.attachment?.fileName ?? loaded?.authorName ?? ''));
+    final toggle = widget.onTogglePinMessage;
+    return _PinnedBar(
+      key: ValueKey<String>('pin:${pin.id}'),
+      preview: text.replaceAll('\n', ' '),
+      index: cursor,
+      total: pins.length,
+      onTap: () {
+        unawaited(_goToMessage(pin.id, alignment: 0.5));
+        if (pins.length > 1) {
+          setState(() => _pinCursor = (cursor + 1) % pins.length);
+        }
+      },
+      onUnpin: toggle == null || loaded == null
+          ? null
+          : () => toggle(loaded, false),
+    );
   }
 
   /// E9 jump-to-reply: scroll the thread to the message whose payload id the
@@ -2322,29 +2724,9 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
   }
 
   void _jumpToReply(String targetPayloadId) {
-    if (targetPayloadId.isEmpty) return;
-    // Ответ мог быть на снимок внутри альбома — тогда ведём к альбому.
-    final index = indexOfRowContaining(
-      widget.messages,
-      payloadId: targetPayloadId,
-    );
-    if (index < 0) return;
-    final msg = widget.messages[index];
-    final ctx = _bubbleAnchors[msg.id]?.currentContext;
-    if (ctx != null) {
-      Scrollable.ensureVisible(
-        ctx,
-        duration: DMotion.medium,
-        alignment: 0.3,
-        curve: DMotion.easeOutCubic,
-      );
-    }
-    _highlightTimer?.cancel();
-    setState(() => _highlightedMessageId = msg.id);
-    _highlightTimer = Timer(const Duration(milliseconds: 900), () {
-      if (!mounted) return;
-      setState(() => _highlightedMessageId = null);
-    });
+    // Ответ мог быть на снимок внутри альбома — тогда ведём к альбому; на
+    // давнее — хозяин загрузит окно вокруг него.
+    unawaited(_goToMessage(targetPayloadId, alignment: 0.3));
   }
 
   /// Строка, с которой начинаются непрочитанные. Счётчик считает СООБЩЕНИЯ,
@@ -2392,6 +2774,8 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
   }
 
   Widget _scrollToBottomFab(DColorSet c) {
+    // Окно в прошлом — кнопка видна и у нижнего края: ниже есть новее.
+    final showFab = _scrolledUp || widget.hasNewerBeyondWindow;
     // 🔴 СЧЁТЧИК У КНОПКИ «ВНИЗ» ВРАЛ (14.09.2026).
     //
     // Здесь считались ВСЕ чужие сообщения в загруженном окне ленты — то есть у
@@ -2409,27 +2793,27 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
       // Кнопка «вниз» выныривает снизу и вырастает, а прячется быстрее,
       // чем появлялась (05.10.2026).
       child: AnimatedSlide(
-        offset: _scrolledUp ? Offset.zero : const Offset(0, 0.5),
+        offset: showFab ? Offset.zero : const Offset(0, 0.5),
         duration: DMotion.of(
           context,
-          _scrolledUp ? DMotion.medium : DMotion.popOut,
+          showFab ? DMotion.medium : DMotion.popOut,
         ),
-        curve: _scrolledUp ? DMotion.decelerate : DMotion.accelerate,
+        curve: showFab ? DMotion.decelerate : DMotion.accelerate,
         child: AnimatedScale(
-        scale: _scrolledUp ? 1.0 : 0.6,
+        scale: showFab ? 1.0 : 0.6,
         duration: DMotion.of(
           context,
-          _scrolledUp ? DMotion.medium : DMotion.popOut,
+          showFab ? DMotion.medium : DMotion.popOut,
         ),
-        curve: _scrolledUp ? DMotion.decelerate : DMotion.accelerate,
+        curve: showFab ? DMotion.decelerate : DMotion.accelerate,
         child: AnimatedOpacity(
         duration: DMotion.of(
           context,
-          _scrolledUp ? DMotion.base : DMotion.popOut,
+          showFab ? DMotion.base : DMotion.popOut,
         ),
-        opacity: _scrolledUp ? 1.0 : 0.0,
+        opacity: showFab ? 1.0 : 0.0,
         child: IgnorePointer(
-          ignoring: !_scrolledUp,
+          ignoring: !showFab,
           child: Stack(
             clipBehavior: Clip.none,
             children: [
@@ -2464,7 +2848,7 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
                   ),
                        ),
               ),
-              if (_scrolledUp && unread > 0)
+              if (showFab && unread > 0)
                 Positioned(
                   top: -4,
                   right: -4,
@@ -2526,8 +2910,9 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
     setState(() => _ctx = null);
   }
 
-  /// Файлы брошены в ленту или вставлены из буфера.
-  void _onDropPaths(List<String> paths) {
+  /// Файлы брошены в ленту или вставлены из буфера. [sendAsFiles] — брошены
+  /// на зону «Отправить без сжатия».
+  void _onDropPaths(List<String> paths, {bool sendAsFiles = false}) {
     if (widget.onSendMedia == null) return;
     final limit = widget.attachmentMaxBytes;
     final intake = intakeOutgoingPaths(paths, maxBytes: limit);
@@ -2542,7 +2927,9 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
       }
       return;
     }
-    unawaited(_openSendDialog(intake.files, notice: notice));
+    unawaited(
+      _openSendDialog(intake.files, notice: notice, sendAsFiles: sendAsFiles),
+    );
   }
 
   Future<void> _onPasteImageBytes(Uint8List bytes) async {
@@ -2632,6 +3019,7 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
             ? null
             : () => widget.onPickAttachments!(media: false),
         closeWhen: _gone,
+        spoilerSupported: widget.mediaSpoilerSupported,
       );
       if (!mounted) {
         // 🔴 Чат сменили, пока окно было открыто (30.09.2026): окно ушло
@@ -2756,6 +3144,14 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
         editPayloadEventId: isEdit ? ctx.payloadEventId : null,
         scheduledAtMs: scheduledAtMs,
         linkPreview: linkPreview,
+        // Поле очищает сам [Composer] СЛЕДОМ за этим вызовом: возврат —
+        // после очистки, даже если сбой пришёл сразу.
+        onNotSent: () => scheduleMicrotask(() => _restoreUnsent(txt, ctx)),
+        onSentLater: () {
+          if (mounted && _composer.text.trim() == txt.trim()) {
+            _composer.clear();
+          }
+        },
       ),
     );
     if (isEdit) {
@@ -2766,6 +3162,38 @@ class _ChatThreadPanelState extends State<ChatThreadPanel> {
       });
     }
     WidgetsBinding.instance.addPostFrameCallback((_) => _toBottom());
+  }
+
+  /// Возвращает не ушедшее в поле (см. [DesktopComposerSubmission.onNotSent]).
+  ///
+  /// Поле уже занято (человек начал новое) — текст дописывается, а не
+  /// затирает набранное. Ответ и правка возвращаются, только если на их
+  /// месте ничего нового нет.
+  void _restoreUnsent(String text, ComposerContext? ctx) {
+    if (!mounted) return;
+    final current = _composer.text;
+    final fieldFree = current.trim().isEmpty;
+    if (ctx != null && ctx.isEdit) {
+      if (fieldFree && _ctx == null) {
+        setState(() {
+          _ctx = ctx;
+          _ctxWasEdit = true;
+        });
+        _composer.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      }
+      return;
+    }
+    if (text.isNotEmpty && !current.contains(text)) {
+      final merged = fieldFree ? text : '$current\n$text';
+      _composer.value = TextEditingValue(
+        text: merged,
+        selection: TextSelection.collapsed(offset: merged.length),
+      );
+    }
+    if (ctx != null && _ctx == null) setState(() => _ctx = ctx);
   }
 
   /// «Отправить позже»: спрашиваем время и отправляем тем же путём.
@@ -3154,29 +3582,28 @@ class _Header extends StatelessWidget {
     // информация и кнопки — не меньше». 48 вместо 52, поля 6 вместо 12,
     // радиус — половина высоты: портрет 36 и кнопки 36 встают в скругление
     // концентрично (24 = 18 + 6). Шрифты и размеры внутри не тронуты.
-    return DesktopGlass(
-      radius: 24,
-      child: Container(
-      // 🔴 НЕ МЕНЬШЕ 48, А НЕ РОВНО 48 (30.09.2026). При крупном тексте
-      // (130–150 % в «Внешнем виде») имя и строка статуса выше 48 точек, и
-      // шапка с жёсткой высотой обрезала их снизу. При обычном тексте она
-      // по-прежнему ровно 48.
-      constraints: const BoxConstraints(minHeight: 48),
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      child: Row(
+    // · ШАПКА ДВУМЯ ОСТРОВАМИ (01.12.2026, макет «Desktop Islands»): слева
+    // портрет и название — по своему размеру, справа — остров кнопок. Между
+    // ними просвечивает лента, а не сплошная полоса. Высота острова — не
+    // меньше 52 (крупный текст растит её, а не обрезает).
+    return LayoutBuilder(
+      builder: (context, box) {
+        // Узкая переписка: подписанная кнопка звонка становится круглой, чтобы
+        // остров кнопок не выдавил имя совсем.
+        final narrow = box.maxWidth < 560;
+        return Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          // 🔴 ИМЯ УЖИМАЕТСЯ, А НЕ ВЫТАЛКИВАЕТ КНОПКИ (30.09.2026). Блок
-          // «портрет + имя + статус» стоял в ряду с натуральной шириной: у
-          // узкой переписки или длинного имени кнопки уезжали за край. Теперь
-          // он занимает оставшееся место и обрезает имя многоточием, а нажатие
-          // (открыть сведения) по-прежнему только по самому блоку.
-          Expanded(
-            child: DAppear(
+          Flexible(
+            child: _HeaderIsland(
+              padding: const EdgeInsets.fromLTRB(8, 0, 18, 0),
+              child: DAppear(
               // Новая переписка — портрет и имя проявляются со сдвигом
               // слева, стекло и кнопки шапки стоят (05.10.2026).
               duration: DMotion.medium,
               offset: const Offset(-8, 0),
               child: Align(
+              widthFactor: 1,
               alignment: Alignment.centerLeft,
               child: HoverListener(
             onTap: onToggleDetails,
@@ -3284,7 +3711,13 @@ class _Header extends StatelessWidget {
             ),
             ),
           ),
-          const SizedBox(width: DSpace.s),
+          ),
+          const SizedBox(width: 10),
+          _HeaderIsland(
+            padding: const EdgeInsets.symmetric(horizontal: 7),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
           if ((header.sharedDisappearingSeconds ?? 0) > 0) ...[
             Tooltip(
               message: l10n.disappearingChipTooltip,
@@ -3363,54 +3796,90 @@ class _Header extends StatelessWidget {
           //
           // В комнате слово другое: там не «позвонить кому-то», а войти в
           // общий созвон, и «Позвонить» обещало бы не то.
-          if (onCall != null) ...[
+          if (onCall != null && narrow)
+            IslandIconButton(
+              icon: CupertinoIcons.phone,
+              activeIcon: CupertinoIcons.phone_fill,
+              tooltip: isDirect
+                  ? l10n.desktopThreadCallAction
+                  : l10n.desktopThreadCallRoom,
+              size: 40,
+              onTap: (_) => onCall!(),
+            )
+          else if (onCall != null) ...[
             _CallButton(
               label: isDirect ? l10n.desktopThreadCallAction : l10n.desktopThreadCallRoom,
               onTap: onCall!,
             ),
             const SizedBox(width: DSpace.xs),
           ],
-          DesktopIconButton(
-            icon: FluentIcons.video_24_regular,
-            tooltip: l10n.desktopThreadVideoCall,
-            onPressed: onVideoCall,
-          ),
-          // Разделитель отделяет разговор от работы с самим чатом: слева то,
-          // что начинает связь, справа то, что управляет перепиской.
-          Container(
-            width: 1,
-            height: 18,
-            margin: const EdgeInsets.symmetric(horizontal: DSpace.s),
-            color: c.borderSubtle,
-          ),
-          DesktopIconButton(
-            icon: FluentIcons.search_24_regular,
-            tooltip: l10n.desktopThreadSearchShortcut,
-            onPressed: onToggleSearch,
-          ),
-          DesktopIconButton(
-            icon: detailsOpen
-                ? FluentIcons.panel_right_contract_24_regular
-                : FluentIcons.panel_right_24_regular,
-            tooltip: detailsOpen ? l10n.desktopThreadHideDetails : l10n.desktopThreadShowDetails,
-            onPressed: onToggleDetails,
-          ),
-          if (onHeaderMenu != null)
-            Builder(
-              builder: (btnCtx) => DesktopIconButton(
-                icon: FluentIcons.more_horizontal_24_regular,
-                tooltip: l10n.desktopThreadMore,
-                onPressed: () {
-                  final box = btnCtx.findRenderObject();
-                  final at = box is RenderBox
-                      ? box.localToGlobal(box.size.bottomLeft(Offset.zero))
-                      : Offset.zero;
-                  onHeaderMenu!(at);
-                },
-              ),
+          // Кнопки острова — круглые, как на макете: контурный значок,
+          // нажатие проседает и возвращается пружиной.
+          if (onVideoCall != null)
+            IslandIconButton(
+              icon: CupertinoIcons.video_camera,
+              activeIcon: CupertinoIcons.video_camera_solid,
+              tooltip: l10n.desktopThreadVideoCall,
+              size: 40,
+              iconSize: 24,
+              onTap: (_) => onVideoCall!(),
             ),
+          if (onToggleSearch != null)
+            IslandIconButton(
+              icon: CupertinoIcons.search,
+              tooltip: l10n.desktopThreadSearchShortcut,
+              size: 40,
+              onTap: (_) => onToggleSearch!(),
+            ),
+          if (onToggleDetails != null)
+            IslandIconButton(
+              icon: CupertinoIcons.sidebar_right,
+              tooltip: detailsOpen
+                  ? l10n.desktopThreadHideDetails
+                  : l10n.desktopThreadShowDetails,
+              active: detailsOpen,
+              size: 40,
+              onTap: (_) => onToggleDetails!(),
+            ),
+          if (onHeaderMenu != null)
+            IslandIconButton(
+              icon: CupertinoIcons.ellipsis,
+              tooltip: l10n.desktopThreadMore,
+              size: 40,
+              onTap: onHeaderMenu!,
+            ),
+              ],
+            ),
+          ),
         ],
+      );
+      },
+    );
+  }
+}
+
+/// Остров шапки переписки — стекло-капсула, не ниже 52.
+class _HeaderIsland extends StatelessWidget {
+  const _HeaderIsland({required this.child, required this.padding});
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = DColors.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(26),
+        boxShadow: listIslandShadow(c),
       ),
+      child: DesktopGlass(
+        radius: 26,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 52),
+          padding: padding,
+          child: child,
+        ),
       ),
     );
   }
@@ -3509,9 +3978,18 @@ class _MeasuredComposerState extends State<_MeasuredComposer> {
 /// ответа), крестик — открепить. Крестика нет у того, кому закреплять нельзя:
 /// кнопка, которая всегда отвечает отказом, — это не кнопка.
 class _PinnedBar extends StatelessWidget {
-  const _PinnedBar({required this.message, required this.onTap, this.onUnpin});
+  const _PinnedBar({
+    super.key,
+    required this.preview,
+    required this.index,
+    required this.total,
+    required this.onTap,
+    this.onUnpin,
+  });
 
-  final MessageData message;
+  final String preview;
+  final int index;
+  final int total;
   final VoidCallback onTap;
   final VoidCallback? onUnpin;
 
@@ -3519,102 +3997,169 @@ class _PinnedBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final c = DColors.of(context);
-    final preview = message.text.trim().isEmpty
-        ? message.authorName
-        : message.text.trim().replaceAll('\n', ' ');
-    // · ЗАКРЕПЛЁННОЕ — ОСТРОВОК, А НЕ ПОЛОСА ВО ВСЮ ШИРИНУ (15.09.2026,
-    // указание владельца).
-    //
-    // Сперва оно красилось `elevated` — тоном всплывающих карточек — и под
-    // шапкой читалось как «ещё одна полоска интерфейса». Синяя плёнка это
-    // поправила, но форма осталась полосой: закреплённое по-прежнему выглядело
-    // частью оконной обвязки, а не сообщением, которое кто-то поднял НАД
-    // разговором.
-    //
-    // Островок с полями и скруглением ставит его в один ряд с плашкой созвона
-    // сверху: обе — «это лежит в комнате», обе одной формы и разного цвета по
-    // смыслу (синий — закреплено, зелёный — говорят). Полосы во всю ширину
-    // остались только у настоящей обвязки: шапки, полосы тем, поиска.
+    // Остров стекла, как шапка (макет «Desktop Islands»): слева столбик
+    // делений — сколько закреплённых и какое из них сейчас.
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-      child: Container(
-      decoration: BoxDecoration(
-        color: c.accentPrimary.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(DRadii.lg),
-        border: Border.all(color: c.accentPrimary.withValues(alpha: 0.24)),
-      ),
-      padding: const EdgeInsets.fromLTRB(DSpace.m, 6, DSpace.s, 6),
-      child: Row(
-        children: [
-          Expanded(
-            child: HoverListener(
-              onTap: onTap,
-              builder: (ctx, hovered, pressed) => Row(
-                children: [
-                  Container(
-                    width: 3,
-                    height: 26,
-                    decoration: BoxDecoration(
-                      color: c.accentPrimary,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                  const SizedBox(width: DSpace.s),
-                  Icon(
-                    FluentIcons.pin_24_filled,
-                    size: 13,
-                    color: c.accentSoft,
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          l10n.desktopThreadPinned,
-                          // Светлый акцент, а не сам акцент: на собственной
-                          // заливке в 8 % он почти сливается с ней.
-                          style: DType.tiny.copyWith(
-                            fontSize: 11.5,
-                            color: c.accentSoft,
-                            fontWeight: FontWeight.w700,
+      padding: const EdgeInsets.fromLTRB(4, 8, 0, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(22),
+              boxShadow: listIslandShadow(c),
+            ),
+            child: DesktopGlass(
+              radius: 22,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 5, 6, 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: HoverListener(
+                        onTap: onTap,
+                        builder: (ctx, hovered, pressed) => DPressScale(
+                          pressed: pressed,
+                          scale: 0.98,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _PinTicks(
+                                index: index,
+                                total: total,
+                                color: c.accentPrimary,
+                              ),
+                              const SizedBox(width: 9),
+                              Flexible(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    DMorphText(
+                                      total > 1
+                                          ? l10n.desktopThreadPinnedOf(
+                                              index + 1,
+                                              total,
+                                            )
+                                          : l10n.desktopThreadPinned,
+                                      style: DType.tiny.copyWith(
+                                        fontSize: 11.5,
+                                        color: c.accentPrimary,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    AnimatedSwitcher(
+                                      duration: DMotion.of(
+                                        context,
+                                        DMotion.medium,
+                                      ),
+                                      transitionBuilder: (child, a) =>
+                                          FadeTransition(
+                                            opacity: a,
+                                            child: SlideTransition(
+                                              position: Tween<Offset>(
+                                                begin: const Offset(0, 0.4),
+                                                end: Offset.zero,
+                                              ).animate(a),
+                                              child: child,
+                                            ),
+                                          ),
+                                      child: Text(
+                                        preview,
+                                        key: ValueKey<String>(preview),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: DType.caption.copyWith(
+                                          color: hovered
+                                              ? c.textPrimary
+                                              : c.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        Text(
-                          preview,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: DType.caption.copyWith(
-                            color: hovered ? c.textPrimary : c.textSecondary,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
-                ],
+                    if (onUnpin != null) ...[
+                      const SizedBox(width: 4),
+                      IslandIconButton(
+                        icon: CupertinoIcons.xmark,
+                        tooltip: l10n.unpin,
+                        size: 28,
+                        iconSize: 13,
+                        onTap: (_) => onUnpin!(),
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
           ),
-          // 🔴 «1 ИЗ 2» И ПЕРЕКЛЮЧАТЕЛЬ ИЗ МАКЕТА НЕ РИСУЕМ: закреплённое
-          // сообщение в комнате ОДНО. В настройках комнаты лежит одно поле
-          // `pinned_message_event_id`, второго не бывает ни на телефоне, ни
-          // на сервере — счётчик «1 из 2» и стрелка «следующее» обещали бы
-          // список, которого нет.
-          //
-          // Вместо стрелки — «Открепить»: это настоящее действие, и оно есть
-          // только у того, кому комната его позволяет.
-          if (onUnpin != null)
-            DesktopIconButton(
-              icon: FluentIcons.dismiss_24_regular,
-              tooltip: l10n.unpin,
-              onPressed: onUnpin,
-            ),
-        ],
-      ),
+        ),
       ),
     );
   }
+}
+
+/// Столбик делений плашки закреплённых: одно деление на закреплённое (не
+/// больше четырёх видно), текущее — залито. Как у Telegram.
+class _PinTicks extends StatelessWidget {
+  const _PinTicks({
+    required this.index,
+    required this.total,
+    required this.color,
+  });
+
+  final int index;
+  final int total;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    const h = 30.0;
+    final n = total.clamp(1, 4);
+    final gap = n > 1 ? 2.0 : 0.0;
+    final seg = (h - gap * (n - 1)) / n;
+    // Окно из четырёх делений едет за текущим.
+    final first = (index - n + 1).clamp(0, math.max(0, total - n));
+    return SizedBox(
+      width: 3,
+      height: h,
+      child: Column(
+        children: [
+          for (var k = 0; k < n; k++) ...[
+            if (k > 0) SizedBox(height: gap),
+            AnimatedContainer(
+              duration: DMotion.of(context, DMotion.medium),
+              width: 3,
+              height: seg,
+              decoration: BoxDecoration(
+                color: color.withValues(
+                  alpha: first + k == index ? 1 : 0.28,
+                ),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Одно закреплённое: номер сообщения и его текст из общего списка (он
+/// есть, даже когда само сообщение не загружено).
+class DesktopPin {
+  const DesktopPin({required this.id, this.preview = ''});
+
+  final String id;
+  final String preview;
 }
 
 /// Первое сообщение того дня или, если в тот день писать не о чем было,

@@ -39,7 +39,11 @@ Future<BuildContext> _ctx(WidgetTester t) async {
 }
 
 void main() {
-  tearDown(() => PanelPrefs.translucentCards.value = true);
+  tearDown(() => PanelPrefs.translucentCards.value = false);
+
+  test('🔴 по умолчанию плашки плотные (05.12.2026)', () {
+    expect(PanelPrefs.translucentCards.value, isFalse);
+  });
 
   testWidgets('включено — прозрачная панель с тонкой кромкой', (t) async {
     PanelPrefs.translucentCards.value = true;

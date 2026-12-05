@@ -5,3 +5,4 @@
 "NSFaceIDUsageDescription" = "Use Face ID to unlock Secretly and protected personal chats.";
 "NSMicrophoneUsageDescription" = "Use microphone for secure voice and video calls.";
 "NSLocalNetworkUsageDescription" = "Secretly may use the local network to improve voice and video call connectivity when available.";
+"NSSpeechRecognitionUsageDescription" = "Voice messages are turned into text right on your device. Audio is not sent to any server.";

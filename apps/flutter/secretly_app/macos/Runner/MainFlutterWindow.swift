@@ -3,6 +3,7 @@ import Cocoa
 import CoreAudio
 import FlutterMacOS
 import ImageIO
+import Speech
 import UniformTypeIdentifiers
 
 class MainFlutterWindow: NSWindow {
@@ -49,6 +50,12 @@ class MainFlutterWindow: NSWindow {
   /// Защита окон от снимков и записи экрана — см. [ScreenPrivacyBridge].
   private let screenPrivacyBridge = ScreenPrivacyBridge()
 
+  /// Расшифровка голосовых на этом компьютере — см. [SpeechTranscribeBridge].
+  private let speechTranscribeBridge = SpeechTranscribeBridge()
+
+  /// Перетаскивание файлов из переписки наружу — см. [DragOutBridge].
+  private let dragOutBridge = DragOutBridge()
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
@@ -78,7 +85,9 @@ class MainFlutterWindow: NSWindow {
     childWindowBridge.attach(engine: flutterViewController.engine, mainWindow: self)
     audioTestBridge.attach(to: flutterViewController.engine.binaryMessenger)
     clipboardGuardBridge.attach(to: flutterViewController.engine.binaryMessenger)
+    speechTranscribeBridge.attach(to: flutterViewController.engine.binaryMessenger)
     screenPrivacyBridge.attach(to: flutterViewController.engine.binaryMessenger)
+    dragOutBridge.attach(to: flutterViewController.engine.binaryMessenger)
 
     super.awakeFromNib()
   }
@@ -141,6 +150,171 @@ final class ScreenPrivacyBridge {
     for w in NSApp.windows {
       ScreenPrivacyBridge.apply(to: w)
     }
+  }
+}
+
+/// Перетаскивание файлов из переписки наружу — канал `secretly/drag_out`
+/// (02.12.2026, `desktop_drag_out.dart`).
+///
+/// Как в Telegram Desktop: снимок, ролик или файл утаскиваются мышью в
+/// Finder, на рабочий стол или в другую программу. Flutter решает, ЧТО
+/// тащить (копия под настоящим именем во временной папке), а система
+/// перетаскивает адреса файлов (`NSURL`) — приёмник получает настоящий файл.
+///
+/// 🔴 ПЕРЕТАСКИВАНИЕ НАЧИНАЕТСЯ С НАСТОЯЩЕГО СОБЫТИЯ МЫШИ. Система требует
+/// событие нажатия или протяга, а вызов из Flutter приходит позже, уже без
+/// него. Поэтому мост запоминает последнее событие левой кнопки (локальный
+/// наблюдатель) и начинает с него — в том окне, где тащат (главное или окно
+/// просмотра). Кнопку уже отпустили — отвечает `released` и не тащит.
+///
+/// 🔴 ПОСЛЕ БРОСКА — «ОТПУСКАНИЕ» ДЛЯ FLUTTER. Пока система ведёт
+/// перетаскивание, окно не получает событий мыши, и Flutter считал бы кнопку
+/// зажатой вечно. По окончании мост сам отдаёт окну отпускание кнопки.
+final class DragOutBridge: NSObject, NSDraggingSource {
+  private var channel: FlutterMethodChannel?
+  private var monitor: Any?
+  private var lastMouseEvent: NSEvent?
+  private var pendingResult: FlutterResult?
+  private weak var sourceWindow: NSWindow?
+
+  func attach(to messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "secretly/drag_out",
+      binaryMessenger: messenger
+    )
+    self.channel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result("cancelled")
+        return
+      }
+      switch call.method {
+      case "startDrag":
+        self.startDrag(arguments: call.arguments, result: result)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    monitor = NSEvent.addLocalMonitorForEvents(
+      matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+    ) { [weak self] event in
+      self?.lastMouseEvent = event
+      return event
+    }
+  }
+
+  private func startDrag(arguments: Any?, result: @escaping FlutterResult) {
+    guard pendingResult == nil else {
+      result("cancelled")
+      return
+    }
+    let args = arguments as? [String: Any]
+    let paths = (args?["paths"] as? [String] ?? []).filter {
+      FileManager.default.fileExists(atPath: $0)
+    }
+    guard !paths.isEmpty else {
+      result("cancelled")
+      return
+    }
+    guard let event = lastMouseEvent,
+      event.type != .leftMouseUp,
+      NSEvent.pressedMouseButtons & 1 != 0,
+      let window = event.window,
+      let view = window.contentView
+    else {
+      result("released")
+      return
+    }
+    let location = view.convert(event.locationInWindow, from: nil)
+    var items: [NSDraggingItem] = []
+    for (index, path) in paths.enumerated() {
+      let url = URL(fileURLWithPath: path) as NSURL
+      let item = NSDraggingItem(pasteboardWriter: url)
+      let image = DragOutBridge.dragImage(forPath: path)
+      let size = image.size
+      // Несколько файлов — стопкой со сдвигом, как в Finder.
+      let shift = CGFloat(min(index, 4)) * 6
+      item.setDraggingFrame(
+        NSRect(
+          x: location.x - size.width / 2 + shift,
+          y: location.y - size.height / 2 - shift,
+          width: size.width,
+          height: size.height
+        ),
+        contents: image
+      )
+      items.append(item)
+    }
+    pendingResult = result
+    sourceWindow = window
+    let session = view.beginDraggingSession(with: items, event: event, source: self)
+    session.animatesToStartingPositionsOnCancelOrFail = true
+    session.draggingFormation = .pile
+  }
+
+  /// Картинка под курсором: уменьшенный снимок (до 160 точек) или значок
+  /// файла. Снимок читается миниатюрой ImageIO — большой файл не грузится
+  /// целиком ради картинки перетаскивания.
+  static func dragImage(forPath path: String) -> NSImage {
+    let url = URL(fileURLWithPath: path) as CFURL
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: 320,
+    ]
+    if let source = CGImageSourceCreateWithURL(url, nil),
+      CGImageSourceGetCount(source) > 0,
+      let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    {
+      let w = CGFloat(thumb.width)
+      let h = CGFloat(thumb.height)
+      let longest = max(w, h, 1)
+      let k = longest > 160 ? 160 / longest : 1
+      return NSImage(cgImage: thumb, size: NSSize(width: w * k, height: h * k))
+    }
+    let icon = NSWorkspace.shared.icon(forFile: path)
+    icon.size = NSSize(width: 64, height: 64)
+    return icon
+  }
+
+  func draggingSession(
+    _ session: NSDraggingSession,
+    sourceOperationMaskFor context: NSDraggingContext
+  ) -> NSDragOperation {
+    return .copy
+  }
+
+  func draggingSession(
+    _ session: NSDraggingSession,
+    endedAt screenPoint: NSPoint,
+    operation: NSDragOperation
+  ) {
+    releaseMouse(at: screenPoint)
+    lastMouseEvent = nil
+    sourceWindow = nil
+    let result = pendingResult
+    pendingResult = nil
+    result?(operation.isEmpty ? "cancelled" : "dropped")
+  }
+
+  /// Отпускание кнопки для Flutter — см. описание моста.
+  private func releaseMouse(at screenPoint: NSPoint) {
+    guard let window = sourceWindow else { return }
+    let point = window.convertPoint(fromScreen: screenPoint)
+    guard
+      let up = NSEvent.mouseEvent(
+        with: .leftMouseUp,
+        location: point,
+        modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber,
+        context: nil,
+        eventNumber: 0,
+        clickCount: 1,
+        pressure: 0
+      )
+    else { return }
+    window.sendEvent(up)
   }
 }
 
@@ -863,5 +1037,121 @@ private final class AudioTestBridge {
       let string = value?.takeRetainedValue()
     else { return nil }
     return string as String
+  }
+}
+
+// MARK: - Расшифровка голосовых на Mac (01.12.2026, паритет с iPhone)
+
+/// Канал `secretly/speech_transcribe` — тот же, что у iPhone, с тем же
+/// ответом (список кусков `{text, start, end}` или строка-отказ), поэтому
+/// общий `VoiceTranscriptionService` работает без правок своей логики.
+///
+/// 🔴 ЗВУК НЕ УХОДИТ НИКУДА: `requiresOnDeviceRecognition = true`, а язык
+/// без распознавания на устройстве — отказ, а не облако Apple. Это то же
+/// правило, что у телефона (`SecretlySpeech.legacyTranscribe`).
+final class SpeechTranscribeBridge: NSObject {
+  private var channel: FlutterMethodChannel?
+  private var live: [UUID: (SFSpeechRecognizer, SFSpeechRecognitionTask?)] = [:]
+  private let lock = NSLock()
+
+  func attach(to messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "secretly/speech_transcribe", binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      let args = call.arguments as? [String: Any]
+      let language = (args?["language"] as? String) ?? ""
+      let reply: (Any?) -> Void = { value in
+        DispatchQueue.main.async { result(value) }
+      }
+      switch call.method {
+      case "supports":
+        guard let r = SFSpeechRecognizer(locale: Self.locale(for: language)) else {
+          reply(false)
+          return
+        }
+        reply(r.supportsOnDeviceRecognition)
+      case "transcribe":
+        guard let path = args?["path"] as? String, !language.isEmpty else {
+          reply(nil)
+          return
+        }
+        self.transcribe(path: path, language: language, completion: reply)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    self.channel = channel
+  }
+
+  static func locale(for language: String) -> Locale {
+    switch language.lowercased() {
+    case "ru": return Locale(identifier: "ru-RU")
+    case "uk": return Locale(identifier: "uk-UA")
+    case "en": return Locale(identifier: "en-US")
+    case "de": return Locale(identifier: "de-DE")
+    case "fr": return Locale(identifier: "fr-FR")
+    case "es": return Locale(identifier: "es-ES")
+    case "pt": return Locale(identifier: "pt-BR")
+    case "pl": return Locale(identifier: "pl-PL")
+    case "it": return Locale(identifier: "it-IT")
+    case "tr": return Locale(identifier: "tr-TR")
+    case "kk": return Locale(identifier: "kk-KZ")
+    default: return Locale(identifier: language)
+    }
+  }
+
+  private func transcribe(
+    path: String, language: String, completion: @escaping (Any?) -> Void
+  ) {
+    let url = URL(fileURLWithPath: path)
+    let locale = Self.locale(for: language)
+    SFSpeechRecognizer.requestAuthorization { status in
+      guard status == .authorized else {
+        completion("mac: auth \(status.rawValue)")
+        return
+      }
+      guard let recognizer = SFSpeechRecognizer(locale: locale) else {
+        completion("mac: no recognizer")
+        return
+      }
+      guard recognizer.supportsOnDeviceRecognition else {
+        completion("mac: no on-device")
+        return
+      }
+      let request = SFSpeechURLRecognitionRequest(url: url)
+      // 🔴 Только на этом компьютере: без этого Apple отправила бы звук на
+      // свой сервер.
+      request.requiresOnDeviceRecognition = true
+      request.shouldReportPartialResults = false
+      request.taskHint = .dictation
+      request.addsPunctuation = true
+      let id = UUID()
+      var finished = false
+      let finish: (Any?) -> Void = { [weak self] value in
+        guard let self = self else { return }
+        self.lock.lock()
+        let first = !finished
+        finished = true
+        self.live[id] = nil
+        self.lock.unlock()
+        if first { completion(value) }
+      }
+      let task = recognizer.recognitionTask(with: request) { res, err in
+        if let res = res, res.isFinal {
+          let t = res.bestTranscription
+          let end = t.segments.last.map { $0.timestamp + $0.duration } ?? 0
+          finish([["text": t.formattedString, "start": 0.0, "end": end]])
+          return
+        }
+        if let err = err { finish("mac: \(err.localizedDescription)") }
+      }
+      self.lock.lock()
+      if !finished { self.live[id] = (recognizer, task) }
+      self.lock.unlock()
+    }
   }
 }

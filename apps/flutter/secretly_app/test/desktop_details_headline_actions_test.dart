@@ -15,9 +15,9 @@
 import 'dart:io';
 
 import 'package:secretly_app/l10n/app_localizations.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:secretly_app/ui/desktop/chat/details/details_headline.dart';
 import 'package:secretly_app/ui/desktop/design/colors.dart';
 import 'package:secretly_app/ui/desktop/primitives/context_menu.dart';
@@ -68,12 +68,12 @@ void main() {
       ),
     );
 
-    expect(find.byIcon(FluentIcons.dismiss_24_regular), findsOneWidget);
-    expect(find.byIcon(FluentIcons.share_24_regular), findsOneWidget);
-    expect(find.byIcon(FluentIcons.more_vertical_24_regular), findsOneWidget);
+    expect(find.byIcon(CupertinoIcons.xmark), findsOneWidget);
+    expect(find.byIcon(CupertinoIcons.share), findsOneWidget);
+    expect(find.byIcon(CupertinoIcons.ellipsis_vertical), findsOneWidget);
 
-    await t.tap(find.byIcon(FluentIcons.dismiss_24_regular));
-    await t.tap(find.byIcon(FluentIcons.share_24_regular));
+    await t.tap(find.byIcon(CupertinoIcons.xmark));
+    await t.tap(find.byIcon(CupertinoIcons.share));
     await t.pump();
     expect(closed, 1);
     expect(shared, 1);
@@ -90,9 +90,9 @@ void main() {
         ),
       ),
     );
-    expect(find.byIcon(FluentIcons.dismiss_24_regular), findsOneWidget);
-    expect(find.byIcon(FluentIcons.share_24_regular), findsNothing);
-    await t.tap(find.byIcon(FluentIcons.dismiss_24_regular));
+    expect(find.byIcon(CupertinoIcons.xmark), findsOneWidget);
+    expect(find.byIcon(CupertinoIcons.share), findsNothing);
+    await t.tap(find.byIcon(CupertinoIcons.xmark));
     await t.pump();
     expect(closed, 1);
   });
@@ -106,8 +106,8 @@ void main() {
         ),
       ),
     );
-    expect(find.byIcon(FluentIcons.dismiss_24_regular), findsNothing);
-    expect(find.byIcon(FluentIcons.more_vertical_24_regular), findsNothing);
+    expect(find.byIcon(CupertinoIcons.xmark), findsNothing);
+    expect(find.byIcon(CupertinoIcons.ellipsis_vertical), findsNothing);
   });
 
   // 🔴 «СМЕНИТЬ ОБЛОЖКУ» — НА САМОЙ ОБЛОЖКЕ.
@@ -131,7 +131,7 @@ void main() {
     // кнопку нет ни одного — проверено живьём, подпись накрывала сперва чипы
     // «PRO» и «Рамка», потом портрет.
     expect(find.byTooltip('Сменить обложку'), findsOneWidget);
-    await t.tap(find.byIcon(FluentIcons.image_24_regular));
+    await t.tap(find.byIcon(CupertinoIcons.photo));
     await t.pump();
     expect(changed, 1);
   });

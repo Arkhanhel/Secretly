@@ -3,6 +3,7 @@
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
@@ -22,12 +23,13 @@ import '../primitives/hover_listener.dart';
 import '../primitives/desktop_tooltip.dart';
 import '../../../app/message_command_utils.dart'
     show
+        PinnedRef,
         buildDeleteForAllCommand,
         buildForwardCommand,
         isDeleteForAllCommandText,
-        parseDeleteForAllCommand,
         parseForwardCommand,
         parsePollCommand,
+        resolveForwardAuthorName,
         kPollCommandPrefix,
         kPollVoteCommandPrefix,
         kPollCloseCommandPrefix,
@@ -76,6 +78,8 @@ import '../chat/outgoing_media.dart';
 import '../chat/send_media_dialog.dart';
 import '../chat/media_albums.dart';
 import '../chat/attachment_save.dart';
+import '../chat/desktop_drag_out.dart';
+import '../chat/desktop_media_handoff.dart';
 import '../chat/attachment_risk_dialog.dart' show mayOpenReceivedFile;
 import 'desktop_room_limit_dialog.dart'
     show desktopMayCreateRoom, desktopMayJoinRoom;
@@ -126,6 +130,20 @@ import '../primitives/context_menu.dart';
 import '../primitives/desktop_dialog.dart';
 import '../primitives/desktop_text_field.dart';
 import '../shell/desktop_shell.dart' show DesktopShellApi;
+import '../shell/nav_islands.dart' show kDesktopIslandsNav;
+import '../services/desktop_screen_privacy.dart';
+import '../../../security/screen_privacy.dart' show ScreenPrivacy;
+import '../../widgets/conversation_media_gallery.dart'
+    show loadConversationAttachmentFile;
+import '../../chat/media_spoiler_once.dart'
+    show ViewOnceStore, openViewOnceMedia;
+import '../../voice/voice_transcription_toggle.dart'
+    show VoiceTranscriptionController;
+import '../../../build_variant.dart' show kVoiceTranscriptionAvailable;
+import '../../../app/official_chat.dart' show kOfficialConvoId;
+import '../../official/official_chat_screen.dart' show OfficialChatScreen;
+import '../../official/official_chat_view.dart' show officialChatPreview;
+import '../shell/sidebar.dart' show DesktopSection;
 import 'desktop_sync_status.dart';
 import '../services/desktop_window_activity.dart';
 import '../primitives/desktop_screen_window.dart';
@@ -286,6 +304,11 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
   @override
   void initState() {
     super.initState();
+    final official = widget.controller.officialChat;
+    official.notices.addListener(_onOfficialChanged);
+    official.posts.addListener(_onOfficialChanged);
+    official.hidden.addListener(_onOfficialChanged);
+    official.muted.addListener(_onOfficialChanged);
     // Смена фокуса окна не приходит тиком контроллера, а от неё зависит
     // режим обоев ([desktopWallpaperAnimModeFor]). Случается редко, поэтому
     // обычная перерисовка секции здесь дешевле любой точечной подписки.
@@ -453,6 +476,11 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
 
   @override
   void dispose() {
+    final official = widget.controller.officialChat;
+    official.notices.removeListener(_onOfficialChanged);
+    official.posts.removeListener(_onOfficialChanged);
+    official.hidden.removeListener(_onOfficialChanged);
+    official.muted.removeListener(_onOfficialChanged);
     DesktopWindowActivity.focused.removeListener(_onWindowFocusChanged);
     DesktopDecorationActivity.awake.removeListener(_onWindowFocusChanged);
     unawaited(_securitySub?.cancel());
@@ -1386,6 +1414,28 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
     return buffer.toString();
   }
 
+  /// Пропущенные звонки по переписке — красный счётчик в строке (телефон:
+  /// 11b05d29). Тем же общим запросом, что у телефона.
+  Map<String, int> _missedByConvo = const <String, int>{};
+  int _missedSeq = 0;
+
+  Future<void> _loadMissedCalls(List<Conversation> convos) async {
+    final seq = ++_missedSeq;
+    Map<String, int> next;
+    try {
+      next = await widget.controller.missedCallCountsByConvoIds(
+        convos.map((c) => c.convoId),
+      );
+    } catch (_) {
+      return;
+    }
+    if (!mounted || seq != _missedSeq) return;
+    final same =
+        next.length == _missedByConvo.length &&
+        next.entries.every((e) => _missedByConvo[e.key] == e.value);
+    if (!same) setState(() => _missedByConvo = next);
+  }
+
   /// Reflects a republished list into the widget tree.
   void _onConversations() {
     if (!mounted) return;
@@ -1397,6 +1447,7 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
       // manual refresh.
       unawaited(_syncFolders());
     });
+    unawaited(_loadMissedCalls(convos));
     _republishSelection(convos);
   }
 
@@ -1450,8 +1501,8 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
   /// Это многошаговая форма — название, участники, автоудаление, — и вторая
   /// её реализация под десктоп разошлась бы с первой на первой же правке.
   /// Тем же приёмом здесь уже открывается экран созвона комнаты.
-  void _composeMenu(Offset at) {
-    ContextMenu.show(
+  Future<void> _composeMenu(Offset at) {
+    return ContextMenu.show(
       context,
       globalPosition: at,
       sections: [
@@ -1472,6 +1523,17 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
             onTap: () => unawaited(_joinRoomByLink()),
           ),
         ],
+        // Рейки больше нет — контакты живут здесь (и по-прежнему Cmd 4).
+        if (kDesktopIslandsNav)
+          [
+            CtxMenuItem(
+              label: l10n.contactsTitle,
+              icon: FluentIcons.person_24_regular,
+              shortcut: Platform.isMacOS ? '⌘4' : 'Ctrl+4',
+              onTap: () =>
+                  widget.shellApi.selectSection(DesktopSection.contacts),
+            ),
+          ],
       ],
     );
   }
@@ -1710,6 +1772,7 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
     final previewText = _previewText(preview);
     return ChatListItem(
       id: c.convoId,
+      missedCalls: _missedByConvo[c.convoId] ?? 0,
       // Ключ оттенка — тот же, что у телефона: у человека профиль, у комнаты
       // сама комната. По имени считать нельзя: переименование меняло бы цвет
       // только на компьютере.
@@ -2348,6 +2411,65 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
     );
   }
 
+  // · ОФИЦИАЛЬНЫЙ ЧАТ «SECRETLY» (01.12.2026, телефон: a3408815, 9a5c9ceb).
+  //
+  // Хранилище общее с телефоном (`controller.officialChat`); на ПК не было
+  // ни строки в списке, ни ленты. Строка — как у телефона: только во «Всех»
+  // личных чатах, важное непрочитанное поднимает её наверх; лента —
+  // телефонный экран целиком, окном.
+  void _onOfficialChanged() {
+    if (mounted) setState(() {});
+  }
+
+  List<ChatListItem> _withOfficialRow(List<ChatListItem> list) {
+    if (widget.filter == ConversationFilter.groups) return list;
+    if (_category != ChatCategoryIds.all) return list;
+    final store = widget.controller.officialChat;
+    if (!store.isFor(widget.controller.profileId)) {
+      unawaited(store.refresh().catchError((_) {}));
+      return list;
+    }
+    final summary = store.summary;
+    if (summary.isEmpty) return list;
+    final muted = store.muted.value;
+    final row = ChatListItem(
+      id: kOfficialConvoId,
+      name: 'Secretly',
+      preview: officialChatPreview(context, summary),
+      time: summary.lastAtMs > 0
+          ? _formatTime(summary.lastAtMs, AppLocalizations.of(context)!)
+          : '',
+      timestampMs: summary.lastAtMs,
+      unread: summary.unread,
+      muted: muted,
+      verified: true,
+    );
+    // Важное непрочитанное — наверх; иначе по времени, как остальные.
+    var at = list.length;
+    if (summary.importantUnread && !muted) {
+      at = 0;
+    } else {
+      for (var i = 0; i < list.length; i++) {
+        if (!list[i].pinned && list[i].timestampMs <= summary.lastAtMs) {
+          at = i;
+          break;
+        }
+      }
+    }
+    return <ChatListItem>[...list.sublist(0, at), row, ...list.sublist(at)];
+  }
+
+  Future<void> _openOfficialChat() async {
+    unawaited(
+      widget.controller.officialChat.refresh(forceFeed: true).catchError((_) {}),
+    );
+    await showDesktopScreenWindow<void>(
+      context,
+      width: 560,
+      builder: (_) => OfficialChatScreen(controller: widget.controller),
+    );
+  }
+
   /// Та же подпись, что у темы в подробностях комнаты, — см.
   /// [desktopTimeLabel]. Одна на весь десктоп: две разошлись бы на первой же
   /// правке, а человек читает их рядом.
@@ -2360,7 +2482,7 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
     // The Rooms tab has no category strip, so it must not be filtered by one —
     // only by the personal-chats password.
     final scoped = _visibleConversations();
-    final items = scoped.map(_toItem).toList(growable: false);
+    final items = _withOfficialRow(scoped.map(_toItem).toList(growable: false));
     Conversation? selected;
     if (_selectedId != null) {
       for (final convo in _conversations) {
@@ -2396,6 +2518,13 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
         onExpand: widget.shellApi.onListExpand,
         title: widget.filter == ConversationFilter.groups ? l10n.desktopChatsRooms : l10n.chatsTitle,
         onCompose: _composeMenu,
+        // Шапка островами (макет «Desktop Islands»): поиск капсулой с ⌘K,
+        // рядом остров «Звонки · +». Звонки — раздел оболочки.
+        islandHeader: kDesktopIslandsNav,
+        onOpenCalls: kDesktopIslandsNav
+            ? () => widget.shellApi.selectSection(DesktopSection.calls)
+            : null,
+        onOpenSpotlight: widget.shellApi.openSpotlight,
         // Папки — понятие раздела «Чаты». В комнатах полосы категорий нет
         // вовсе, и кнопка вела бы в пустоту.
         onFilters: widget.filter == ConversationFilter.groups
@@ -2414,6 +2543,7 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
         currentTopicId: topicStore?.currentTopicId,
         topicUnread: topicStore?.topicUnread ?? const <String, int>{},
         onSelectTopic: topicStore?.onSelectTopic,
+        onCreateTopic: topicStore?.onCreateTopic,
         // 🔴 ТЕМЫ В СПИСОК БОЛЬШЕ НЕ УХОДЯТ (14.09.2026). Панель раскрывала
         // их подстроками под открытой комнатой — ровно те же темы в тот же
         // момент показывала полоса в шапке переписки, с теми же счётчиками и
@@ -2433,7 +2563,9 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
         // архива появляется, только когда в архиве что-то есть.
         footer: ChatListFooter(
           compact: widget.shellApi.listCompact,
+          deviceRemoved: widget.controller.ownDeviceRemoved,
           sync: widget.syncStatus,
+          catchUp: widget.vm.catchUpRemaining,
           archiveActive: _category == ChatCategoryIds.archive,
           onOpenArchive: _hasArchivedChats
               ? () => unawaited(
@@ -2455,6 +2587,11 @@ class _DesktopChatsSectionState extends State<DesktopChatsSection> {
           await _dropOntoConversation(convo, paths);
         },
         onSelect: (id) {
+          // Официальный чат — лента постов отдельным окном, а не переписка.
+          if (id == kOfficialConvoId) {
+            unawaited(_openOfficialChat());
+            return;
+          }
           setState(() => _selectedId = id);
           final store = widget.selection;
           if (store != null) {
@@ -2712,6 +2849,11 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
   /// телефоне.
   bool Function(String emoji)? _reactionAllowed;
 
+  /// Сохранённые темы этой комнаты уже прочитаны из базы. До того пустой
+  /// список тем значит «ещё не знаю», и склад продолжает показывать
+  /// последние известные (см. `DesktopChatSelectionStore.publishTopics`).
+  bool _storedTopicsLoaded = false;
+
   bool get _topicsVisible =>
       !_isDirect && (_roomTopics.isNotEmpty || _privateTopics.isNotEmpty);
 
@@ -2774,6 +2916,7 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       lastActivityMs: _topicLastActivityMs(),
       canManage: _canManageTopics,
       baseMark: _baseTopicMark,
+      settled: _storedTopicsLoaded,
     );
   }
 
@@ -3274,6 +3417,12 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
   /// [_loadPinnedMessage].
   String? _pinnedPayloadEventId;
   bool _canPinMessages = false;
+
+  /// Общий с телефоном список закреплённых (новые первыми) — см. [_loadPins].
+  List<PinnedRef> _pins = const <PinnedRef>[];
+
+  /// Список уже переотправлен при открытии (если прошлая рассылка не дошла).
+  bool _pinsResendTried = false;
   bool _searchOpen = false;
 
   /// Opens the in-chat search. Idempotent on purpose: pressing Cmd+F while
@@ -3308,6 +3457,10 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
   /// for an older page. 0 = unknown / list is empty.
   int _oldestLoadedMs = 0;
 
+  /// Аудит 27.11.2026, п. 27: вторая половина курсора — строки той же
+  /// миллисекунды на границе страницы больше не пропадают.
+  String? _oldestLoadedEventId;
+
   /// How far back the timeline reads on every reload.
   ///
   /// 🔴 ПОЧЕМУ ОКНО РАСТЁТ (11.09.2026, жалоба «не показывает половину смс»).
@@ -3327,10 +3480,35 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
   /// Растёт ровно на столько, сколько пользователь реально подгрузил, и
   /// сбрасывается при смене беседы — иначе открытие короткого чата после
   /// длинного читало бы тысячи строк без нужды.
-  int _timelineLimit = _kTimelineInitialLimit;
+  late int _timelineLimit = _initialTimelineLimit();
 
   /// Стартовое окно — столько же, сколько по умолчанию у `loadEvents`.
   static const int _kTimelineInitialLimit = 200;
+
+  /// Стартовое окно с запасом под непрочитанное: чат открывается на первом
+  /// непрочитанном, и оно должно попасть в окно (не больше тысячи строк —
+  /// дальше человек долистает сам).
+  int _initialTimelineLimit() {
+    final unread = widget.conversation.unreadCount;
+    return math.max(_kTimelineInitialLimit, math.min(unread + 60, 1000));
+  }
+
+  /// · ОКНО ЛЕНТЫ В ПРОШЛОМ (01.12.2026, как на телефоне, cf7d7250).
+  ///
+  /// `null` — окно от самого нового (обычный режим). Число — окно стоит на
+  /// событиях с этим временем и старше: так открывается давнее сообщение
+  /// (ответ, закреплённое, совпадение поиска), не читая тысячи строк между
+  /// ним и сегодняшним днём. «Вниз» и своя отправка возвращают к последним.
+  int? _windowAnchorMs;
+
+  /// Время самого нового события в окне — от него догружается новее.
+  int _newestLoadedMs = 0;
+
+  /// Сколько строк новее цели оставить в окне при переходе к давнему.
+  static const int _kRevealContext = 60;
+
+  /// Ближе этого к последним окно просто растёт, а не уходит в прошлое.
+  static const int _kRevealGrowMax = 400;
 
   /// Шаг роста. Совпадает с размером страницы «загрузить старые», чтобы окно
   /// после перезагрузки содержало ровно то, что человек уже видел.
@@ -3442,7 +3620,13 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       // A different conversation starts from the default window: carrying a
       // grown one over would read thousands of rows for a chat the user has
       // not scrolled at all.
-      _timelineLimit = _kTimelineInitialLimit;
+      _timelineLimit = _initialTimelineLimit();
+      _windowAnchorMs = null;
+      _newestLoadedMs = 0;
+      _pins = const <PinnedRef>[];
+      _pinsResendTried = false;
+      _mediaSpoilerOk = false;
+      _disposeVoiceTx();
       _hasMoreLocal = true;
       // Созвон принадлежит комнате: показать его над другой перепиской —
       // это предложить присоединиться не туда, куда написано в шапке.
@@ -3458,6 +3642,7 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       _baseTopicMark = '';
       _topicsSyncAtMs = 0;
       _currentTopicId = null;
+      _storedTopicsLoaded = false;
       unawaited(_loadStoredRoomTopics());
       _privateTopics = const <RoomPrivateTopic>[];
       _privateTopicParentTitle = null;
@@ -3478,7 +3663,13 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     final atMs = await widget.controller.roomTopicsSyncedAtMs(convoId);
     if (!mounted) return;
     if (convoId != widget.conversation.convoId) return; // успели переключиться
-    if (atMs <= _topicsSyncAtMs) return;
+    _storedTopicsLoaded = true;
+    if (atMs <= _topicsSyncAtMs) {
+      // Лента успела принести свежее — оно уже опубликовано; дочитанная база
+      // лишь снимает «пока не знаю».
+      _publishTopics();
+      return;
+    }
     setState(() {
       _topicsSyncAtMs = atMs;
       _roomTopics = stored.topics;
@@ -3513,6 +3704,9 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
   @override
   void initState() {
     super.initState();
+    // Какие одноразовые уже открыты на этом устройстве — до первой
+    // отрисовки плашек (иначе открытое мигало бы «нажмите, чтобы открыть»).
+    unawaited(ViewOnceStore.load());
     // Reload on the shared, debounced tick instead of a subscription of this
     // widget's own.
     //
@@ -3550,6 +3744,7 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
 
   @override
   void dispose() {
+    _disposeVoiceTx();
     DesktopChatWallpapers.revision.removeListener(_onChatWallpaperChanged);
     // The notifier outlives this widget (it belongs to the shell), so failing
     // to detach would keep a disposed State reachable on every Cmd+F.
@@ -3764,28 +3959,123 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     }
   }
 
+  /// · ЗАКРЕПЛЁННЫЕ КАК НА ТЕЛЕФОНЕ (01.12.2026; 212aa143, 3db2060b).
+  ///
+  /// Список с ревизией живёт в общем хранилище: входящие списки (с телефона,
+  /// от собеседника, от участников комнаты) принимает контроллер, здесь его
+  /// только читают. Раньше ПК знал лишь одно закреплённое комнаты, а в
+  /// личных чатах закреплённых не было вовсе — закреплённое с телефона здесь
+  /// не появлялось, а закреплённое с ПК не доходило до телефона.
+  Future<void> _loadPins() async {
+    final convoId = _convoId;
+    final pins = await widget.controller.loadChatPins(convoId);
+    if (!mounted || convoId != _convoId) return;
+    if (!_pinsResendTried) {
+      _pinsResendTried = true;
+      // Прошлая рассылка не дошла (не было сети, новое устройство у
+      // собеседника) — контроллер повторит её сам.
+      unawaited(widget.controller.maybeResendChatPins(convoId));
+    }
+    final same =
+        pins.length == _pins.length &&
+        Iterable<int>.generate(pins.length).every(
+          (i) =>
+              pins[i].eventId == _pins[i].eventId &&
+              pins[i].previewText == _pins[i].previewText,
+        );
+    if (!same) setState(() => _pins = pins);
+  }
+
+  /// Закреплённые для плашки: общий список, а у комнаты без него — старое
+  /// одиночное (его ставят и старые сборки). Удалённое у всех не показываем.
+  List<DesktopPin> get _visiblePins {
+    final out = <DesktopPin>[
+      for (final p in _pins)
+        if (!_deletedPayloadEventIds.contains(p.eventId))
+          DesktopPin(id: p.eventId, preview: p.previewText),
+    ];
+    if (out.isEmpty && !_isDirect) {
+      final single = (_pinnedPayloadEventId ?? '').trim();
+      if (single.isNotEmpty && !_deletedPayloadEventIds.contains(single)) {
+        out.add(DesktopPin(id: single));
+      }
+    }
+    return out;
+  }
+
   /// Закрепить или открепить сообщение.
   ///
-  /// Отказ комнаты («закреплять могут только админы») приходит сюда
-  /// `RoomPolicyFailure` и показывается словами — см. [_humanError].
+  /// Общий список рассылается собеседнику и своим устройствам (в комнате —
+  /// всем участникам); комнате ещё ставится одиночное закрепление на
+  /// сервере — его понимают старые сборки. Отказ комнаты («закреплять могут
+  /// только админы») показывается словами — см. [_humanError].
   Future<void> _togglePinMessage(MessageData m, bool pin) async {
     final target = (m.payloadId ?? m.id).trim();
     if (target.isEmpty) return;
+    final base = <PinnedRef>[
+      for (final p in _pins)
+        if (p.eventId != target) p,
+    ];
+    // Старое одиночное закрепление комнаты переносим в список, чтобы новое
+    // его не вытеснило.
+    final legacy = (_pinnedPayloadEventId ?? '').trim();
+    if (_pins.isEmpty && !_isDirect && legacy.isNotEmpty && legacy != target) {
+      base.add(PinnedRef(eventId: legacy));
+    }
+    final next = pin
+        ? <PinnedRef>[
+            PinnedRef(
+              eventId: target,
+              previewText: _pinPreviewOf(m),
+              pinnedAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+            ...base,
+          ]
+        : base;
     try {
-      await widget.controller.setRoomPinnedMessage(
-        groupId: _convoId,
-        messageEventId: pin ? target : null,
+      await widget.controller.broadcastChatPins(
+        convoId: _convoId,
+        pins: <({String eventId, String previewText, int pinnedAtMs})>[
+          for (final p in next)
+            (
+              eventId: p.eventId,
+              previewText: p.previewText,
+              pinnedAtMs: p.pinnedAtMs,
+            ),
+        ],
       );
       if (!mounted) return;
       setState(() {
-        _pinnedPayloadEventId = pin ? target : null;
+        _pins = next;
         _sendError = null;
+        if (!_isDirect) {
+          _pinnedPayloadEventId = next.isEmpty ? null : next.first.eventId;
+        }
       });
+      if (!_isDirect) {
+        try {
+          await widget.controller.setRoomPinnedMessage(
+            groupId: _convoId,
+            messageEventId: next.isEmpty ? null : next.first.eventId,
+          );
+        } catch (_) {
+          // Общий список уже разослан — одиночное для старых сборок не
+          // обязательно.
+        }
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _sendError = _humanError(e));
     }
-    unawaited(_loadPinnedMessage());
+    if (!_isDirect) unawaited(_loadPinnedMessage());
+  }
+
+  /// Короткий текст закреплённого для плашки у тех, у кого сообщение не
+  /// загружено.
+  String _pinPreviewOf(MessageData m) {
+    final t = m.text.trim().replaceAll('\n', ' ');
+    if (t.isNotEmpty) return t.length > 120 ? '${t.substring(0, 120)}…' : t;
+    return (m.attachment?.fileName ?? '').trim();
   }
 
   /// Идёт ли сейчас перечитывание ленты — см. [_load].
@@ -3836,6 +4126,8 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       );
       unawaited(_loadPinnedMessage());
     }
+    unawaited(_loadPins());
+    if (_isDirect) unawaited(_refreshMediaSpoilerSupport());
     // PR-B BUG-10.5: reset the tombstone set on every full reload —
     // otherwise switching to a different conversation in the same State
     // instance (the panel reuses [_ChatThreadHostState] across widget
@@ -3859,14 +4151,17 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       final eventsDesc = await widget.controller.loadEvents(
         _convoId,
         limit: _timelineLimit,
+        atOrBeforeMs: _windowAnchorMs,
       );
       final events = eventsDesc.reversed.toList(growable: false);
+      if (events.isNotEmpty) _newestLoadedMs = events.last.createdAtMs;
       // PR7: stash the oldest cursor for "Load older" pagination.
       // After `reverse`, events[0] is the chronologically-earliest
       // row we've loaded. Empty list = no events yet → cursor stays 0
       // so a stray scroll-up doesn't fire a request for `before: 0`.
       if (events.isNotEmpty) {
         _oldestLoadedMs = events.first.createdAtMs;
+        _oldestLoadedEventId = events.first.eventId;
         _hasMoreLocal = true;
       }
       // First pass: figure out which payload-event-id to use for reaction
@@ -3904,6 +4199,9 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       // E6: rebuild the quote-preview map for this full reload. «Load older»
       // (which prepends) keeps adding to it rather than clearing.
       _replyPreviewByPayloadId.clear();
+      // Метка «изменено» — тот же источник, что у телефона (6c8ccaca): поле
+      // в пузыре было, но его никто не заполнял.
+      _editedPayloadIds = await widget.controller.editedPayloadIds(_convoId);
       final mapped = <MessageData>[];
       for (final event in events) {
         final pid = event.payloadEventId;
@@ -3944,6 +4242,97 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     }
   }
 
+  /// Загрузить окно вокруг сообщения [id] — см. [_windowAnchorMs].
+  Future<bool> _revealMessage(String id) async {
+    // Уже загружено, но скрыто фильтром темы — перейти в его тему.
+    if (_switchToTopicOf(id)) return true;
+    final convoId = _convoId;
+    final at = await widget.controller.chatEventCreatedAtMs(
+      convoId: convoId,
+      eventId: id,
+    );
+    if (at == null || !mounted || convoId != _convoId) return false;
+    final newer = await widget.controller.chatEventsNewerCount(
+      convoId: convoId,
+      afterMs: at,
+    );
+    if (!mounted || convoId != _convoId) return false;
+    if (newer + _kRevealContext <= _kRevealGrowMax) {
+      // Недалеко — окно просто дорастает до сообщения.
+      _windowAnchorMs = null;
+      _timelineLimit = math.max(_timelineLimit, newer + _kRevealContext + 1);
+    } else {
+      final bound = await widget.controller.chatNewerBoundMs(
+        convoId: convoId,
+        afterMs: at,
+        newer: _kRevealContext,
+      );
+      if (!mounted || convoId != _convoId) return false;
+      _windowAnchorMs = bound;
+      _timelineLimit = _kTimelineInitialLimit;
+    }
+    await _load();
+    if (!mounted) return false;
+    _switchToTopicOf(id);
+    return true;
+  }
+
+  /// Поиск по всей истории переписки — тот же общий поиск, что у телефона
+  /// (4 000 последних строк, удалённое у всех не находится).
+  Future<List<String>> _searchHistory(
+    String query,
+    bool Function() cancelled,
+  ) async {
+    try {
+      final hits = await widget.controller.searchChatMatches(
+        convoId: _convoId,
+        query: query,
+        scanLimit: 4000,
+        isCancelled: cancelled,
+      );
+      return <String>[
+        for (final h in hits)
+          desktopTimelineRowId(h.payloadEventId, h.eventId),
+      ];
+    } catch (_) {
+      return const <String>[];
+    }
+  }
+
+  /// Сообщение [id] загружено, но лежит в другой теме — открыть её.
+  bool _switchToTopicOf(String id) {
+    final topic = _topicOfEvent[id];
+    if (topic == null || !_topicsVisible) return false;
+    final want = topic.isEmpty ? null : topic;
+    if (want == _currentTopicId) return false;
+    setState(() => _currentTopicId = want);
+    _publishTopics();
+    return true;
+  }
+
+  /// Окно в прошлом, человек докрутил до низа — догрузить новее.
+  Future<void> _loadNewer() async {
+    if (_windowAnchorMs == null || _newestLoadedMs <= 0) return;
+    final bound = await widget.controller.chatNewerBoundMs(
+      convoId: _convoId,
+      afterMs: _newestLoadedMs,
+      newer: _kTimelinePageSize,
+    );
+    if (!mounted) return;
+    // Новее меньше страницы — окно возвращается к последним.
+    _windowAnchorMs = bound;
+    _timelineLimit += _kTimelinePageSize;
+    await _load();
+  }
+
+  /// «Вниз» или своя отправка из прошлого — окно снова от последних.
+  Future<void> _returnToLatest() async {
+    if (_windowAnchorMs == null) return;
+    _windowAnchorMs = null;
+    _timelineLimit = _kTimelineInitialLimit;
+    await _load();
+  }
+
   /// PR7: «Load older» — wired into [ChatThreadPanel.onLoadOlder]. Walks
   /// in two phases:
   ///   1. Try to read a deeper page from the local SQLite cache
@@ -3967,6 +4356,7 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
         final olderDesc = await controller.loadOlderEvents(
           _convoId,
           beforeCreatedAtMs: _oldestLoadedMs,
+          beforeEventId: _oldestLoadedEventId,
           limit: 100,
         );
         if (olderDesc.isEmpty) {
@@ -4019,6 +4409,7 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
             // рвала бы альбомы.
             _messages = _withPolls(<MessageData>[...prepended, ..._messages]);
             _oldestLoadedMs = older.first.createdAtMs;
+            _oldestLoadedEventId = older.first.eventId;
             // Keep what the user just paged in across the next reload.
             _timelineLimit += _kTimelinePageSize;
             _reactionKeyByMessageId.addAll(keyByMessageId);
@@ -4138,12 +4529,20 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
 
   /// Сообщение ленты с признаком срока (ТЗ 22.10.2026): значок таймера в
   /// подвале пузыря. Строки без срока выходят ровно прежними.
+  /// Сообщения переписки, у которых была правка (см. метку «изменено»).
+  Set<String> _editedPayloadIds = const <String>{};
+
   Future<MessageData?> _toMessageData(
     ChatEvent event,
     List<bubble.MessageReaction> reactions,
   ) async {
-    final msg = await _toMessageDataBase(event, reactions);
-    if (msg == null || event.disappearSeconds == null) return msg;
+    var msg = await _toMessageDataBase(event, reactions);
+    if (msg == null) return null;
+    final pid = (event.payloadEventId ?? '').trim();
+    if (pid.isNotEmpty && _editedPayloadIds.contains(pid)) {
+      msg = msg.copyWith(edited: true);
+    }
+    if (event.disappearSeconds == null) return msg;
     return msg.copyWith(disappearing: true, expiresAtMs: event.expiresAtMs);
   }
 
@@ -4267,9 +4666,16 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
           isSelf: isSelf,
           delivery: deliveryStatusFor(event.localState, isSelf: isSelf),
           reactions: reactions,
-          forwardedFrom: fwd.authorName.isNotEmpty
-              ? fwd.authorName
-              : l10n.desktopChatsUnknown,
+          // «Вы» — только если автор я; старое «Вы» без профиля — тот, кто
+          // прислал (29.11.2026).
+          forwardedFrom: resolveForwardAuthorName(
+            authorName: fwd.authorName,
+            authorProfileId: fwd.authorProfileId,
+            myProfileId: widget.controller.profileId,
+            selfLabel: _selfAuthor(l10n),
+            eventSenderName: author,
+            unknownLabel: l10n.desktopChatsUnknown,
+          ),
           senderAvatarPath: senderAvatarPath,
         );
       }
@@ -4401,12 +4807,18 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       // 🔴 ФАЙЛ КАЧАЕТСЯ ПО НАЖАТИЮ, как в Telegram: в строке файла стоит
       // «Загрузить». Сами качаются только снимки, ролики и голосовые — то,
       // что показывается прямо в ленте.
-      final autoDownload = desktopAutoDownloads(kind, sentAsFile: sentAsFile);
+      // 🔴 ОДНОРАЗОВОЕ НЕ КАЧАЕТСЯ ЗАРАНЕЕ И БЕЗ МИНИАТЮРЫ (01.12.2026, как
+      // телефон). Раньше ПК рисовал его — и спойлер — открыто, с миниатюрой:
+      // так приходили даже свои одноразовые с телефона (зеркало на свои
+      // устройства). Файл берётся только в момент просмотра.
+      final viewOnce = payload.viewOnce && !sentAsFile;
+      final autoDownload =
+          !viewOnce && desktopAutoDownloads(kind, sentAsFile: sentAsFile);
       var attachment = MessageAttachment(
         kind: kind,
         blobId: payload.blobId,
         payloadEventId: payload.eventId,
-        filePath: cached?.path,
+        filePath: viewOnce ? null : cached?.path,
         mime: payload.mime,
         fileName: payload.filename,
         sizeBytes: payload.sizeBytes,
@@ -4419,8 +4831,12 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
         loading: cached == null && autoDownload,
         width: payload.width,
         height: payload.height,
-        thumbnail: decodeAttachmentThumb(payload.thumbB64),
+        thumbnail: viewOnce ? null : decodeAttachmentThumb(payload.thumbB64),
         sentAsFile: sentAsFile,
+        spoiler: payload.spoiler && !sentAsFile,
+        viewOnce: viewOnce,
+        captionAbove: payload.captionAbove,
+        source: viewOnce ? payload : null,
         videoNote: payload.videoNote,
         // Имя файла в поле названия — не тег (см. `taggedMusicTitle`).
         musicTitle: taggedMusicTitle(payload),
@@ -4435,7 +4851,9 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       if (cached == null && autoDownload) {
         _kickAttachmentFetch(event.eventId, payload);
       }
-      final isImage = mime.startsWith('image/');
+      // Цитата ответа на одноразовое или спойлер — без снимка.
+      final isImage =
+          mime.startsWith('image/') && !viewOnce && !payload.spoiler;
       _registerReplyPreview(
         payloadId,
         author,
@@ -4458,8 +4876,8 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
         authorProfileId: authorProfileId,
         // 🔴 ПОДПИСЬ — ИЗ САМОГО ВЛОЖЕНИЯ. Здесь стояла пустая строка, и
         // подписи, набранные на телефоне, на компьютере не показывались
-        // вовсе.
-        text: (payload.caption ?? '').trim(),
+        // вовсе. У одноразового подписи нет (телефон её не шлёт).
+        text: viewOnce ? '' : (payload.caption ?? '').trim(),
         time: time,
         isSelf: isSelf,
         delivery: deliveryStatusFor(event.localState, isSelf: isSelf),
@@ -4551,6 +4969,7 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
           isRu: true,
           result: payload.result,
           direction: payload.direction,
+          endReason: payload.endReason,
           isVideo: payload.hadVideo,
           durationMs: payload.durationMs,
         ),
@@ -5181,16 +5600,33 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
   /// per call). If profiling ever flags this as hot, refactor `_load` to
   /// resolve payloads once into a map and thread them into both passes.
   Future<void> _collectDeletedPayloadEventIds(List<ChatEvent> events) async {
+    final convoId = widget.conversation.convoId;
+    final commands = <({String senderDeviceId, String text, String localState})>[];
     for (final event in events) {
       final payload = await widget.controller.payloadEventForChatEvent(event);
       if (payload is! MsgEventV1) continue;
       final text = payload.text.trim();
       if (text.isEmpty) continue;
       if (!isDeleteForAllCommandText(text)) continue;
-      final ids = parseDeleteForAllCommand(text);
-      if (ids.isEmpty) continue;
-      _deletedPayloadEventIds.addAll(ids);
+      commands.add((
+        senderDeviceId: event.senderDeviceId,
+        text: text,
+        localState: event.localState,
+      ));
     }
+    if (commands.isEmpty) return;
+    // 🔴 МЕТКА УДАЛЕНИЯ — ТОЛЬКО ОТ АВТОРА (01.12.2026, как на телефоне с
+    // 4e142ac1). Раньше десктоп верил любой метке: участник комнаты с
+    // изменённым клиентом мог спрятать здесь чужие сообщения. Своя
+    // неушедшая или отказанная метка тоже больше не прячет сообщение — его
+    // ещё можно повторить. Проверка общая с телефоном; она же стирает
+    // удалённое из базы.
+    final allowed = await widget.controller.authorizeDeleteForAll(
+      convoId,
+      commands,
+    );
+    if (!mounted || convoId != widget.conversation.convoId) return;
+    _deletedPayloadEventIds.addAll(allowed);
   }
 
   /// PR8: map a MIME type to the bubble's attachment kind. Mirrors mobile's
@@ -5359,6 +5795,101 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     }
   }
 
+  /// Копии вложений под настоящими именами — для буфера обмена и
+  /// перетаскивания наружу (`exportAttachmentsForHandOff`).
+  ///
+  /// [cachedOnly] — только то, что уже лежит на диске: перетаскивание не
+  /// может ждать загрузки, кнопка мыши к тому времени будет отпущена.
+  /// Одноразовое наружу не уходит никогда — как «Сохранить» и «Переслать».
+  Future<List<File>> _exportAttachments(
+    List<MessageData> items, {
+    bool cachedOnly = false,
+  }) async {
+    final sources = <AttachmentExportSource>[];
+    for (final m in items) {
+      final att = m.attachment;
+      final payload = _attachmentsByMessageId[m.id];
+      if (att == null || payload == null || att.viewOnce) continue;
+      final file = cachedOnly
+          ? await widget.controller.cachedAttachmentFile(payload)
+          : await widget.controller.ensureCachedAttachmentFile(payload);
+      if (file == null || !await file.exists()) continue;
+      sources.add((
+        file: file,
+        name: suggestedAttachmentFileName(
+          fileName: payload.filename,
+          mime: payload.mime,
+          blobId: payload.blobId,
+        ),
+      ));
+    }
+    return exportAttachmentsForHandOff(sources);
+  }
+
+  /// «Копировать изображение»: снимок — в буфер картинкой.
+  Future<void> _copyAttachmentImage(MessageData m) async {
+    final payload = _attachmentsByMessageId[m.id];
+    final att = m.attachment;
+    if (payload == null || att == null || att.viewOnce) return;
+    var ok = false;
+    try {
+      final file = await widget.controller.ensureCachedAttachmentFile(payload);
+      ok = await DesktopMediaClipboard.copyImage(
+        file,
+        fileName: suggestedAttachmentFileName(
+          fileName: payload.filename,
+          mime: payload.mime,
+          blobId: payload.blobId,
+        ),
+      );
+    } catch (_) {
+      ok = false;
+    }
+    if (!mounted) return;
+    DesktopSnackbar.show(
+      context,
+      message: ok ? l10n.desktopImageCopied : l10n.desktopCopyMediaFailed,
+      kind: ok ? DSnackKind.success : DSnackKind.error,
+    );
+  }
+
+  /// «Копировать файл»: вложение (или весь альбом) — в буфер файлами;
+  /// вставка в Finder или Проводник создаёт настоящие файлы.
+  Future<void> _copyAttachmentFiles(MessageData m) async {
+    var ok = false;
+    var count = 0;
+    try {
+      final files = await _exportAttachments(m.expanded);
+      count = files.length;
+      ok = await DesktopMediaClipboard.copyFiles(files);
+    } catch (_) {
+      ok = false;
+    }
+    if (!mounted) return;
+    DesktopSnackbar.show(
+      context,
+      message: ok ? l10n.desktopFilesCopied(count) : l10n.desktopCopyMediaFailed,
+      kind: ok ? DSnackKind.success : DSnackKind.error,
+    );
+  }
+
+  /// Вложение утащили мышью из ленты: копия под настоящим именем уходит
+  /// системному перетаскиванию (Finder, Проводник, другие программы).
+  ///
+  /// Тащится только то, что уже на диске: ждать загрузку нельзя — кнопку
+  /// мыши к тому времени отпустят. Не загруженное просто не тащится.
+  Future<void> _dragOutAttachment(MessageData m) async {
+    if (DesktopDragOut.active.value) return;
+    List<File> files;
+    try {
+      files = await _exportAttachments([m], cachedOnly: true);
+    } catch (_) {
+      return;
+    }
+    if (files.isEmpty) return;
+    await DesktopDragOut.start([for (final f in files) f.path]);
+  }
+
   /// PR8: build the ordered voice-note queue for this thread so tapping
   /// any voice bubble plays through to the next note (Telegram parity).
   /// Returns the queue and the index of [messageId] inside it. If the
@@ -5462,13 +5993,17 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     final att = tapped.attachment;
     if (att == null || att.kind != MessageAttachmentKind.image) return;
     final items = <DesktopPhotoItem>[];
+    final byId = <String, MessageData>{};
     var targetIndex = -1;
     for (final msg in _messages) {
       final a = msg.attachment;
       if (a == null || a.kind != MessageAttachmentKind.image) continue;
+      // Одноразовое не листается среди соседних снимков (как у телефона).
+      if (a.viewOnce) continue;
       final payload = _attachmentsByMessageId[msg.id];
       if (payload == null) continue;
       if (msg.id == tapped.id) targetIndex = items.length;
+      byId[msg.id] = msg;
       items.add(
         DesktopPhotoItem(
           messageId: msg.id,
@@ -5486,6 +6021,12 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       controller: widget.controller,
       items: items,
       initialIndex: targetIndex,
+      // «Переслать» из просмотра — тот же выбор переписки, что у меню
+      // сообщения.
+      onForward: (item) {
+        final m = byId[item.messageId];
+        if (m != null && mounted) unawaited(_forwardMessage(m));
+      },
     );
   }
 
@@ -5515,6 +6056,13 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       authorName: tapped.authorName,
       timeLabel: tapped.time,
       filename: payload.filename,
+      mime: payload.mime,
+      blobId: payload.blobId,
+      onForward: att.viewOnce
+          ? null
+          : () {
+              if (mounted) unawaited(_forwardMessage(tapped));
+            },
     );
   }
 
@@ -5814,6 +6362,14 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     // broadcasts the edit) instead of sending a brand-new message. Works for
     // 1:1 here; group editing rides the same controller call and is unblocked
     // once group send lands (E8).
+    // Счётчики своих вставок ДО отправки: по ним видно, появился ли красный
+    // пузырь (тогда текст живёт в нём) или не появилось ничего (тогда текст
+    // возвращается в поле — см. `DesktopComposerSubmission.onNotSent`).
+    final convoSeqBefore = widget.controller.outgoingInsertSeqFor(<String?>[
+      _convoId,
+    ]);
+    final globalSeqBefore = widget.controller.outgoingInsertSeq;
+
     final editId = submission.editPayloadEventId;
     if (editId != null && editId.isNotEmpty) {
       setState(() => _sendError = null);
@@ -5832,11 +6388,13 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
           ),
         );
         if (!ok && mounted) {
+          submission.onNotSent?.call();
           setState(() => _sendError = l10n.desktopChatsEditFailed);
         }
       } catch (e) {
         if (!mounted) return;
-        setState(() => _sendError = e.toString());
+        submission.onNotSent?.call();
+        setState(() => _sendError = _humanError(e));
       }
       return;
     }
@@ -5887,12 +6445,155 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       // controller.changed will refresh _messages.
     } catch (e) {
       if (!mounted) return;
+      // 🔴 НЕ УШЛО — ТЕКСТ НЕ ПРОПАДАЕТ (01.12.2026, как на телефоне,
+      // 1497f1e1). Поле очищается в момент отправки; если пузыря не
+      // появилось (комната без сети, блокировка, нет транспорта), текст,
+      // ответ и правка возвращаются в поле.
+      final noBubble =
+          widget.controller.outgoingInsertSeqFor(<String?>[_convoId]) ==
+          convoSeqBefore;
+      if (noBubble) submission.onNotSent?.call();
       await _handleSendFailure(
         e,
         text: trimmed,
         replyToPayloadEventId: submission.replyToPayloadEventId,
         linkPreview: submission.linkPreview,
+        scheduledAtMs: submission.scheduledAtMs,
+        globalSeqBefore: globalSeqBefore,
+        onSentLater: submission.onSentLater,
       );
+    }
+  }
+
+  /// «Повторить отправку» у красного сообщения — тот же путь, что у
+  /// телефона: контроллер шлёт ЭТУ строку заново, а не новую копию.
+  Future<void> _retrySend(MessageData m) async {
+    setState(() => _sendError = null);
+    // Файл или пачка из очереди загрузок: строка — заготовка, а не запись
+    // базы; повторяется сама пачка.
+    final batchId = _uploadBatchIdOf(m);
+    if (batchId != null) {
+      widget.controller.retryAttachmentBatchUpload(_convoId, batchId);
+      return;
+    }
+    try {
+      await widget.controller.retryOutgoingEventSend(localEventId: m.id);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _sendError = _humanError(e));
+    }
+  }
+
+  /// Все устройства собеседника умеют спойлер и одноразовое (`msx1`).
+  /// Комната — нет (как у телефона). Перечитывается с лентой.
+  bool _mediaSpoilerOk = false;
+
+  Future<void> _refreshMediaSpoilerSupport() async {
+    final convoId = _convoId;
+    bool ok;
+    try {
+      ok = await widget.controller.mediaSpoilerSupportedFor(convoId);
+    } catch (_) {
+      ok = false;
+    }
+    if (!mounted || convoId != _convoId || ok == _mediaSpoilerOk) return;
+    setState(() => _mediaSpoilerOk = ok);
+  }
+
+  /// · РАСШИФРОВКА ГОЛОСОВЫХ (01.12.2026, телефон: 9b6cb9f6, 7de18b39).
+  ///
+  /// Контроллер телефона на каждое голосовое: тот же кэш расшифровок, та же
+  /// автоматическая для входящих, тот же Premium и пробные. Распознавание —
+  /// только на этом компьютере (macOS, `SpeechTranscribeBridge`); на Windows
+  /// такого нет, и кнопки нет.
+  final Map<String, VoiceTranscriptionController> _voiceTx =
+      <String, VoiceTranscriptionController>{};
+
+  VoiceTranscriptionController? _voiceTranscriptionFor(MessageData m) {
+    if (!kVoiceTranscriptionAvailable || !Platform.isMacOS) return null;
+    final a = m.attachment;
+    if (a == null || a.kind != MessageAttachmentKind.voice) return null;
+    final payload = _attachmentsByMessageId[m.id];
+    if (payload == null) return null;
+    return _voiceTx.putIfAbsent(
+      m.id,
+      () => VoiceTranscriptionController(
+        eventId: payload.eventId,
+        appController: widget.controller,
+        incoming: !m.isSelf,
+        resolveAudioFile: () async {
+          final f = await loadConversationAttachmentFile(
+            widget.controller,
+            payload,
+          );
+          if (f == null) throw StateError('voice file unavailable');
+          return f;
+        },
+      ),
+    );
+  }
+
+  void _disposeVoiceTx() {
+    for (final tx in _voiceTx.values) {
+      tx.dispose();
+    }
+    _voiceTx.clear();
+  }
+
+  /// Открыть одноразовое: только получатель и только один раз.
+  ///
+  /// Просмотр — общий с телефоном (`openViewOnceMedia`): отметка «открыто»
+  /// ставится ДО показа, файл стирается после закрытия. Окно на время
+  /// просмотра закрыто от записи экрана (macOS, Windows), потом настройка
+  /// человека возвращается.
+  Future<void> _openViewOnce(MessageData m) async {
+    final src = m.attachment?.source;
+    if (src == null || m.isSelf || !mounted) return;
+    await ViewOnceStore.load();
+    if (ViewOnceStore.isOpened(src.eventId) || !mounted) return;
+    final guard = DesktopScreenPrivacy.isSupported;
+    final restore = widget.controller.screenPrivacy;
+    if (guard) await ScreenPrivacy.apply(enabled: true);
+    try {
+      if (!mounted) return;
+      await openViewOnceMedia(
+        context,
+        attachment: src,
+        loadFile: () => loadConversationAttachmentFile(widget.controller, src),
+        onDeleteFile: (f) async {
+          try {
+            if (await f.exists()) await f.delete();
+          } catch (_) {}
+        },
+        restorePrivacyTo: restore,
+      );
+    } finally {
+      if (guard) await ScreenPrivacy.apply(enabled: restore);
+    }
+  }
+
+  /// Номер пачки загрузок, если [m] — её строка (см. `desktopUploadRows`:
+  /// у строк пачки общий `authorSeed` с номером пачки).
+  String? _uploadBatchIdOf(MessageData m) {
+    if (!m.id.startsWith(kUploadRowPrefix)) return null;
+    final seed = m.authorSeed ?? '';
+    if (!seed.startsWith(kUploadRowPrefix)) return null;
+    final id = seed.substring(kUploadRowPrefix.length);
+    return id.isEmpty ? null : id;
+  }
+
+  /// «Отменить отправку» — красное сообщение убирается, никуда не уйдя.
+  Future<void> _cancelSend(MessageData m) async {
+    final batchId = _uploadBatchIdOf(m);
+    if (batchId != null) {
+      widget.controller.cancelPendingAttachmentBatchUpload(_convoId, batchId);
+      return;
+    }
+    try {
+      await widget.controller.cancelOutgoingEventSend(localEventId: m.id);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _sendError = _humanError(e));
     }
   }
 
@@ -5912,6 +6613,9 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     required String text,
     String? replyToPayloadEventId,
     LinkPreviewV1? linkPreview,
+    int? scheduledAtMs,
+    int? globalSeqBefore,
+    VoidCallback? onSentLater,
   }) async {
     final peer = _peerProfileId;
     final unverified =
@@ -5973,12 +6677,27 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
 
     try {
       await widget.controller.approveUnverifiedContactDevices(peer);
-      await widget.controller.sendMessage(
-        peerProfileId: peer,
-        text: text,
-        replyToPayloadEventId: replyToPayloadEventId,
-        linkPreview: linkPreview,
-      );
+      // 🔴 Красный пузырь уже есть — отправляем ЕГО, а не вторую копию
+      // (01.12.2026, как на телефоне: «Отправить всё равно» оставляло дубль).
+      final failedId = globalSeqBefore == null
+          ? null
+          : await widget.controller.failedOutgoingInsertedSince(
+              _convoId,
+              globalSeqBefore,
+            );
+      if (failedId != null) {
+        await widget.controller.retryOutgoingEventSend(localEventId: failedId);
+      } else {
+        await widget.controller.sendMessage(
+          peerProfileId: peer,
+          text: text,
+          replyToPayloadEventId: replyToPayloadEventId,
+          scheduledAtMs: scheduledAtMs,
+          linkPreview: linkPreview,
+        );
+        // Пузыря не было, текст вернулся в поле — теперь он ушёл.
+        onSentLater?.call();
+      }
     } catch (retryError) {
       if (!mounted) return;
       setState(() => _sendError = _humanError(retryError));
@@ -6238,25 +6957,49 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     final targetPid = target.peerProfileId;
     final toGroup = targetPid == null || targetPid.isEmpty;
     var noFile = 0;
-    try {
+    var failed = 0;
+    Object? firstError;
+    // · ПЕРЕСЫЛКА ФАЙЛОВ ЧЕРЕЗ ОЧЕРЕДЬ (01.12.2026, телефон: d0aee646).
+    //
+    // Только файлы и снимки — каждое сообщение пачкой в очередь ЦЕЛЕВОЙ
+    // переписки: там пузырь с прогрессом, «не отправлено» с повтором, и он
+    // переживает перезапуск; порядок держит очередь (по одной на переписку).
+    // Смесь с текстом, наклейками, голосовыми — по одному напрямую, иначе
+    // текст обогнал бы файлы.
+    final queued = await _queueForwardedFiles(
+      r.allowed,
+      targetConvoId: target.convoId,
+      peerProfileId: toGroup ? null : targetPid,
+    );
+    if (queued != null) {
+      noFile = queued;
+    } else {
       for (final m in r.allowed) {
-        final sent = await _sendForwardedCopy(
-          m,
-          peerProfileId: toGroup ? null : targetPid,
-          groupId: toGroup ? target.convoId : null,
-        );
-        if (sent == _CopyOutcome.noFile) noFile++;
+        // 🔴 Сбой одного сообщения не обрывает остальные (раньше пересылка
+        // останавливалась на первой ошибке, и хвост терялся молча).
+        try {
+          final sent = await _sendForwardedCopy(
+            m,
+            peerProfileId: toGroup ? null : targetPid,
+            groupId: toGroup ? target.convoId : null,
+          );
+          if (sent == _CopyOutcome.noFile) noFile++;
+        } catch (e) {
+          failed++;
+          firstError ??= e;
+        }
+        if (!mounted) return;
       }
-    } catch (e) {
-      if (!mounted) return;
-      DesktopSnackbar.show(
-        context,
-        message: l10n.desktopChatsForwardFailed(desktopErrorText(e)),
-        kind: DSnackKind.error,
-      );
-      return;
     }
     if (!mounted) return;
+    if (failed > 0) {
+      DesktopSnackbar.show(
+        context,
+        message: l10n.desktopChatsForwardFailed(desktopErrorText(firstError!)),
+        kind: DSnackKind.error,
+      );
+      if (failed == r.allowed.length) return;
+    }
     if (noFile == r.allowed.length) {
       // Файла на этом устройстве нет и достать его неоткуда — сказать об
       // этом честнее, чем отправить пустоту.
@@ -6275,6 +7018,99 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
           : l10n.desktopChatsForwarded(target.title),
       kind: partial ? DSnackKind.warning : DSnackKind.success,
     );
+  }
+
+  /// Можно ли переслать [m] пачкой через очередь: обычный файл или снимок.
+  /// Голосовое и кружок держат свои признаки (волна, круг), которых у пачки
+  /// нет; пересылка себе идёт без новой заливки — им прямой путь.
+  bool _forwardQueueable(MessageData m, {String? peerProfileId}) {
+    final a = m.attachment;
+    if (a == null || m.sticker != null) return false;
+    if ((a.waveform ?? const <int>[]).isNotEmpty || a.videoNote) return false;
+    final reuse = desktopReusableBlobForForward(
+      source: _attachmentPayloadOf(a),
+      toGroup: peerProfileId == null,
+      targetProfileId: peerProfileId,
+      myProfileId: widget.controller.profileId,
+    );
+    return reuse == null;
+  }
+
+  /// Поставить пересылаемые файлы в очередь целевой переписки — по пачке на
+  /// сообщение. `null` — не все сообщения годятся (см. [_forwardQueueable]),
+  /// пересылать по одному напрямую. Число — сколько файлов не нашлось.
+  Future<int?> _queueForwardedFiles(
+    List<MessageData> messages, {
+    required String targetConvoId,
+    required String? peerProfileId,
+  }) async {
+    if (messages.isEmpty ||
+        !messages.every(
+          (m) => _forwardQueueable(m, peerProfileId: peerProfileId),
+        )) {
+      return null;
+    }
+    var noFile = 0;
+    final base = DateTime.now().microsecondsSinceEpoch;
+    for (var i = 0; i < messages.length; i++) {
+      final m = messages[i];
+      final a = m.attachment!;
+      final path = await _forwardableAttachmentPath(a);
+      if (path == null) {
+        noFile++;
+        continue;
+      }
+      final givenName = (a.fileName ?? '').trim();
+      final name = givenName.isNotEmpty
+          ? givenName
+          : path.split(Platform.pathSeparator).last;
+      final mime = (a.mime ?? '').trim().isNotEmpty
+          ? a.mime!.trim()
+          : _guessMimeForName(name);
+      final asMedia =
+          !a.sentAsFile &&
+          (a.kind == MessageAttachmentKind.image ||
+              a.kind == MessageAttachmentKind.video);
+      int size;
+      try {
+        size = await File(path).length();
+      } catch (_) {
+        noFile++;
+        continue;
+      }
+      final id = 'fwd${base + i}';
+      widget.controller.enqueueAttachmentBatchUpload(
+        PendingAttachmentBatchUpload(
+          id: id,
+          items: [
+            PendingPhotoUpload(
+              id: '${id}_0',
+              filePath: path,
+              mime: mime ?? 'application/octet-stream',
+              caption: m.text.trim(),
+              totalBytes: size,
+              filename: (asMedia || givenName.isEmpty) ? null : givenName,
+              asFile: !asMedia,
+              musicTitle: a.musicTitle,
+              musicArtist: a.musicArtist,
+            ),
+          ],
+          hints: [
+            PendingUploadHints(
+              width: a.width,
+              height: a.height,
+              durationMs: a.durationMs,
+              musicTitle: a.musicTitle,
+              musicArtist: a.musicArtist,
+            ),
+          ],
+          convoId: targetConvoId,
+          targetId: peerProfileId ?? '',
+          isGroup: peerProfileId == null,
+        ),
+      );
+    }
+    return noFile;
   }
 
   /// Чьё сообщение пересылают — для проверки приватности источника.
@@ -6339,10 +7175,18 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     final attachment = m.attachment;
     final toGroup = groupId != null;
     final forwardedFrom = m.forwardedFrom?.trim() ?? '';
+    // Своё — МОИМ ником и профилем, а не словом «Вы» (29.11.2026): получатель
+    // читал «Вы» как себя, и слово уходило дальше по цепочке пересылок.
+    final myNick = widget.controller.myNickname.trim();
+    final myPid = widget.controller.profileId.trim();
+    final ownOriginal = m.isSelf && forwardedFrom.isEmpty;
     final originAuthor = forwardedFrom.isNotEmpty
         ? forwardedFrom
-        : m.authorName;
+        : (ownOriginal && myNick.isNotEmpty ? myNick : m.authorName);
     final sourcePid = _sourceProfileIdOf(m);
+    final originPid = ownOriginal && myPid.isNotEmpty && myPid != 'unknown'
+        ? myPid
+        : sourcePid;
 
     Future<void> sendText(String body) => toGroup
         ? widget.controller.sendGroupMessage(groupId: groupId, text: body)
@@ -6426,7 +7270,7 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       buildForwardCommand(
         authorName: originAuthor,
         text: text,
-        authorProfileId: sourcePid,
+        authorProfileId: originPid,
         sourceConvoId: _convoId,
       ),
     );
@@ -6489,7 +7333,11 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
     try {
       if (_isDirect) {
         final pid = _peerProfileId;
-        if (pid == null || pid.isEmpty) return;
+        // Получателя нет — это сбой, а не успех: иначе поле ввода сочло бы
+        // голосовое ушедшим и стёрло запись.
+        if (pid == null || pid.isEmpty) {
+          throw StateError('Voice send: no recipient');
+        }
         final bytes = await File(path).readAsBytes();
         if (!mounted) return;
         setState(() => _sendError = null);
@@ -6512,8 +7360,9 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
         );
       }
     } catch (e) {
-      if (!mounted) return;
-      setState(() => _sendError = e.toString());
+      if (mounted) setState(() => _sendError = _attachmentErrorMessage(e));
+      // Поле ввода держит запись до повтора — ему надо знать о сбое.
+      rethrow;
     }
   }
 
@@ -7057,10 +7906,13 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       callBanner: callBanner,
       disappearingBanner: disappearingBanner,
       pinnedPayloadEventId: _isDirect ? null : _pinnedPayloadEventId,
+      pins: _visiblePins,
       // Закреплять — только тому, кому комната это позволяет: пункт меню,
       // который всегда отвечает отказом, пунктом меню не является.
       onNearLatestChanged: _onNearLatestChanged,
-      onTogglePinMessage: (!_isDirect && _canPinMessages)
+      // В личном чате закреплять может каждый (как на телефоне), в комнате —
+      // по её правилам.
+      onTogglePinMessage: (_isDirect || _canPinMessages)
           ? (m, pin) => unawaited(_togglePinMessage(m, pin))
           : null,
       composerTopicTitle: currentTopicTitle,
@@ -7082,6 +7934,8 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       onToggleDetails: widget.shellApi.toggleDetails,
       onSend: _send,
       onDeleteMessage: _deleteMessage,
+      onRetrySend: (m) => unawaited(_retrySend(m)),
+      onCancelSend: (m) => unawaited(_cancelSend(m)),
       onForwardMessage: _forwardMessage,
       onSaveMessage: _saveMessage,
       onDeleteMessages: _deleteMessages,
@@ -7151,11 +8005,19 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       // local row from the SQLite cache; when that runs dry, asks
       // mobile for the next page over the peer-history protocol.
       onLoadOlder: _loadOlder,
+      onRevealMessage: _revealMessage,
+      onSearchHistory: _searchHistory,
+      hasNewerBeyondWindow: _windowAnchorMs != null,
+      onLoadNewer: _loadNewer,
+      onReturnToLatest: _returnToLatest,
       // PR8 (SPRINT2_AUDIT §20): photo / file / voice-note taps.
       // The bubble surfaces these as callbacks so the host can open
       // the fullscreen viewer, reveal in Finder, and drive the
       // shared audio player.
       onOpenImage: (m) => unawaited(_openImage(m)),
+      onOpenViewOnce: (m) => unawaited(_openViewOnce(m)),
+      mediaSpoilerSupported: _mediaSpoilerOk,
+      voiceTranscriptionFor: _voiceTranscriptionFor,
       onOpenVideo: (m) => unawaited(_openVideo(m)),
       onOpenFile: (m) => unawaited(_openFile(m)),
       onOpenStickerPack: (m) => unawaited(_openStickerPack(m)),
@@ -7169,6 +8031,9 @@ class _ChatThreadHostState extends State<_ChatThreadHost> {
       onSaveAttachment: (m) => unawaited(_saveAttachment(m)),
       onDownloadAttachment: _downloadAttachment,
       onRevealAttachment: (m) => unawaited(_revealAttachment(m)),
+      onCopyAttachmentImage: (m) => unawaited(_copyAttachmentImage(m)),
+      onCopyAttachmentFiles: (m) => unawaited(_copyAttachmentFiles(m)),
+      onDragOutAttachment: (m) => unawaited(_dragOutAttachment(m)),
       sharedAudio: widget.controller.sharedAudioPlayback,
       ),
     );

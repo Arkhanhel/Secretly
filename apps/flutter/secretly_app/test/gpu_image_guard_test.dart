@@ -45,6 +45,42 @@ void main() {
     expect(src.contains('renderCache: RenderCache.drawingCommands'), isTrue);
   });
 
+  test('🔴 рамки профилей: свечения и квадраты — не рисунок видеокарты '
+      '(29.11: фиолетовые фоны вокруг рамок на двух iPhone)', () {
+    final util = File('lib/ui/premium/profile_fx/util.dart').readAsStringSync();
+    final glow = util.substring(
+      util.indexOf('ui.Image? _glowSprite('),
+      util.indexOf('/// Свечение без спрайта'),
+    );
+    expect(glow.contains('toImageSync'), isFalse,
+        reason: 'испорченная в фоне картинка видеокарты = фиолетовый квадрат');
+    expect(glow.contains('decodeImageFromPixels'), isTrue);
+    final covers =
+        File('lib/ui/premium/profile_fx/covers/classic.dart').readAsStringSync();
+    final sq = covers.substring(
+      covers.indexOf('final _PixelSprite _clSqSprite'),
+      covers.indexOf('final Paint _clAtlasPaint'),
+    );
+    expect(sq.contains('toImageSync'), isFalse);
+    // Пока спрайт загружается — рисуем без него, а не ждём и не падаем.
+    for (final f in const [
+      'lib/ui/premium/profile_fx/frames/classic.dart',
+      'lib/ui/premium/profile_fx/covers/classic.dart',
+      'lib/ui/premium/profile_fx/covers/collection.dart',
+    ]) {
+      final src = File(f).readAsStringSync();
+      expect(src.contains('_glowNoSprite('), isTrue, reason: f);
+    }
+  });
+
+  test('стекло пузырей и стикеры освобождают картинки через кадры', () {
+    final blur = File('lib/ui/widgets/wallpaper_blur.dart').readAsStringSync();
+    expect(blur.contains('GpuImageGuard.disposeAfterFrames(old);'), isTrue);
+    expect(blur.contains('old?.dispose();'), isFalse);
+    final lottie = File('lib/ui/widgets/lottie_still.dart').readAsStringSync();
+    expect(lottie.contains('GpuImageGuard.disposeAfterFrames(_image);'), isTrue);
+  });
+
   test('долгие кеши подключены к сторожу и кешируют всегда', () {
     for (final f in const [
       'lib/ui/premium/profile_fx/util.dart',

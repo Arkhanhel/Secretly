@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart';
 
 import '../app/app_controller.dart';
+import '../app/calls2_flags.dart';
 import '../calls/call_audio_route.dart';
 import '../calls/call_manager.dart' show CallManager;
 import '../calls/call_log.dart';
@@ -71,6 +72,10 @@ class RoomCallManager {
 
   void start() {
     CallManager.roomCallNotificationHangup = _leaveFromNotification;
+    // ТЗ звонков п. 3.2: защита входа в комнату LiveKit — по доле calls2.
+    RoomCallConnectGuard.enabled =
+        () => controller.calls2On(Calls2Feature.groupConnectBackoff);
+    controller.oneToOneCallActive.addListener(_onOneToOneCallChanged);
     if (_started) {
       return;
     }
@@ -100,6 +105,7 @@ class RoomCallManager {
   }
 
   Future<void> dispose() async {
+    controller.oneToOneCallActive.removeListener(_onOneToOneCallChanged);
     _syncDebounceTimer?.cancel();
     _mediaRefreshTimer?.cancel();
     await _changedSub?.cancel();
@@ -398,6 +404,71 @@ class RoomCallManager {
     }
   }
 
+  // ── ТЗ звонков п. 3.3 `group_hold_on_1to1` ──
+  // Личный звонок во время группового: раньше оба шли одновременно, и комната
+  // слышала личный разговор. Под флагом — на время личного звонка микрофон и
+  // камера в комнате выключаются (через реле: остальные видят «выключен»),
+  // после — возвращаются, если человек всё ещё в том же созвоне.
+  ({String roomId, String callId, bool muted, bool video})? _heldForOneToOne;
+
+  void _onOneToOneCallChanged() {
+    unawaited(_applyOneToOneHold(controller.oneToOneCallActive.value));
+  }
+
+  Future<void> _applyOneToOneHold(bool active) async {
+    if (!controller.calls2On(Calls2Feature.groupHoldOn1to1)) return;
+    try {
+      if (active) {
+        final current = state.value;
+        if (_heldForOneToOne != null || !current.hasActiveSession) return;
+        final cached = await controller.getCachedRoomCall(current.roomId);
+        final self = cached?.selfParticipant;
+        if (cached == null || self == null || cached.callId != current.callId) {
+          return;
+        }
+        if (self.muted && !self.videoEnabled) return;
+        _heldForOneToOne = (
+          roomId: current.roomId,
+          callId: current.callId,
+          muted: self.muted,
+          video: self.videoEnabled,
+        );
+        await controller.updateRelayRoomCallParticipant(
+          roomId: current.roomId,
+          callId: current.callId,
+          muted: true,
+          deafened: self.deafened,
+          videoEnabled: false,
+          screenShareEnabled: false,
+        );
+        callLog('RoomCallManager', 'room mic/camera held for 1:1 call');
+        return;
+      }
+      final held = _heldForOneToOne;
+      _heldForOneToOne = null;
+      if (held == null) return;
+      final cached = await controller.getCachedRoomCall(held.roomId);
+      final self = cached?.selfParticipant;
+      if (cached == null || self == null || cached.callId != held.callId) {
+        return; // из созвона за это время вышли — возвращать нечего
+      }
+      await controller.updateRelayRoomCallParticipant(
+        roomId: held.roomId,
+        callId: held.callId,
+        muted: held.muted,
+        deafened: self.deafened,
+        videoEnabled: held.video,
+        screenShareEnabled: self.screenShareEnabled,
+      );
+      callLog('RoomCallManager', 'room mic/camera restored after 1:1 call');
+    } catch (e) {
+      callLog('RoomCallManager', '1:1 hold failed (best-effort): $e');
+    }
+  }
+
+  /// ТЗ звонков п. 3.1: идёт восстановление созвона после холодного старта.
+  bool _coldRestore = false;
+
   Future<void> _restorePrimaryJoinedRoomCall() async {
     if (state.value.hasActiveSession) {
       return;
@@ -406,7 +477,24 @@ class RoomCallManager {
     if (cached == null || !cached.isActive) {
       return;
     }
-    await _bootstrapFromCachedCall(cached);
+    // П. 3.1: приложение убили посреди созвона, человек не нажимал «выйти».
+    // Раньше при следующем запуске (в том числе фоновом — по пушу) оно молча
+    // входило обратно С ВКЛЮЧЁННЫМ микрофоном: запрет ЗР-10 жил только в
+    // памяти. Под флагом — возвращаемся с выключенными микрофоном и камерой;
+    // включит человек сам.
+    final restoreMuted = controller.calls2On(Calls2Feature.groupNoAutoRejoin);
+    if (restoreMuted) {
+      controller.noteRoomCallRestoredMuted(
+        roomId: cached.roomId,
+        callId: cached.callId,
+      );
+    }
+    _coldRestore = restoreMuted;
+    try {
+      await _bootstrapFromCachedCall(cached);
+    } finally {
+      _coldRestore = false;
+    }
   }
 
   Future<void> _bootstrapFromCachedCall(
@@ -471,16 +559,23 @@ class RoomCallManager {
       ),
     );
 
+    final restoreMuted = _coldRestore;
     late final Future<void> future;
     future = () async {
       try {
         final session = await controller.joinRelayRoomCallMedia(
           roomId: roomId,
           callId: callId,
-          publishAudio: !selfParticipant.muted && !selfParticipant.deafened,
+          publishAudio:
+              !restoreMuted &&
+              !selfParticipant.muted &&
+              !selfParticipant.deafened,
           publishVideo:
-              selfParticipant.supportsVideo && selfParticipant.videoEnabled,
+              !restoreMuted &&
+              selfParticipant.supportsVideo &&
+              selfParticipant.videoEnabled,
           publishScreenShare:
+              !restoreMuted &&
               selfParticipant.supportsScreenShare &&
               selfParticipant.screenShareEnabled,
           subscribeAll: true,
@@ -638,8 +733,17 @@ class RoomCallManager {
   }
 
   void _setState(RoomCallRuntimeState nextState) {
+    final previousSession = state.value.session;
     state.value = nextState;
-    _scheduleMediaRefresh();
+    // ТЗ звонков п. 3.4: события LiveKit (говорящие, качество связи) меняют
+    // состояние много раз в секунду и каждый раз перезаводили страховочный
+    // опрос relay на 5 с — пока кто-то говорил, он не срабатывал вовсе. Под
+    // флагом идущий таймер не трогаем, если сессия та же.
+    final keepRunningPoll =
+        controller.calls2On(Calls2Feature.groupPollDuringTalk) &&
+        _mediaRefreshTimer != null &&
+        identical(previousSession, nextState.session);
+    if (!keepRunningPoll) _scheduleMediaRefresh();
     _syncCallForegroundService(nextState);
   }
 
