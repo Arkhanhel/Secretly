@@ -91,31 +91,6 @@ Found something? [`SECURITY.md`](SECURITY.md) has the process. Please do not ope
 a public issue for it — people are using this in places where an unfixed
 disclosure is dangerous for them.
 
-## How this was built
-
-Designed and built by one developer, with AI coding assistants used heavily and
-continuously from February 2026 onward. The developer designed the product and
-the architecture, weighed the options and made the decisions — what to build,
-what to refuse, what to ship — and tested every release on real devices before
-it reached anyone. The models did most of the writing: most lines here,
-including the client, both servers, the tests, the cryptographic code and most
-of this documentation, were produced by a model under his direction, and for
-some plans the models also worked out technical details that he then accepted
-or changed. For two people without outside funding, that made possible in
-months what would otherwise have taken years.
-
-In the private working repository, 1,129 of 1,618 commits (27 September 2026)
-carry a `Co-Authored-By: Claude …` trailer naming the model. This public
-repository is an export started on 18 September 2026 and does not carry that
-history. Commits without a trailer are not human-only either: the convention
-started late and was dropped in September, while the work behind them was
-assisted the same way.
-
-We mention it here rather than leaving it to be discovered. If you are about to
-review the cryptography, the fact that a model wrote it is a reason to look
-harder, not a reason to skip — which is what the threat model says about our own
-implementation regardless of who typed it.
-
 ## Licence
 
 Copyright (C) 2025-2026 Yurii Arkhanhelskyi.
