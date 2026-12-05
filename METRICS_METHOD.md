@@ -35,8 +35,15 @@ profile; a household sharing one phone is one.
 ```sql
 -- on the relay, window in days
 SELECT COUNT(*) FROM device_activity
- WHERE last_pump_at_ms >= (strftime('%s','now') - :days * 86400) * 1000;
+ WHERE superseded_at_ms = 0
+   AND last_pump_at_ms >= (strftime('%s','now') - :days * 86400) * 1000;
 ```
+
+`superseded_at_ms` is set when a newer install of the same account replaces a
+device. Such a device stops counting from that moment. Its `last_pump_at_ms` is
+also reset to zero, so the condition changes nothing in practice, but it keeps
+the query honest if that ever changes. The September 2026 figures were taken
+without this condition.
 
 `last_pump_at_ms` is written when a device fetches its mailbox. A phone that is
 switched off, or has no network, does not appear; a desktop left in the tray
@@ -103,6 +110,11 @@ on the website, with the day it was taken:
 | 27 September 2026 | 842 devices | devices active in a window, 1 day |
 | 27 September 2026 | 2,982 devices | devices active in a window, 30 days |
 | 27 September 2026 | 7,732 profiles | profiles |
+| 4 December 2026 | 1,474 devices | devices active in a window, 1 day |
+| 4 December 2026 | 2,900 devices | devices active in a window, 7 days |
+| 4 December 2026 | 6,358 devices | devices active in a window, 30 days |
+| 4 December 2026 | 18,102 profiles | profiles |
+| 4 December 2026 | 2,769 rooms | `SELECT COUNT(*) FROM rooms` on the relay |
 
 The profile count includes everyone who reinstalled without a recovery kit and
 is never read as a number of people.

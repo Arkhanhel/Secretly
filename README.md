@@ -13,8 +13,9 @@ Android and iOS are in the stores:
 [secretlyapp.com](https://www.secretlyapp.com).
 Desktop apps for macOS and Windows are available from
 [secretlyapp.com/download](https://www.secretlyapp.com/download). The macOS app
-is signed, notarized by Apple and updates itself; the Windows app is, for now,
-an unsigned zip without an installer.
+is signed, notarized by Apple and updates itself. The Windows app comes as an
+installer that updates itself too; it is not code-signed yet, so Windows shows
+a SmartScreen warning on first install.
 
 Written and maintained by Yurii Arkhanhelskyi. Published in the app stores by
 SIA Secretly, Valmiera, Latvia.

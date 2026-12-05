@@ -1,6 +1,6 @@
 # Secretly — Threat Model
 
-**Version 1.3 — 8 October 2026** (1.2: 26 September 2026; 1.1: 2 September 2026;
+**Version 1.4 — 5 December 2026** (1.3: 8 October 2026; 1.2: 26 September 2026; 1.1: 2 September 2026;
 1.0: 25 August 2026)
 
 This document states what Secretly protects, against whom, and — equally
@@ -77,8 +77,8 @@ Six more things a malicious server can do today; each is being closed:
 - **Use a legacy handshake.** An old wire format still opens new sessions
   without the handshake signature, so the server can show a message "from" any
   device, including your own computer. It cannot read the replies, which travel
-  in the current format. The next phone release refuses new sessions in the
-  old format.
+  in the current format. Refusing new sessions in the old format has no date
+  yet; it will be switched on from the server in stages.
 - **Switch the signature check off.** The configuration switch that disables
   refusals of unsigned handshakes (§5.10) is signed with the server's own
   configuration key. It exists so that delivery survives the rollout. Builds
@@ -141,12 +141,12 @@ Since 25 August 2026, keychain items are stored **`ThisDeviceOnly`**: they are n
 longer carried to a new device by an Apple backup. On Android, application
 backups are disabled in the manifest.
 
-Two exceptions on iOS, both moving in the next release: the notification
-extension reads a copy of the device identity key from the app group's settings
-rather than from the keychain; and media files sit in the app's Documents
-folder, which is visible in the Files app and included in device backups. On
-Windows, media files sit in the user's Documents folder, which OneDrive may
-sync.
+Two exceptions on iOS, both narrowed in 1.8.67: the notification extension
+reads the device identity key from the shared keychain, and the old copy in the
+app group's settings remains only on a device where the keychain write failed;
+media files moved out of Documents and are no longer visible in the Files app,
+but they are still included in device backups. On Windows, media files sit in
+the user's Documents folder, which OneDrive may sync.
 
 ### A6 — Attacker who obtains a device backup
 
@@ -169,7 +169,8 @@ It **can** be compelled to serve forged key material to a targeted user — see
 Double Ratchet v3 with an X3DH-like key agreement. Each message uses a fresh key
 derived from a ratcheting chain; message keys are discarded after use. Prekeys
 are not yet: the private halves of one-time prekeys are kept after use, and the
-signed prekey is not rotated. Both are planned.
+signed prekey is not rotated. Builds from 1.8.67 can do both, but they are
+switched on from the server and are still off.
 
 - **Forward secrecy:** compromising current state does not decrypt past messages.
 - **Break-in recovery:** a compromise heals once a fresh DH ratchet step happens.
@@ -396,8 +397,9 @@ Beyond envelopes, the servers keep:
 - **in transit** — the sender's display name and a group's title, which the
   relay uses for notification titles.
 
-Server database backups are kept on the same host and are not yet encrypted at
-rest; encryption and an off-site copy are being added.
+Local server database backups are kept on the same host for 3 to 7 days and
+are not encrypted at rest. Since 10 November 2026 a nightly copy is encrypted
+on our side and stored in a separate data centre.
 
 We do not implement sealed sender or any mixing. Profile identifiers are not tied
 to real-world identity, which limits — but does not remove — what this metadata

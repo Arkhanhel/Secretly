@@ -10,7 +10,7 @@ them. It exists because an auditor's first question is not "what did you build"
 but "what do you already know is broken" — and the honest answer to that is
 worth more than a clean-looking page.
 
-Last updated: 8 October 2026. Entries are removed when the fix reaches
+Last updated: 5 December 2026. Entries are removed when the fix reaches
 people, not when the code is written.
 
 ---
@@ -19,12 +19,14 @@ people, not when the code is written.
 
 ### Group call encryption is still rolling out
 
-From 1.8.66 group calls can be end-to-end encrypted: each participant encrypts
+From 1.8.67 group calls can be end-to-end encrypted: each participant encrypts
 their own frames with a key that only the other participants' devices receive.
-A call shows a lock when this is on. Until the rollout finishes, some calls are
-still created without it, and anyone on an older version can only join those.
-Such a call is labelled "Not end-to-end encrypted": treat it as a call over a
-server you have to trust. One-to-one calls are unaffected.
+A call shows a lock when this is on. Since 5 December 2026 every new call
+started from a current app is created encrypted. Encryption is not required
+yet, so a call started from an older version is still created without it, and
+anyone on an older version can only join such calls. Such a call is labelled
+"Not end-to-end encrypted": treat it as a call over a server you have to trust.
+One-to-one calls are unaffected.
 
 Limits of the first version:
 
@@ -53,17 +55,18 @@ wire format has no such check, so a malicious server can still present a first
 message "from" any device id — including one of your own computers. It cannot
 read the replies, which use the current format.
 
-**Fix:** a coming phone release refuses new sessions in the old format. It is
-switched on from the server in stages, so that nobody still on an old version
-loses delivery overnight.
+**Fix:** refusing new sessions in the old format. There is no date yet: it has
+to be switched on from the server in stages, so that nobody still on an old
+version loses delivery overnight.
 
 ### Unsigned handshakes from older builds are still accepted
 
 The check only refuses a device that has already proven it signs. A contact who
 has not updated can therefore still be impersonated. This closes as people
-update, and fully only when unsigned handshakes are refused for everyone —
-a change that breaks delivery for anyone left behind, so it waits on the
-rollout numbers. Threat model §5.10.
+update, and fully only when unsigned handshakes are refused for everyone.
+Builds from 1.8.67 can do that, but the switch on the server is off, because it
+would break delivery for anyone left on an old version. It waits on the rollout
+numbers. Threat model §5.10.
 
 ### Linking a computer trusts the key the server hands out
 
@@ -85,14 +88,17 @@ patch.
 
 The private halves stay on the device, and the signed prekey is not rotated.
 This weakens forward secrecy for a session that is re-established from an old
-prekey. Scheduled.
+prekey. Since 1.8.67 the app can delete used one-time prekeys and rotate the
+signed prekey every 7 days, but both are switched on from the server and are
+still off while we check that older versions keep receiving messages.
 
-### Attachments can be truncated
+### Attachments can be truncated on versions before 1.9.2
 
-The attachment format has no end-of-file marker, and the decrypted size is not
-compared with the size the sender announced. A server that drops the tail of a
-file yields a shorter file rather than an error. Content that survives is still
-authentic — each chunk is authenticated — but the file may be incomplete.
+Since 1.9.2 the decrypted size is compared with the size the sender announced,
+and a shorter file is rejected. Older versions do not make this check: a server
+that drops the tail of a file at a chunk boundary yields a shorter file rather
+than an error there. Content that survives is still authentic, because each
+chunk is authenticated.
 
 ---
 
@@ -114,26 +120,27 @@ We do not implement sealed sender or any mixing.
 
 ### Server backups are not encrypted at rest
 
-Database backups sit on the same host as the servers, access-controlled but
-unencrypted, kept about 14 days (the three most recent are kept regardless of
-age). Encryption and an off-site copy are in progress. Backups made before
-24 September 2026 may still contain notification previews from the period when
-the relay stored them.
+Local backups sit on the same host as the servers, access-controlled but
+unencrypted, and are kept for 3 to 7 days. Since 10 November 2026 a nightly
+copy is encrypted on our side before it leaves the host and goes to storage in
+a separate data centre, where it is kept for up to a year. Encrypting the local
+copies is still to do. Older backups may contain notification previews from
+the period before 24 September 2026 when the relay stored them.
 
 ---
 
 ## Platforms
 
-### iOS: the notification extension reads the device key outside the keychain
+### iOS: a fallback copy of the device key outside the keychain
 
-A copy of the device identity seed lives in the app group's settings so the
-notification extension can use it. Moving it into the keychain is planned; it
-needs testing on devices first, because a mistake there would stop
-notifications from being decrypted in the background.
+The notification extension now reads the device identity seed from the shared
+keychain. The older copy in the app group's settings is deleted once the
+keychain write succeeds, and stays only on a device where that write failed,
+so that notifications can still be decrypted there.
 
 ### The duress code is not deniable against forensics
 
-From 1.8.66 a second app-lock code can open a separate, empty profile. The
+From 1.8.67 a second app-lock code can open a separate, empty profile. The
 real profile's database, files and secrets stay on the device under a
 different namespace; the decoy cannot reach them. Anyone who can read the
 device's storage directly (a forensic extraction, a rooted or jailbroken
@@ -169,8 +176,9 @@ without a backup loses the part, and you need to pick a replacement.
 
 Sent and received attachments and voice transcripts are stored as regular files
 protected by the operating system's storage encryption, not by the database key.
-On iOS they are visible in the Files app and included in device backups; on
-Windows they live in Documents, which OneDrive may sync. Being moved.
+Since 1.8.67 iPhone media is no longer visible in the Files app, but it is still
+included in device backups. On Windows the files live in Documents, which
+OneDrive may sync. Being moved.
 
 ### Android storage has no integrity check
 
@@ -202,6 +210,13 @@ the GPL build was not used; that claim was wrong and was corrected on
 
 **Fix:** the same LGPL build on desktop, with the platforms' own hardware video
 encoders, as already done on the phones.
+
+### The Windows installer is not code-signed
+
+The Windows app comes as an installer that updates itself, and each update is
+checked against our Ed25519 signature before it runs. The installer itself is
+not signed with a code-signing certificate yet, so Windows SmartScreen warns on
+first install.
 
 ### Builds are not reproducible
 
