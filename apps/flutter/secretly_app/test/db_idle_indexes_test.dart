@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
+// Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 // Частичные индексы под запросы покоя (03.12.2026,
 // docs/PERF_DB_IDLE_2026-12-03.md). Индекс только ускоряет поиск: выборки
 // остаются прежними, а сбой его создания не мешает открыть базу.
