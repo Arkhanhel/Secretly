@@ -58,12 +58,32 @@ class AppBackdropPreset {
     'aurora' => l.appBackdropAurora,
     'berry' => l.appBackdropBerry,
     'amber' => l.appBackdropAmber,
+    kAppBackdropSilver => l.appBackdropSilver,
     _ => id,
   };
 }
 
 /// Идентификатор «как у темы» — прежний градиент.
 const String kAppBackdropTheme = 'theme';
+
+/// «Серебристый» (05.12.2026, по снимку Telegram iOS): чёрная страница,
+/// шапка — серебристая полупрозрачная полоса, под которую уходят чаты,
+/// закреплённые — на сером. Полосу и серый ряд рисует список чатов
+/// ([isSilverBackdrop]); сам фон — ровный. Шапка берёт уже оплаченное
+/// размытие верхней кромки — кадр не дороже.
+const String kAppBackdropSilver = 'silver';
+
+/// Тона «Серебристого» (тёмная #1F1F1F над чёрным списком, по снимку
+/// Telegram). Шапка — того же тона, что «Личные» и закреплённые (05.12.2026,
+/// владелец: «серая шапка чуть темнее, чем Личные и закреплённые — не
+/// нравится»; у Telegram шапка #1C1C1C).
+abstract final class SilverChrome {
+  static Color band(bool dark) => pinned(dark);
+  static Color pinned(bool dark) =>
+      dark ? const Color(0xFF1F1F1F) : const Color(0xFFF4F4F6);
+}
+
+bool isSilverBackdrop(AppBackdropPreset? p) => p?.id == kAppBackdropSilver;
 
 const List<AppBackdropPreset> kAppBackdropPresets = <AppBackdropPreset>[
   AppBackdropPreset(
@@ -149,6 +169,12 @@ const List<AppBackdropPreset> kAppBackdropPresets = <AppBackdropPreset>[
       AppBackdropBlob(.70, .40, .10, .40, Color(0xFF7C5A1A), Color(0xFFFFE6BC)),
       AppBackdropBlob(.60, .34, .95, .92, Color(0xFF7C2E3A), Color(0xFFFFD3D3)),
     ],
+  ),
+  AppBackdropPreset(
+    id: kAppBackdropSilver,
+    darkBase: Color(0xFF000000),
+    lightBase: Color(0xFFFFFFFF),
+    blobs: <AppBackdropBlob>[],
   ),
 ];
 

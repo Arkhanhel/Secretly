@@ -41,6 +41,25 @@ const bool kLiquidGlassNavBar = true;
 ///   dark  → grey plate (glassColor 0x4D414141), the owner-approved nav bar;
 ///   light → ~55% white lightening (0x8CFFFFFF) so the black icons/labels the
 ///           light theme paints on top stay legible over any wallpaper.
+/// Серебристый тон и блик как у стекла Apple (05.12.2026, владелец: «блики
+/// и серебристость оттуда, серость чуть меньше, чем у Apple»). Только числа
+/// того же шейдера и тонкая линия поверх ([AppleIslandSheenPainter]) — фон
+/// второй раз не читается, нагрузка та же. Тёмная: серый 88 при 36 %
+/// (у Apple по снимку Telegram ≈ 43 %), насыщенность 1,33 → 1,15. Светлая —
+/// без изменений тона. Откат: `false`.
+const bool kAppleIslandSheen = true;
+
+/// Блик Apple на МАТОВЫХ островах Android (06.12.2026). Та же форма линии,
+/// что у стекла iPhone ([AppleIslandSheenPainter]): только по верхней и
+/// нижней кромке, к торцам гаснет. Цвет островов прежний (владелец 06.12:
+/// «матовые панели поменяли цвет — верни как было, просто добавь блики»).
+/// Линия поверх уже оплаченного размытия — фон второй раз не читается.
+/// Только Android: iPhone и ПК не меняются. Откат: `false`.
+const bool kAppleSheenAndroid = true;
+
+/// Включён ли блик Apple на матовых островах (только Android).
+bool get appleSheenOnMatte => kAppleSheenAndroid && !kIsWeb && Platform.isAndroid;
+
 LiquidGlassSettings secretlyIslandGlass(Brightness brightness) {
   const lens = (
     visibility: 0.39,
@@ -62,10 +81,12 @@ LiquidGlassSettings secretlyIslandGlass(Brightness brightness) {
     lightIntensity: lens.lightIntensity,
     ambientStrength: lens.ambientStrength,
     glowIntensity: lens.glowIntensity,
-    saturation: lens.saturation,
+    saturation: kAppleIslandSheen ? 1.15 : lens.saturation,
     lightAngle: 128 * math.pi / 180,
     glassColor: brightness == Brightness.dark
-        ? const Color(0x4D414141)
+        ? (kAppleIslandSheen
+              ? const Color(0x5C585858)
+              : const Color(0x4D414141))
         : const Color(0x8CFFFFFF),
   );
 }

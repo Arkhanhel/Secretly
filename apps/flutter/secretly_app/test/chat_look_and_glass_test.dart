@@ -170,6 +170,7 @@ void main() {
     await c.setAppBackdropId(kAppBackdropTheme);
     expect(prefs.getString('app_backdrop_v1'), isNull);
     expect(resolveAppBackdrop(kAppBackdropTheme), isNull);
-    expect(kAppBackdropPresets.length, 9);
+    // 9 + «Серебристый» (05.12.2026).
+    expect(kAppBackdropPresets.length, 10);
   });
 }

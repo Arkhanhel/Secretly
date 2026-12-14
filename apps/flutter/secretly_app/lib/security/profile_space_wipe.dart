@@ -4,7 +4,6 @@
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../desktop/windows_private_documents.dart'
     show kLegacyDocumentsDirs, kLegacyDocumentsFilePatterns;
@@ -101,13 +100,11 @@ class ProfileSpaceWipe {
   }
 
   static Future<void> _wipePrefs(ProfileSpace space) async {
-    if (ProfileSpaceRuntime.entered && ProfileSpaceRuntime.active == space) {
-      try {
-        await (await SharedPreferences.getInstance()).clear();
-        return;
-      } catch (_) {
-        // Ниже — отложенное стирание.
-      }
+    try {
+      await ProfileSpaceRuntime.wipePrefsOf(space);
+      return;
+    } catch (_) {
+      // Ниже — отложенное стирание: дочистит ближайший вход.
     }
     await ProfileSpaceRuntime.markPrefsWipePending(space);
   }

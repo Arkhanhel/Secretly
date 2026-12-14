@@ -1371,7 +1371,9 @@ class MediaViewerScreenState extends State<MediaViewerScreen>
               source: f,
               mime: 'image/jpeg',
             );
-            _showToast(l10n.savedTo(_shortPath(saved)));
+            if (saved != null && saved.isNotEmpty) {
+              _showToast(l10n.savedTo(_shortPath(saved)));
+            }
           }
           return null;
         }
@@ -1396,7 +1398,9 @@ class MediaViewerScreenState extends State<MediaViewerScreen>
             source: f,
             mime: 'image/jpeg',
           );
-          _showToast(l10n.savedTo(_shortPath(saved)));
+          if (saved != null && saved.isNotEmpty) {
+            _showToast(l10n.savedTo(_shortPath(saved)));
+          }
           return null;
         }
         _showToast(await widget.actions.onSaveAsFile?.call(e));

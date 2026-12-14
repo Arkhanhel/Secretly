@@ -76,7 +76,12 @@ class GlassCategoryStrip extends StatefulWidget {
     this.margin = const EdgeInsets.symmetric(horizontal: 14),
     this.fontSize = 14,
     this.itemPadding = 14,
+    this.matte = false,
   });
+
+  /// Матовая пластина даже при включённом жидком стекле — как острова шапки
+  /// чата (полоса тем комнаты, 06.12.2026). `false` — по настройке стекла.
+  final bool matte;
 
   final List<GlassStripItem> items;
 
@@ -311,7 +316,7 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
     final h = widget.height;
     final normal = isDark ? Colors.white : Colors.black;
     final accent = cs.primary;
-    final glass = liquidGlassIslandsEnabled;
+    final glass = liquidGlassIslandsEnabled && !widget.matte;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 
     return Padding(
@@ -564,6 +569,7 @@ class GlassCategoryStripState extends State<GlassCategoryStrip>
               radius: h / 2,
               height: h,
               padding: const EdgeInsets.all(_inset),
+              forceMatte: widget.matte,
               child: content,
             ),
           );

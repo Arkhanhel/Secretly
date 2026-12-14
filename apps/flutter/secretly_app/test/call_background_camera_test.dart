@@ -30,6 +30,30 @@ void main() {
     expect(b.contains('_cameraPausedForBackground = true'), isTrue);
   });
 
+  // 13.12.2026: где iOS разрешает снимать в многозадачности — камеру не
+  // выключаем, и это решается ДО выключения дорожки.
+  test('iOS 16+ с камерой в фоне: дорожка не выключается', () {
+    final b = body(calls, 'Future<void> onAppBackgroundedDuringCall()');
+    final check = b.indexOf('await cameraInBackgroundSupported()');
+    final off = b.indexOf('setVideoEnabled(false)');
+    expect(check, greaterThan(0));
+    expect(check, lessThan(off));
+    expect(b.contains("'camera_kept_in_background'"), isTrue);
+  });
+
+  test('плагин WebRTC включает камеру в многозадачности на iOS', () {
+    final m = File(
+      'third_party/flutter_webrtc/ios/flutter_webrtc/Sources/flutter_webrtc/FlutterRTCMediaStream.m',
+    ).readAsStringSync();
+    expect(m.contains('session.isMultitaskingCameraAccessSupported'), isTrue);
+    expect(m.contains('session.multitaskingCameraAccessEnabled = YES'), isTrue);
+    final swift = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+    expect(swift.contains('case "isCameraInBackgroundSupported":'), isTrue);
+    final info = File('ios/Runner/Info.plist').readAsStringSync();
+    expect(info.contains('<string>voip</string>'), isTrue,
+        reason: 'без фонового режима voip iOS 18 не даёт камеру в фоне');
+  });
+
   test('возврат: включает только то, что выключили мы', () {
     final b = body(calls, 'Future<void> onAppResumedDuringCall()');
     expect(b.contains('if (!_cameraPausedForBackground) return;'), isTrue);

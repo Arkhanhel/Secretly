@@ -170,6 +170,111 @@ void main() {
     await t.pumpAndSettle();
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+  testWidgets(
+    'свой профиль → Чаты: средний остров без пары «булькает» вместе с соседями',
+    (t) async {
+      late BuildContext ctx;
+      var tab = HomeTab.profile;
+      late StateSetter setTab;
+      Widget center() => IslandHero(
+        tag: 'top.center',
+        radius: 22,
+        tab: HomeTab.chats,
+        plate: (c) => SizedBox(height: 44, child: c),
+        child: const SizedBox(
+          width: 90,
+          height: 44,
+          child: Center(child: Text('C')),
+        ),
+      );
+      await t.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (context, setState) {
+              ctx = context;
+              setTab = setState;
+              return Stack(
+                children: [
+                  Opacity(
+                    opacity: tab == HomeTab.chats ? 1 : 0,
+                    child: Stack(
+                      children: [
+                        _page(_island('A', 120, tab: HomeTab.chats)),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 50),
+                          child: Align(
+                            alignment: Alignment.topCenter,
+                            child: center(),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Opacity(
+                    opacity: tab == HomeTab.profile ? 1 : 0,
+                    child: _page(_island('B', 140, tab: HomeTab.profile)),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+      // Туда (Чаты → профиль): средний уходит со своим слоем, без «булька».
+      setTab(() => tab = HomeTab.chats);
+      await t.pump();
+      setTab(() => tab = HomeTab.profile);
+      IslandMorph.morphTabs(ctx, from: HomeTab.chats, to: HomeTab.profile);
+      await t.pump();
+      await t.pump();
+      expect(_plates, findsOneWidget);
+      expect(find.byType(IslandPopPlate), findsNothing);
+      await t.pumpAndSettle();
+      // Обратно (профиль → Чаты): средний «булькает» на месте.
+      setTab(() => tab = HomeTab.chats);
+      IslandMorph.morphTabs(ctx, from: HomeTab.profile, to: HomeTab.chats);
+      await t.pump();
+      await t.pump();
+      expect(_plates, findsOneWidget);
+      expect(find.byType(IslandPopPlate), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(IslandPopPlate),
+          matching: find.text('C'),
+        ),
+        findsOneWidget,
+      );
+      // Сам остров спрятан на время «булька».
+      expect(
+        t
+            .widget<Opacity>(
+              find
+                  .ancestor(
+                    of: find.text('C').first,
+                    matching: find.byType(Opacity),
+                  )
+                  .first,
+            )
+            .opacity,
+        0,
+      );
+      await t.pumpAndSettle();
+      expect(find.byType(IslandPopPlate), findsNothing);
+      expect(
+        t
+            .widget<Opacity>(
+              find
+                  .ancestor(of: find.text('C'), matching: find.byType(Opacity))
+                  .first,
+            )
+            .opacity,
+        1,
+      );
+      expect(t.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
   testWidgets('смена раздела главной: острова перетекают на месте', (t) async {
     late BuildContext ctx;
     var tab = HomeTab.chats;
@@ -514,5 +619,92 @@ void main() {
     final chat = File('lib/ui/chat_screen.dart').readAsStringSync();
     expect(chat, contains('key: IslandFlightCopy.keyFor('));
     expect(chat, isNot(contains('key: _roomMenuButtonKey,')));
+  });
+
+  testWidgets(
+    'полоса без пары (папки, темы) на открывающейся странице стоит на месте '
+    'и «булькает» пружиной с перелётом; при возврате — под уходящей',
+    (t) async {
+      final nav = GlobalKey<NavigatorState>();
+      Widget strip(String label) => IslandSlot(
+        id: kIslandStripSlotId,
+        radius: 0,
+        popIn: true,
+        flight: SizedBox(width: 300, height: 34, child: Text(label)),
+        child: SizedBox(width: 300, height: 34, child: Text(label)),
+      );
+      Widget withStrip(String island, String label) => Scaffold(
+        body: Padding(
+          padding: const EdgeInsets.only(top: 50, right: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [_island(island, 120), strip(label)],
+          ),
+        ),
+      );
+      await t.pumpWidget(
+        MaterialApp(
+          navigatorKey: nav,
+          navigatorObservers: [IslandMorph()],
+          home: withStrip('A', 'S1'),
+        ),
+      );
+      final rest = t.getRect(find.text('S1'));
+      nav.currentState!.push(
+        CupertinoPageRoute<void>(builder: (_) => _page(_island('B', 44))),
+      );
+      await t.pumpAndSettle();
+      // Полосы на уходящей странице нет «булька»: только на открывающейся.
+      expect(find.byType(IslandPopPlate), findsNothing);
+
+      nav.currentState!.pop();
+      await t.pump();
+      await t.pump();
+      final pops = find.byType(IslandPopPlate);
+      expect(pops, findsOneWidget);
+      // Под уходящей страницей: в слоях навигатора копия полосы идёт
+      // раньше (ниже) страницы с «B».
+      final order = find
+          .byWidgetPredicate(
+            (w) => w is IslandPopPlate || (w is Text && w.data == 'B'),
+          )
+          .evaluate()
+          .toList();
+      expect(order.first.widget, isA<IslandPopPlate>());
+      // Настоящая полоса спрятана, копия — на месте «в покое».
+      expect(_opacity(t, 'S1'), 0);
+      final plate = find.descendant(
+        of: pops,
+        matching: find.byType(SizedBox),
+      ).first;
+      expect(t.getRect(plate).center.dx, closeTo(rest.center.dx, 1));
+      // Пружина: из сжатой — с перелётом за 1.
+      var minS = double.infinity;
+      var maxS = 0.0;
+      for (var i = 0; i < 60 && pops.evaluate().isNotEmpty; i++) {
+        final w = t.getRect(find.descendant(of: pops, matching: find.text('S1'))).width;
+        final sc = w / rest.width;
+        if (sc < minS) minS = sc;
+        if (sc > maxS) maxS = sc;
+        await t.pump(const Duration(milliseconds: 16));
+      }
+      expect(minS, lessThan(0.95));
+      expect(maxS, greaterThan(1.005));
+      await t.pumpAndSettle();
+      expect(pops, findsNothing);
+      expect(_opacity(t, 'S1'), 1);
+      expect(t.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  test('🔴 сторож: полосы папок и тем «булькают» при переходе', () {
+    final chats = File('lib/ui/chats_screen.dart').readAsStringSync();
+    final chat = File('lib/ui/chat_screen.dart').readAsStringSync();
+    for (final src in [chats, chat]) {
+      expect(src, contains('id: kIslandStripSlotId,'));
+      expect(src, contains('popIn: true,'));
+    }
+    expect(kIslandStripPop, isTrue);
   });
 }

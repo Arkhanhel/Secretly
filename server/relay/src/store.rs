@@ -35,9 +35,18 @@ use uuid::Uuid;
 /// в push Apple и Google. Трогается ТОЛЬКО это поле и только когда оно есть;
 /// всё остальное остаётся как пришло. Нечитаемый JSON, в котором встречается
 /// `preview_text`, не сохраняется вовсе: пригодным для push он всё равно не был.
+///
+/// Приватность (12.12.2026, PROTOCOL.md P5): так же не хранятся
+/// `sender_display_name` и `convo_title`. Реле их для push не использует —
+/// имя берёт из своей базы ников (`resolve_push_sender_profile_and_name`),
+/// название комнаты — из своей таблицы комнат; получатель их не читает.
+/// Старые сборки продолжают их присылать — здесь они отбрасываются.
+pub(crate) const TRANSPORT_META_DROPPED_FIELDS: [&str; 3] =
+    ["preview_text", "sender_display_name", "convo_title"];
+
 pub(crate) fn strip_transport_meta_preview(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
-    if !raw.contains("preview_text") {
+    if !TRANSPORT_META_DROPPED_FIELDS.iter().any(|f| raw.contains(f)) {
         return Some(raw.to_string());
     }
     let mut value: serde_json::Value = match serde_json::from_str(raw) {
@@ -47,7 +56,13 @@ pub(crate) fn strip_transport_meta_preview(raw: Option<&str>) -> Option<String> 
     let removed = value
         .get_mut("message")
         .and_then(|m| m.as_object_mut())
-        .map(|m| m.remove("preview_text").is_some())
+        .map(|m| {
+            let mut any = false;
+            for f in TRANSPORT_META_DROPPED_FIELDS {
+                any |= m.remove(f).is_some();
+            }
+            any
+        })
         .unwrap_or(false);
     if !removed {
         return Some(raw.to_string());
@@ -2051,10 +2066,14 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
                 // этой правки. Идемпотентно, дёшево (LIKE по очереди). Ошибка
                 // НЕ роняет запуск: реле без очистки лучше, чем реле, которое
                 // не поднялось. Новые строки превью уже не получают.
+                // 12.12.2026 (P5): заодно имя отправителя и название беседы.
                 let scrubbed_rows = c.execute(
                     "UPDATE pending SET transport_meta_json = \
-                         json_remove(transport_meta_json, '$.message.preview_text') \
-                     WHERE transport_meta_json LIKE '%\"preview_text\"%' \
+                         json_remove(transport_meta_json, '$.message.preview_text', \
+                             '$.message.sender_display_name', '$.message.convo_title') \
+                     WHERE (transport_meta_json LIKE '%\"preview_text\"%' \
+                         OR transport_meta_json LIKE '%\"sender_display_name\"%' \
+                         OR transport_meta_json LIKE '%\"convo_title\"%') \
                        AND json_valid(transport_meta_json)",
                     [],
                 ).unwrap_or(0);
@@ -2072,7 +2091,7 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
                 );
                 let vacuumed: bool = c
                     .query_row(
-                        "SELECT 1 FROM relay_maintenance WHERE k = 'preview_vacuum_20260924'",
+                        "SELECT 1 FROM relay_maintenance WHERE k = 'meta_names_vacuum_20261212'",
                         [],
                         |_| Ok(true),
                     )
@@ -2085,7 +2104,7 @@ CREATE TABLE IF NOT EXISTS transport_failures_daily (
                 {
                     let _ = c.execute(
                         "INSERT OR IGNORE INTO relay_maintenance(k, done_at_ms) \
-                         VALUES('preview_vacuum_20260924', CAST(strftime('%s','now') AS INTEGER) * 1000)",
+                         VALUES('meta_names_vacuum_20261212', CAST(strftime('%s','now') AS INTEGER) * 1000)",
                         [],
                     );
                 }
@@ -8851,7 +8870,7 @@ mod tests {
     }
 
     // Приватность (24.09.2026): начало текста сообщения на диск реле не пишется.
-    const META_WITH_PREVIEW: &str = r#"{"kind":"chat_message_v1","message":{"convo_id":"c1","is_group":false,"message_kind":"text","payload_event_id":"e1","created_at_ms":1,"sender_display_name":"Alice","preview_text":"secret words"}}"#;
+    const META_WITH_PREVIEW: &str = r#"{"kind":"chat_message_v1","message":{"convo_id":"c1","is_group":false,"message_kind":"text","payload_event_id":"e1","created_at_ms":1,"sender_display_name":"Alice","convo_title":"Night Room","preview_text":"secret words"}}"#;
 
     #[tokio::test]
     async fn preview_text_is_never_stored() {
@@ -8869,7 +8888,10 @@ mod tests {
         // Всё остальное на месте — от этих полей зависят push и счётчики.
         let v: serde_json::Value = serde_json::from_str(meta).unwrap();
         assert_eq!(v["kind"], "chat_message_v1");
-        assert_eq!(v["message"]["sender_display_name"], "Alice");
+        // 12.12.2026 (P5): имя отправителя и название беседы тоже не хранятся.
+        assert!(v["message"].get("sender_display_name").is_none());
+        assert!(v["message"].get("convo_title").is_none());
+        assert!(!meta.contains("Alice") && !meta.contains("Night Room"));
         assert_eq!(v["message"]["payload_event_id"], "e1");
         assert_eq!(v["message"]["message_kind"], "text");
     }
@@ -8918,18 +8940,20 @@ mod tests {
         let meta = rows[0].transport_meta_json.as_deref().unwrap();
         assert!(!meta.contains("secret words"));
         assert!(meta.contains("chat_message_v1"));
-        assert!(meta.contains("Alice"));
+        assert!(!meta.contains("Alice"));
+        assert!(!meta.contains("Night Room"));
         drop(store);
         // Физически: ни в файле базы, ни в WAL старых байтов нет (VACUUM +
         // обрезка WAL). Без VACUUM текст оставался в освобождённых страницах.
         for f in [path.clone(), dir.path().join("relay.db-wal")] {
             if let Ok(bytes) = std::fs::read(&f) {
-                let needle = b"secret words";
-                assert!(
-                    !bytes.windows(needle.len()).any(|w| w == needle),
-                    "preview bytes survive in {}",
-                    f.display()
-                );
+                for needle in [&b"secret words"[..], &b"Night Room"[..]] {
+                    assert!(
+                        !bytes.windows(needle.len()).any(|w| w == needle),
+                        "meta bytes survive in {}",
+                        f.display()
+                    );
+                }
             }
         }
     }

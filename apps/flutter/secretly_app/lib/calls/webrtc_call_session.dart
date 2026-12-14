@@ -128,6 +128,105 @@ class RemoteVideoLifecycle {
   }
 }
 
+/// 🔴 ЗАСТЫВШЕЕ ВИДЕО СОБЕСЕДНИКА ПОСРЕДИ ЗВОНКА (13.12.2026).
+///
+/// Жалоба владельца (Android ↔ iPhone, плохая сеть): видео собеседника
+/// зависало и «обратно не возвращалось», хотя звонок шёл. Проверка видео в
+/// [RemoteVideoLifecycle] работает только ДО первого кадра: после
+/// `renderingFrames` застывание никто не замечал. А на Android после заминки
+/// сети отправитель меняет разрешение, и текстура flutter_webrtc может так
+/// и остаться на старом кадре, хотя кадры уже декодируются.
+///
+/// Наблюдатель смотрит на статистику входящего видео раз в выборку (2 с):
+/// * кадры не декодируются [stallMs] и дольше, а потом пошли снова →
+///   [InboundVideoStallAction.reattach] (рисовальщик подключается заново —
+///   картинка гарантированно оживает);
+/// * кадры идут, а размер декодированного кадра расходится с размером на
+///   экране [mismatchMs] и дольше → тоже переподключение.
+/// Повтор — не чаще [cooldownMs]. Звонок, ICE и переговоры НЕ трогаются:
+/// только локальный рисовальщик, собеседник ничего не замечает.
+class InboundVideoStallWatch {
+  InboundVideoStallWatch({
+    this.stallMs = 4000,
+    this.mismatchMs = 4000,
+    this.cooldownMs = 10000,
+  });
+
+  final int stallMs;
+  final int mismatchMs;
+  final int cooldownMs;
+
+  int? _lastFrames;
+  int? _stallSinceMs;
+  int? _mismatchSinceMs;
+  int? _lastActionAtMs;
+
+  void reset() {
+    _lastFrames = null;
+    _stallSinceMs = null;
+    _mismatchSinceMs = null;
+  }
+
+  InboundVideoStallAction sample({
+    required bool watching,
+    required int? framesDecoded,
+    required int nowMs,
+    int? decodedWidth,
+    int? decodedHeight,
+    int? shownWidth,
+    int? shownHeight,
+  }) {
+    if (!watching || framesDecoded == null) {
+      reset();
+      return InboundVideoStallAction.none;
+    }
+    final prev = _lastFrames;
+    _lastFrames = framesDecoded;
+    if (prev == null) return InboundVideoStallAction.none;
+    final progressed = framesDecoded > prev;
+    if (!progressed) {
+      _stallSinceMs ??= nowMs;
+      _mismatchSinceMs = null;
+      return InboundVideoStallAction.none;
+    }
+    final stallStarted = _stallSinceMs;
+    _stallSinceMs = null;
+    if (stallStarted != null && nowMs - stallStarted >= stallMs) {
+      return _act(nowMs, InboundVideoStallAction.reattachAfterStall);
+    }
+    if (_sizesDiffer(decodedWidth, decodedHeight, shownWidth, shownHeight)) {
+      _mismatchSinceMs ??= nowMs;
+      if (nowMs - _mismatchSinceMs! >= mismatchMs) {
+        _mismatchSinceMs = null;
+        return _act(nowMs, InboundVideoStallAction.reattachSizeMismatch);
+      }
+    } else {
+      _mismatchSinceMs = null;
+    }
+    return InboundVideoStallAction.none;
+  }
+
+  InboundVideoStallAction _act(int nowMs, InboundVideoStallAction action) {
+    final last = _lastActionAtMs;
+    if (last != null && nowMs - last < cooldownMs) {
+      return InboundVideoStallAction.none;
+    }
+    _lastActionAtMs = nowMs;
+    return action;
+  }
+
+  /// Размеры сравниваются без учёта поворота (720×1280 = 1280×720).
+  static bool _sizesDiffer(int? dw, int? dh, int? sw, int? sh) {
+    if (dw == null || dh == null || sw == null || sh == null) return false;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return false;
+    final sameAsIs = dw == sw && dh == sh;
+    final sameRotated = dw == sh && dh == sw;
+    return !(sameAsIs || sameRotated);
+  }
+}
+
+enum InboundVideoStallAction { none, reattachAfterStall, reattachSizeMismatch }
+
 class CallQualityMetrics {
   const CallQualityMetrics({
     required this.rttMs,
@@ -371,6 +470,8 @@ class WebRtcCallSession {
   MediaStream? _syntheticRemoteVideoStream;
   int _consecutivePoorVideoSamples = 0;
   int _lastRemoteVideoRecoveryAttemptMs = 0;
+  final InboundVideoStallWatch _inboundVideoStallWatch =
+      InboundVideoStallWatch();
   int? _remoteVideoExpectedAtMs;
   int? _remoteVideoTrackReceivedAtMs;
   int? _remoteVideoRendererBoundAtMs;
@@ -652,9 +753,36 @@ class WebRtcCallSession {
     _updateRemoteVideoLifecycle(const RemoteVideoLifecycle.waitingTrack());
   }
 
+  /// 🔴 13.12.2026 (проверка 1030, смена сети на Android): собеседник прислал
+  /// новое предложение (переговоры после восстановления), [_setRemoteVideoExpectation]
+  /// сбросил метку «рисовальщик подключён», а рисовальщик остался подключён
+  /// к прежнему потоку, и `onTrack` не пришёл (дорожка та же). Без метки
+  /// таймер «нет кадров» не взводится — видео застывало навсегда. Если
+  /// рисовальщик подключён, а метки нет, — ставим её сейчас.
+  @visibleForTesting
+  static bool shouldRearmRendererBoundTimer({
+    required bool expectsRemoteVideo,
+    required bool rendererHasRemoteVideo,
+    required int? rendererBoundAtMs,
+  }) =>
+      expectsRemoteVideo && rendererHasRemoteVideo && rendererBoundAtMs == null;
+
   void _refreshRemoteVideoLifecycle({bool? hasInboundRemoteVideo, int? nowMs}) {
     if (hasInboundRemoteVideo != null) {
       _lastHasInboundRemoteVideo = hasInboundRemoteVideo;
+    }
+    if (shouldRearmRendererBoundTimer(
+      expectsRemoteVideo: _expectsRemoteVideo,
+      rendererHasRemoteVideo: _rendererHasRemoteVideo(),
+      rendererBoundAtMs: _remoteVideoRendererBoundAtMs,
+    )) {
+      _remoteVideoRendererBoundAtMs =
+          nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      callOpLog(
+        'WebRTC',
+        'remote_video_bound_timer_rearmed',
+        fields: _debugFields(const <String, Object?>{}),
+      );
     }
     final next = RemoteVideoLifecycle.derive(
       expectsRemoteVideo: _expectsRemoteVideo,
@@ -2775,6 +2903,9 @@ class WebRtcCallSession {
       int? packetsLost;
       int? packetsReceived;
       int? inboundVideoBytesReceived;
+      int? inboundFramesDecoded;
+      int? inboundFrameWidth;
+      int? inboundFrameHeight;
       bool hasSelectedCandidatePair = false;
       bool hasInboundRemoteMedia = false;
       String? selectedLocalCandidateId;
@@ -2830,6 +2961,12 @@ class WebRtcCallSession {
             packetsLost = _toInt(values['packetsLost']) ?? packetsLost;
             packetsReceived = packets ?? packetsReceived;
             inboundVideoBytesReceived = bytes ?? inboundVideoBytesReceived;
+            inboundFramesDecoded =
+                _toInt(values['framesDecoded']) ?? inboundFramesDecoded;
+            inboundFrameWidth =
+                _toInt(values['frameWidth']) ?? inboundFrameWidth;
+            inboundFrameHeight =
+                _toInt(values['frameHeight']) ?? inboundFrameHeight;
           }
           final j = _toDouble(values['jitter']);
           if (j != null) {
@@ -2956,6 +3093,36 @@ class WebRtcCallSession {
         hasInboundRemoteVideo: transportLost ? false : hasInboundRemoteVideo,
         nowMs: nowMs,
       );
+      final stallAction = _inboundVideoStallWatch.sample(
+        watching:
+            !transportLost &&
+            _expectsRemoteVideo &&
+            _rendererHasRemoteVideo() &&
+            remoteVideoLifecycle.value.isRenderable,
+        framesDecoded: inboundFramesDecoded,
+        nowMs: nowMs,
+        decodedWidth: inboundFrameWidth,
+        decodedHeight: inboundFrameHeight,
+        shownWidth: remoteRenderer.videoWidth,
+        shownHeight: remoteRenderer.videoHeight,
+      );
+      if (stallAction != InboundVideoStallAction.none) {
+        callOpLog(
+          'WebRTC',
+          'remote_video_stall_recover',
+          fields: _debugFields(<String, Object?>{
+            'action': stallAction.name,
+            'decoded': '${inboundFrameWidth ?? 0}x${inboundFrameHeight ?? 0}',
+            'shown':
+                '${remoteRenderer.videoWidth}x${remoteRenderer.videoHeight}',
+          }),
+        );
+        await _recoverRemoteVideoAttachment(
+          pc,
+          reason: 'inbound_${stallAction.name}',
+          throttle: false,
+        );
+      }
 
       final quality = _deriveQuality(
         rttMs: rttMs,
@@ -3478,6 +3645,7 @@ class WebRtcCallSession {
     _lastIceDiagnosticsLogAtMs = 0;
     _consecutivePoorVideoSamples = 0;
     _lastRemoteVideoRecoveryAttemptMs = 0;
+    _inboundVideoStallWatch.reset();
     _remoteDescriptionSet = false;
     _remoteRendererHasVisibleFrame = false;
     _lastHasInboundRemoteVideo = false;

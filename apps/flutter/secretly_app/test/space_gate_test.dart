@@ -8,8 +8,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:secretly_app/security/app_security_manager.dart';
+import 'package:secretly_app/security/device_keys.dart';
+import 'package:secretly_app/security/duress_push_silencer.dart';
 import 'package:secretly_app/security/profile_space.dart';
 import 'package:secretly_app/security/space_gate.dart';
+import 'package:secretly_app/security/space_switch_traces.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
@@ -128,6 +131,43 @@ void main() {
     );
     expect(space, ProfileSpace.alt);
     expect(await mainDb.exists(), isTrue);
+  });
+
+  test('🔴 А0: ключ для снятия push берётся до стирания настоящего профиля',
+      () async {
+    await DeviceKeys.create().loadIdentityKeyPair(
+      profileId: 'P-real',
+      deviceId: 'dev-real',
+    );
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'device_id': 'dev-real',
+      'profile_id': 'P-real',
+    });
+    final silenced = <String>[];
+    DuressPushSilencer.platformsOverride = const <String>['android'];
+    DuressPushSilencer.silenceOverride = (identity) async {
+      silenced.add(identity.deviceId);
+      return false;
+    };
+    addTearDown(DuressPushSilencer.resetForTesting);
+    var traceClears = 0;
+    SpaceSwitchTraces.clearOverride = () async => traceClears++;
+    addTearDown(() => SpaceSwitchTraces.clearOverride = null);
+    final manager = AppSecurityManager(
+      secretStore: _MemoryLockStore(),
+      biometricAuthenticator: _NoBiometrics(),
+    );
+    await manager.init();
+    await ProfileSpaceRuntime.enter(ProfileSpace.main);
+    final space = await SpaceGate.applyEmergency(
+      const AppLockEmergency(kind: AppLockEmergencyKind.duress, wipeMain: true),
+      security: manager,
+    );
+    expect(space, ProfileSpace.alt);
+    expect(silenced, <String>['dev-real']);
+    expect(traceClears, 1, reason: 'уведомления и ярлыки прежнего профиля');
+    // Настоящий профиль стёрт: обманке ждать нечего.
+    expect(await DuressPushSilencer.mayRegisterInActiveSpace(), isTrue);
   });
 
   test('🔴 «стереть всё» стирает оба пространства и снимает замок', () async {

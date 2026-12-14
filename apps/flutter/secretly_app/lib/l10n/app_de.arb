@@ -656,7 +656,7 @@
     }
   },
   "safeBackupPreviewTitle": "Backup-Vorschau:",
-  "safeBackupSavedToFiles": "Backup in Secretly-Dateien gespeichert",
+  "safeBackupSavedToFiles": "Backup gespeichert",
   "safeBackupExportCanceled": "Backup-Export abgebrochen",
   "safeBackupExportFailed": "Backup konnte nicht exportiert werden: {error}",
   "@safeBackupExportFailed": {
@@ -3020,6 +3020,7 @@
   "appBackdropAurora": "Polarlicht",
   "appBackdropBerry": "Beeren",
   "appBackdropAmber": "Bernstein",
+  "appBackdropSilver": "Silber",
   "mvCounter": "{current} von {total}",
   "mvReply": "Antworten",
   "mvForward": "Weiterleiten",

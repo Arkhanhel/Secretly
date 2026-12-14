@@ -1612,6 +1612,12 @@ private final class NativePictureInPictureBridge: NSObject {
     case "isSupported":
       result(isSupportedNative())
 
+    // 13.12.2026: может ли камера снимать при свёрнутом видеозвонке (окно PiP,
+    // домашний экран). Да — приложение не выключает свою видеодорожку при
+    // уходе в фон, собеседник продолжает видеть живую картинку.
+    case "isCameraInBackgroundSupported":
+      result(Self.cameraInBackgroundSupported)
+
     case "setAutoEnterEnabled":
       let args = call.arguments as? [String: Any] ?? [:]
       let wantsEnabled = (args["enabled"] as? Bool) ?? false
@@ -1637,6 +1643,13 @@ private final class NativePictureInPictureBridge: NSObject {
       result(FlutterMethodNotImplemented)
     }
   }
+
+  private static let cameraInBackgroundSupported: Bool = {
+    if #available(iOS 16.0, *) {
+      return AVCaptureSession().isMultitaskingCameraAccessSupported
+    }
+    return false
+  }()
 
   private func isSupportedNative() -> Bool {
     if #available(iOS 15.0, *) {

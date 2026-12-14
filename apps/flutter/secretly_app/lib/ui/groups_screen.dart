@@ -1023,12 +1023,12 @@ class _GroupsScreenState extends State<GroupsScreen> {
                     final seed = fallbackId.isNotEmpty ? fallbackId : c.title;
                     final avatar = hasAvatar
                         ? CircleAvatar(
-                            radius: 26,
+                            radius: chatListAvatarSize / 2,
                             backgroundImage: FileImage(File(avatarPath)),
                           )
                         : AvatarInitials.fallbackBubble(
                             context: context,
-                            radius: 26,
+                            radius: chatListAvatarSize / 2,
                             seed: seed,
                             displayName: c.title,
                             fallbackId: fallbackId,
@@ -1076,7 +1076,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
                             transitionBuilder: (child, animation) =>
                                 ScaleTransition(scale: animation, child: child),
                             child: CircleAvatar(
-                              radius: 26,
+                              radius: chatListAvatarSize / 2,
                               key: ValueKey<bool>(selected),
                               child: Icon(
                                 selected
@@ -1111,25 +1111,33 @@ class _GroupsScreenState extends State<GroupsScreen> {
                           stamp: c.lastEventAtMs,
                           unread: c.unreadCount,
                           child: Padding(
-                          padding: const EdgeInsets.symmetric(
+                          padding: EdgeInsets.symmetric(
                             horizontal: 16,
-                            vertical: 12,
+                            vertical: chatListRowPadV,
                           ),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
-                              SizedBox(width: 52, height: 52, child: leading),
+                              SizedBox(
+                                width: chatListAvatarSize,
+                                height: chatListAvatarSize,
+                                child: leading,
+                              ),
                               const SizedBox(width: 12),
                               Expanded(
                                 child: IosRowSeparator(
                                   // Тонкая линия iOS под строкой (04.12.2026).
+                                  bottomOverhang: chatListRowPadV,
                                   show: gi + 1 < groups.length && !gapAfterPinned,
                                   child: SizedBox(
                                   // Крупный шрифт: строка растёт вместе с
-                                  // текстом (при обычном — прежние 52).
+                                  // текстом (при обычном — высота портрета).
                                   height: MediaQuery.textScalerOf(context)
-                                      .scale(52)
-                                      .clamp(52.0, 96.0),
+                                      .scale(chatListAvatarSize)
+                                      .clamp(
+                                        chatListAvatarSize,
+                                        kChatListTelegramRows ? 120.0 : 96.0,
+                                      ),
                                   child: Column(
                                     mainAxisAlignment:
                                         MainAxisAlignment.spaceBetween,
@@ -1137,7 +1145,9 @@ class _GroupsScreenState extends State<GroupsScreen> {
                                         CrossAxisAlignment.stretch,
                                     children: [
                                       Padding(
-                                        padding: const EdgeInsets.only(top: 3),
+                                        padding: EdgeInsets.only(
+                                          top: kChatListTelegramRows ? 1 : 3,
+                                        ),
                                         child: Row(
                                           crossAxisAlignment:
                                               CrossAxisAlignment.center,
@@ -1185,16 +1195,14 @@ class _GroupsScreenState extends State<GroupsScreen> {
                                           ],
                                         ),
                                       ),
-                                      Padding(
-                                        padding: const EdgeInsets.only(
-                                          bottom: 3,
-                                        ),
-                                        child: Row(
+                                      chatListSubtitleSlot(
+                                        Row(
                                           crossAxisAlignment:
                                               CrossAxisAlignment.center,
                                           children: [
                                             Expanded(
-                                              child: activeRoomCall != null
+                                              child: chatListPreviewAlign(
+                                              activeRoomCall != null
                                                   ? Text(
                                                       _activeRoomCallSubtitle(
                                                         activeRoomCall,
@@ -1241,10 +1249,13 @@ class _GroupsScreenState extends State<GroupsScreen> {
                                                       subtitleFallback:
                                                           c.convoId,
                                                       rowV2: kChatListRowV2,
+                                                      lines:
+                                                          chatListPreviewLines,
                                                       unreadCount:
                                                           c.unreadCount,
                                                     ),
                                                   ),
+                                              ),
                                             ),
                                             if (c.unreadCount > 0) ...[
                                               const SizedBox(width: 6),

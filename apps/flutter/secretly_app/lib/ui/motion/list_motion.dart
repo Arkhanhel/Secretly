@@ -51,6 +51,15 @@ class ListMotionController {
     return _index[id];
   }
 
+  /// Следующий [update] — без анимации строк (смена папки: страница
+  /// въезжает целиком, строки внутри не переезжают).
+  void reset() {
+    _ids = const <String>[];
+    _index = const <String, int>{};
+    _delta.clear();
+    _inserted.clear();
+  }
+
   /// Сообщить порядок строк. Зовётся в `build` экрана; одинаковый порядок —
   /// ничего не делает.
   void update(List<String> ids) {

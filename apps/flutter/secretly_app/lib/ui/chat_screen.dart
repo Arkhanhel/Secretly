@@ -8,6 +8,7 @@ import 'dart:async';
 import 'motion/app_dialogs.dart';
 import 'motion/capsule_pulse.dart';
 import 'motion/entrance.dart';
+import 'motion/spring_page_enter.dart';
 import 'motion/glass_match.dart';
 import 'motion/cross_width.dart';
 import 'motion/rolling_text.dart';
@@ -187,6 +188,7 @@ import 'shared_audio_controls.dart';
 import 'theme_presets.dart';
 import 'cover_crop_screen.dart';
 import 'verify_contact_screen.dart';
+import 'ios_file_export.dart';
 import 'widgets/attachment_actions.dart';
 import 'media_viewer/edited_media_view.dart' show EditedMediaView;
 import 'media_viewer/media_edits.dart' show MediaEdits;
@@ -3222,6 +3224,14 @@ class _ChatScreenState extends State<ChatScreen>
     if (mounted) unawaited(_loadPrivateTopics());
   }
 
+  /// Место текущей темы в полосе (0 — «Общая») — сторона въезда ленты.
+  int get _topicPageIndex {
+    final id = _currentTopicId;
+    if (id == null) return 0;
+    final i = _roomTopics.indexWhere((t) => t.id == id);
+    return i < 0 ? 0 : i + 1;
+  }
+
   Widget _buildTopicBar() {
     final canManage = _roomPolicyState?.canChangeGroupInfo ?? false;
     // 23.11.2026 (план стекла): одна полоса во всю ширину, капля переливается
@@ -3261,12 +3271,16 @@ class _ChatScreenState extends State<ChatScreen>
       final selected = current == null
           ? 0
           : 1 + _roomTopics.indexWhere((t) => t.id == current);
-      return SizedBox(
+      final strip = SizedBox(
         height: _kTopicBarSlot,
         child: GlassCategoryStrip(
           items: items,
           selected: selected <= 0 && current != null ? 0 : selected,
           height: 34,
+          // Матовая, как острова шапки чата: жидкое стекло в чате — лишнее
+          // чтение фона с шейдером на каждом кадре прокрутки (06.12.2026,
+          // владелец).
+          matte: true,
           // v2: от шапки и до строк ниже — по 4 pt, как на главной.
           margin: motionV2Active
               ? const EdgeInsets.fromLTRB(10, 0, 10, 4)
@@ -3296,6 +3310,16 @@ class _ChatScreenState extends State<ChatScreen>
                   }
                 },
         ),
+      );
+      // Полоса тем «булькает» при переходе на комнату вместе с островами
+      // шапки (06.12.2026, владелец).
+      return IslandSlot(
+        id: kIslandStripSlotId,
+        radius: 0,
+        popIn: true,
+        matte: true,
+        flight: strip,
+        child: strip,
       );
     }
     return SizedBox(
@@ -6443,11 +6467,12 @@ class _ChatScreenState extends State<ChatScreen>
             source: source,
             mime: item.attachment.mime,
           );
-          if (!mounted) return;
+          if (!mounted || savedPathLabel == null) return;
           _clearSelection();
-          messenger.showSnackBar(
-            SecretlySnackBar(content: Text(context.l10n.savedTo(savedPathLabel))),
-          );
+          final note = savedToNoteOrNull(savedPathLabel, context.l10n.savedTo);
+          if (note != null) {
+            messenger.showSnackBar(SecretlySnackBar(content: Text(note)));
+          }
           return;
         }
 
@@ -6470,6 +6495,8 @@ class _ChatScreenState extends State<ChatScreen>
       final dir = await _resolveMediaDownloadDirectory();
       var savedCount = 0;
       var galleryCount = 0;
+      final iosExports = <(File, String, String?)>[];
+      var iosFilesSaved = false;
       Object? firstError;
       for (final item in items) {
         try {
@@ -6490,6 +6517,11 @@ class _ChatScreenState extends State<ChatScreen>
             item.createdAtMs,
             source,
           );
+          if (Platform.isIOS) {
+            // А0: на iPhone — одним системным окном после цикла.
+            iosExports.add((source, suggestedName, item.attachment.mime));
+            continue;
+          }
           await saveAttachmentToUserVisibleLocation(
             fileName: suggestedName,
             source: source,
@@ -6498,6 +6530,13 @@ class _ChatScreenState extends State<ChatScreen>
           savedCount++;
         } catch (error) {
           firstError ??= error;
+        }
+      }
+      if (iosExports.isNotEmpty) {
+        final exported = await exportFilesOnIos(iosExports);
+        if (exported.done) {
+          savedCount += iosExports.length;
+          iosFilesSaved = true;
         }
       }
 
@@ -6527,6 +6566,20 @@ class _ChatScreenState extends State<ChatScreen>
                 ptBr: 'Para a galeria: $galleryCount, para arquivos: ${savedCount - galleryCount}',
                 fr: 'Galerie : $galleryCount, fichiers : ${savedCount - galleryCount}',
                 de: 'In Galerie: $galleryCount, in Dateien: ${savedCount - galleryCount}',
+              )
+            : iosFilesSaved
+            ? chatText(
+                context,
+                ru: 'Сохранено $savedCount ${_slavicPlural(savedCount, 'файл', 'файла', 'файлов')}',
+                en: savedCount == 1
+                    ? 'Saved 1 file'
+                    : 'Saved $savedCount files',
+                uk: 'Збережено файлів: $savedCount',
+                es: 'Guardados $savedCount archivo(s)',
+                pt: '$savedCount ficheiro(s) guardado(s)',
+                ptBr: '$savedCount arquivo(s) salvo(s)',
+                fr: '$savedCount fichier(s) enregistré(s)',
+                de: '$savedCount Datei(en) gespeichert',
               )
             : chatText(
                 context,
@@ -6594,9 +6647,10 @@ class _ChatScreenState extends State<ChatScreen>
           mime: attachment.mime,
         );
         if (!mounted) return;
-        messenger.showSnackBar(
-          SecretlySnackBar(content: Text(context.l10n.savedTo(savedPathLabel))),
-        );
+        final note = savedToNoteOrNull(savedPathLabel, context.l10n.savedTo);
+        if (note != null) {
+          messenger.showSnackBar(SecretlySnackBar(content: Text(note)));
+        }
         return;
       }
 
@@ -7840,6 +7894,7 @@ class _ChatScreenState extends State<ChatScreen>
     return buildChatWallpaperBackground(
       context,
       _effectiveWallpaperId,
+      brightness: widget.controller.chatWallpaperBrightness,
       animMode: widget.controller.chatWallpaperAnimMode,
       conduct: widget.controller.chatWallpaperConduct,
       animKey: _wallpaperShimmerKey,
@@ -7898,6 +7953,7 @@ class _ChatScreenState extends State<ChatScreen>
         cacheKey: 'anim:${animStyle.key}',
         viewportSize: size,
         devicePixelRatio: dpr,
+        brightness: widget.controller.chatWallpaperBrightness,
       );
       return;
     }
@@ -8069,10 +8125,12 @@ class _ChatScreenState extends State<ChatScreen>
           style: style,
           initialMode: widget.controller.chatWallpaperAnimMode,
           initialConduct: widget.controller.chatWallpaperConduct,
+          initialBrightness: widget.controller.chatWallpaperBrightness,
         );
         if (choice == null) return null;
         await widget.controller.setChatWallpaperAnimMode(choice.mode);
         await widget.controller.setChatWallpaperConduct(choice.conduct);
+        await widget.controller.setChatWallpaperBrightness(choice.brightness);
         return id;
       },
       title: chatText(
@@ -13245,7 +13303,13 @@ GlassMatch(
                       // Панель эмодзи на месте клавиатуры поднимает ленту так
                       // же, как клавиатура.
                       panelInset: _inlineEmojiPanel?.inset,
-                      child: StreamBuilder<void>(
+                      child: SpringPageEnter(
+                        // Тема комнаты сменилась — лента въезжает на пружине
+                        // (05.12.2026). Над всей лентой: пока новая тема
+                        // грузится или пуста, пружина не пересоздаётся.
+                        index: _topicPageIndex,
+                        enabled: kSpringPageEnterInChat,
+                        child: StreamBuilder<void>(
                         stream: widget.controller.changed,
                         builder: (context, _) {
                           return FutureBuilder<List<ChatEvent>>(
@@ -15680,6 +15744,7 @@ GlassMatch(
                             },
                           );
                         },
+                      ),
                       ),
                     ),
                   ),
@@ -22511,7 +22576,10 @@ GlassMatch(
             : (_composerVideoMode
                   ? ComposerDropAction.video
                   : ComposerDropAction.mic),
-        filled: send,
+        // Микрофон и кружок — цветом отправки, как до «Капли» (06.12.2026,
+        // владелец: «стала нейтрального цвета, а была как при отправке»).
+        // Запись недоступна — серая.
+        filled: send || (kComposerRecordAccent && enabled),
         pulse: pulse,
         enabled: enabled || send,
       ),
@@ -23342,6 +23410,22 @@ GlassMatch(
         createdAtMs,
         source,
       );
+      if (Platform.isIOS) {
+        // А0: папка приложения на iPhone не видна в «Файлах» — системное окно.
+        final saved = await saveAttachmentToUserVisibleLocation(
+          fileName: suggestedName,
+          source: source,
+          mime: attachment.mime,
+        );
+        if (!mounted) return;
+        final note = savedToNoteOrNull(saved, context.l10n.savedTo);
+        if (note != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SecretlySnackBar(content: Text(note)),
+          );
+        }
+        return;
+      }
       final dir = await _resolveMediaDownloadDirectory();
       final target = await _uniqueDownloadTarget(dir, suggestedName);
       await source.copy(target.path);
@@ -23660,7 +23744,7 @@ GlassMatch(
             createdAtMs: item.event.createdAtMs,
             source: source,
           );
-          return l10n.savedTo(saved.path);
+          return savedToNoteOrNull(saved, l10n.savedTo);
         },
         onSaveAsFile: (e) async {
           final item = itemOf(e);
@@ -23674,7 +23758,7 @@ GlassMatch(
             source: source,
             mime: item.attachment.mime,
           );
-          return l10n.savedTo(path);
+          return savedToNoteOrNull(path, l10n.savedTo);
         },
         deleteInfo: (e) {
           final event = itemOf(e).event;

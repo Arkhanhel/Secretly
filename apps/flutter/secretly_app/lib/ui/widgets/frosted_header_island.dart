@@ -64,7 +64,12 @@ abstract final class MatteIslandLook {
       : (dark ? const Color(0x14FFFFFF) : const Color(0xBFFFFFFF));
 
   /// Светлый кант по верхнему краю.
-  static Color highlight(bool dark) => kMatteIslandsLikeChat
+  /// Блик Apple на Android ([kAppleSheenAndroid]). 06.12.2026, владелец:
+  /// при 0,105 (как у стекла iPhone) «бликов не появилось» — на мате без
+  /// подсветки стекла нужна плотнее: 0,24 тёмная, 0,5 светлая.
+  static Color highlight(bool dark) => appleSheenOnMatte
+      ? (dark ? Colors.white.withValues(alpha: 0.24) : Colors.white.withValues(alpha: 0.5))
+      : kMatteIslandsLikeChat
       ? (dark ? Colors.white.withValues(alpha: 0.08) : Colors.white.withValues(alpha: 0.42))
       : (dark ? Colors.white.withValues(alpha: 0.24) : Colors.white.withValues(alpha: 0.42));
 }
@@ -272,10 +277,95 @@ class LiquidGlassIslandSurface extends StatelessWidget implements GlassSurface {
             ),
           ),
         ),
+        if (kAppleIslandSheen)
+          Positioned.fill(child: appleIslandSheen(context, radius)),
         content,
       ],
     );
   }
+}
+
+/// Блик и кромка стекла Apple поверх острова жидкого стекла
+/// ([kAppleIslandSheen], 05.12.2026). Числа сняты с настоящего UIGlassEffect
+/// при калибровке копии (04.12): блик ТОЛЬКО по верхней и нижней кромке
+/// (+53 яркости на тёмном), к торцам гаснет; в светлой теме снаружи —
+/// волосяная серая обводка, на торцах плотнее (8 % → 25 %). Рисует линии
+/// поверх пластины — фон не читает, кадр не дороже.
+class AppleIslandSheenPainter extends CustomPainter {
+  const AppleIslandSheenPainter({required this.radius, required this.dark});
+
+  final double radius;
+  final bool dark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final rect = Offset.zero & size;
+    final r = math.min(radius, size.shortestSide / 2);
+    // Блик: волосяная линия по контуру, яркая у верхней и нижней кромки,
+    // к середине высоты (торцы капсулы) прозрачная.
+    const w = 0.6;
+    // 05.12.2026, владелец: «блики очень сильные — раза в 2 меньше»:
+    // 0,21 → 0,105 (тёмная), 0,55 → 0,28 (светлая).
+    final rim = dark
+        ? Colors.white.withValues(alpha: 0.105)
+        : Colors.white.withValues(alpha: 0.28);
+    final clear = rim.withValues(alpha: 0);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        rect.deflate(w / 2),
+        Radius.circular(math.max(0, r - w / 2)),
+      ),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = w
+        ..isAntiAlias = true
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [rim, clear, clear, rim],
+          stops: const [0.0, 0.32, 0.68, 1.0],
+        ).createShader(rect),
+    );
+    if (dark) return;
+    // Светлая: серая обводка снаружи кромки (центр ≈ 0,3 pt за краем),
+    // торцы темнее боков.
+    final cap = size.width <= 0 ? 0.0 : (r / size.width).clamp(0.0, 0.5);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect.inflate(0.3), Radius.circular(r + 0.3)),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.5
+        ..isAntiAlias = true
+        ..shader = LinearGradient(
+          colors: const [
+            Color(0x40000000),
+            Color(0x14000000),
+            Color(0x14000000),
+            Color(0x40000000),
+          ],
+          stops: [0.0, cap, 1 - cap, 1.0],
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(AppleIslandSheenPainter old) =>
+      old.radius != radius || old.dark != dark;
+}
+
+/// Слой блика Apple над пластиной (под содержимым). Пустой, если выключен.
+Widget appleIslandSheen(BuildContext context, double radius) {
+  if (!kAppleIslandSheen) return const SizedBox.shrink();
+  return IgnorePointer(
+    child: CustomPaint(
+      painter: AppleIslandSheenPainter(
+        radius: radius,
+        dark: Theme.of(context).brightness == Brightness.dark,
+      ),
+      child: const SizedBox.expand(),
+    ),
+  );
 }
 
 /// Specular highlight stroke for the matte "glass islands" used across the app
@@ -332,9 +422,38 @@ class GlassHighlightBorderPainter extends CustomPainter {
     canvas.drawRRect(rrect, paint);
   }
 
+  /// Блик Apple ([appleSheenOnMatte], Android): одна волосяная линия по
+  /// контуру, яркая у верхней И нижней кромки одинаково, к торцам гаснет —
+  /// как [AppleIslandSheenPainter] у стекла iPhone. Цвет — [color] как есть.
+  void _paintAppleSheen(Canvas canvas, Rect rect) {
+    const w = 0.8;
+    final r = math.min(radius, rect.shortestSide / 2);
+    final clear = color.withValues(alpha: 0);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        rect.deflate(w / 2),
+        Radius.circular(math.max(0, r - w / 2)),
+      ),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = w
+        ..isAntiAlias = true
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [color, clear, clear, color],
+          stops: const [0.0, 0.32, 0.68, 1.0],
+        ).createShader(rect),
+    );
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
+    if (appleSheenOnMatte) {
+      if (!size.isEmpty) _paintAppleSheen(canvas, rect);
+      return;
+    }
     // v2 (03.12.2026): волосяной кант, как у Telegram, — тоньше, но чётче:
     // сверху 0,6 pt (≈ 2 пикселя экрана), цвет на 40 % плотнее, чтобы
     // тонкая линия не пропадала; снизу 0,35 pt, мягче. Вне v2 — как было.
@@ -433,6 +552,14 @@ class IslandOuterShadowPainter extends CustomPainter {
       old.dy != dy;
 }
 
+/// Плотность серой полосы «Серебристого» над списком. 06.12.2026, владелец:
+/// 0,45 — «за серым видна вся информация», 1,0 — «верни как было, чуть
+/// усиль размытие, а если оно даёт нагрузку — уменьши прозрачность».
+/// Размытие полосы стоит ≈ 0,5 мс видеочипа на кадр прокрутки (iPhone 11,
+/// 10,57 против 10,10, docs/PERF_BASELINE_2026-12.md) — поэтому без него,
+/// полоса чуть плотнее: чаты угадываются, текст не лезет в глаза.
+const double kSilverBandAlpha = 0.6;
+
 /// Soft top "scrim" gradient that dissolves into the page background colour
 /// (theme-adaptive: darkest gradient shade on dark, page tint on light) and
 /// fades downward. Place at the very top of a screen's body Stack so content
@@ -442,9 +569,15 @@ class SystemTopFadeLayer extends StatelessWidget {
     super.key,
     required this.height,
     this.blurSigma = 0,
+    this.silverBand,
   });
 
   final double height;
+
+  /// «Серебристый» фон (05.12.2026): вместо затемнения в цвет страницы —
+  /// полупрозрачная серебристая полоса во всю шапку ([kSilverBandAlpha]),
+  /// без размытия, край снизу чёткий. `null` — как было.
+  final Color? silverBand;
 
   /// Optional progressive blur: strongest right under the islands at the very
   /// top, fading to zero at the bottom — so scrolled content dissolves upward
@@ -458,7 +591,27 @@ class SystemTopFadeLayer extends StatelessWidget {
     // gradient shade on dark, page tint on light) instead of pure black, so the
     // shading dissolves into the theme background rather than a black band.
     final base = AppBackground.scrimColorOf(context);
-    final scrim = DecoratedBox(
+    final band = silverBand;
+    final scrim = band != null
+        ? DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                // Чёткий край снизу (владелец: «серый слабеет на середине
+                // островка папок — нужен чёткий контур завершения»).
+                stops: const [0.0, 1.0],
+                // Без размытия (оно даёт нагрузку), плотность —
+                // [kSilverBandAlpha]: чаты под шапкой угадываются сквозь
+                // серое.
+                colors: [
+                  band.withValues(alpha: kSilverBandAlpha),
+                  band.withValues(alpha: kSilverBandAlpha),
+                ],
+              ),
+            ),
+          )
+        : DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,

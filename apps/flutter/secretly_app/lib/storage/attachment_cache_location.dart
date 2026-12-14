@@ -4,6 +4,9 @@
 
 /// Where decrypted chat media lives on disk.
 ///
+/// (12.12.2026, А0: `UIFileSharingEnabled` is now off — Files and Finder no
+/// longer see `Documents` at all. The move below still stands.)
+///
 /// 🔴 WHY (media audit 15.11.2026, item П2). On iPhone, `Info.plist` turns on
 /// `UIFileSharingEnabled` so «Save to Files» (`Documents/Secretly`) shows up in
 /// the Files app. But that shows the WHOLE `Documents` folder, and decrypted

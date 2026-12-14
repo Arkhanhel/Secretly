@@ -36,6 +36,10 @@ import '../widgets/frosted_header_island.dart'
         MatteIslandLook,
         kTelegramIslandTone;
 
+/// Кнопка записи (микрофон, кружок) залита цветом отправки, а не серая
+/// капля (06.12.2026, владелец). `false` — серая, как с 22.11.2026.
+const bool kComposerRecordAccent = true;
+
 /// Пружина «линзы» и возврата (`cubic-bezier(.3,1.7,.45,1)`).
 const Cubic kDropPressSpring = Cubic(.3, 1.7, .45, 1);
 

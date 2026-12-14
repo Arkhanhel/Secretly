@@ -134,7 +134,7 @@ class _SafeBackupScreenState extends State<SafeBackupScreen> {
         return l10n.recoveryKitPrepareFailed;
       case 'Backup preview:':
         return l10n.safeBackupPreviewTitle;
-      case 'Backup saved to Secretly Files':
+      case 'Backup saved':
         return l10n.safeBackupSavedToFiles;
       case 'Backup export canceled':
         return l10n.safeBackupExportCanceled;
@@ -555,8 +555,8 @@ class _SafeBackupScreenState extends State<SafeBackupScreen> {
         exported
             ? _label(
                 context,
-                ru: 'Резервная копия сохранена в Файлы Secretly',
-                en: 'Backup saved to Secretly Files',
+                ru: 'Резервная копия сохранена',
+                en: 'Backup saved',
               )
             : _label(
                 context,

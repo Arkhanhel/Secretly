@@ -125,6 +125,18 @@ List<double> saturationColorMatrix(double s) {
 /// Painter'ы пузырей подписываются на контроллер (repaint) и читают [texture].
 /// Пересоздание — только при смене обоев / темы / размера вьюпорта (ключ
 /// дедупликации внутри) или на троттленом кадре анимированных обоев.
+/// Цвет вуали яркости живых обоев (06.12.2026): темнее 1 — чёрный, светлее —
+/// белый полупрозрачный; около 1 — `null` (вуали нет). Общий у полноэкранных
+/// обоев и у мини-текстуры стеклянных пузырей — чтобы пузыри темнели вместе
+/// с фоном.
+Color? wallpaperBrightnessVeilColor(double brightness) {
+  final b = brightness.isFinite ? brightness.clamp(0.5, 1.3) : 1.0;
+  if ((b - 1).abs() < 0.01) return null;
+  return b < 1
+      ? const Color(0xFF000000).withValues(alpha: (1 - b) * 1.2)
+      : const Color(0xFFFFFFFF).withValues(alpha: (b - 1) * 0.6);
+}
+
 class WallpaperBlurController extends ChangeNotifier {
   WallpaperBlurController({this.config = kWallpaperBlurConfig});
 
@@ -145,6 +157,7 @@ class WallpaperBlurController extends ChangeNotifier {
   bool _notifyScheduled = false;
 
   double? _lastAnimPhase;
+  double _animBrightness = 1.0;
 
   bool _lastAnimLight = false;
   int _lastAnimFrameMs = 0;
@@ -227,7 +240,13 @@ class WallpaperBlurController extends ChangeNotifier {
     required Object cacheKey,
     required Size viewportSize,
     required double devicePixelRatio,
+    double brightness = 1.0,
   }) {
+    if ((brightness - _animBrightness).abs() > 0.001) {
+      _animBrightness = brightness;
+      // Следующий кадр перерисует текстуру с новой вуалью.
+      _lastAnimPhase = null;
+    }
     if (_configure(
       ('anim', cacheKey),
       viewportSize,
@@ -339,6 +358,8 @@ class WallpaperBlurController extends ChangeNotifier {
       );
     }
     canvas.restore();
+    final veil = wallpaperBrightnessVeilColor(_animBrightness);
+    if (veil != null) canvas.drawRect(rect, ui.Paint()..color = veil);
     final picture = recorder.endRecording();
     final image = picture.toImageSync(texW, texH);
     picture.dispose();

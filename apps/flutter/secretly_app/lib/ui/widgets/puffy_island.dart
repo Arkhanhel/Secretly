@@ -14,6 +14,7 @@
 /// остров и прежняя высота.
 library;
 
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -56,9 +57,17 @@ const bool kPuffySquareActions = false;
 /// Сторона квадратной кнопки.
 const double kProfileActionSquareSide = 72;
 
-/// «Подушка» действует: мат (на iPhone с жидким стеклом — прежний остров).
+/// «Подушка» на Android. 06.12.2026, владелец: «на андроиде почему-то
+/// остались овальные кнопки под фото» — на Android кнопки как на iPhone:
+/// ровный остров, радиус 18. Откат: `true`.
+const bool kPuffyOnAndroid = false;
+
+/// «Подушка» действует: мат (на iPhone с жидким стеклом — прежний остров;
+/// на Android — только с [kPuffyOnAndroid]).
 bool get puffyProfileActionsActive =>
-    kPuffyActionIslands && !liquidGlassIslandsEnabled;
+    kPuffyActionIslands &&
+    !liquidGlassIslandsEnabled &&
+    (kPuffyOnAndroid || !Platform.isAndroid);
 
 /// Квадратные кнопки действуют сейчас.
 bool get puffySquareActionsActive =>
@@ -175,7 +184,7 @@ class PuffyIslandBorder extends ShapeBorder {
 /// С жидким стеклом (iPhone) — прежний ровный остров: «подушка» только в
 /// мате (владелец 04.12.2026: «вместо жидкого стекла стали другие островки»).
 ShapeBorder get profileActionShape =>
-    kPuffyActionIslands && !liquidGlassIslandsEnabled
+    puffyProfileActionsActive
     ? const PuffyIslandBorder()
     : RoundedRectangleBorder(borderRadius: BorderRadius.circular(18));
 
@@ -189,7 +198,7 @@ class ProfileActionIsland extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Жидкое стекло — ровно прежний остров iPhone, без обрезки «подушкой».
-    if (!kPuffyActionIslands || liquidGlassIslandsEnabled) {
+    if (!puffyProfileActionsActive) {
       return FrostedHeaderIsland(radius: 18, child: child);
     }
     const shape = PuffyIslandBorder();

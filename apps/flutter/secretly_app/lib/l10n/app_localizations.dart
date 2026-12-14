@@ -2887,7 +2887,7 @@ abstract class AppLocalizations {
   /// No description provided for @safeBackupSavedToFiles.
   ///
   /// In en, this message translates to:
-  /// **'Backup saved to Secretly Files'**
+  /// **'Backup saved'**
   String get safeBackupSavedToFiles;
 
   /// No description provided for @safeBackupExportCanceled.
@@ -16443,6 +16443,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Amber'**
   String get appBackdropAmber;
+
+  /// Background name: black page with a silver header band and grey pinned chats (Telegram-style).
+  ///
+  /// In en, this message translates to:
+  /// **'Silver'**
+  String get appBackdropSilver;
 
   /// Media viewer / photo editor (22.11.2026).
   ///

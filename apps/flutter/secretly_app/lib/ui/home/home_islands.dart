@@ -39,7 +39,11 @@ import '../motion/marmalade_icons.dart';
 import '../motion/press_feedback.dart';
 import '../motion/spring_value.dart';
 import '../widgets/frosted_header_island.dart'
-    show GlassHighlightBorderPainter, MatteIslandLook, kMatteIslandsLikeChat;
+    show
+        GlassHighlightBorderPainter,
+        MatteIslandLook,
+        appleIslandSheen,
+        kMatteIslandsLikeChat;
 import '../widgets/app_background.dart' show AppBackground;
 import '../widgets/island_backdrop.dart';
 
@@ -762,7 +766,13 @@ class _IslandPalette {
     final Color fill;
     if (glass) {
       // Над жидким стеклом — лёгкая вуаль.
-      fill = dark ? const Color(0x33242A36) : const Color(0x8CFFFFFF);
+      // Серебристый тон Apple (kAppleIslandSheen): нейтральный серый вместо
+      // синеватой вуали, чуть светлее — серость чуть меньше, чем у Apple.
+      fill = dark
+          ? (kAppleIslandSheen
+                ? const Color(0x14505050)
+                : const Color(0x33242A36))
+          : const Color(0x8CFFFFFF);
     } else if (frosted) {
       // Матовое стекло Android: размытие фона + вуаль, как у прежней панели.
       fill = MatteIslandLook.flatFill(dark);
@@ -843,10 +853,17 @@ class _IslandSurface extends StatelessWidget {
             quality: GlassQuality.premium,
             child: const SizedBox.expand(),
           ),
-          DecoratedBox(
-            decoration: BoxDecoration(color: palette.fill, borderRadius: r),
-            child: child,
-          ),
+          if (kAppleIslandSheen) ...[
+            DecoratedBox(
+              decoration: BoxDecoration(color: palette.fill, borderRadius: r),
+            ),
+            appleIslandSheen(context, radius),
+            child,
+          ] else
+            DecoratedBox(
+              decoration: BoxDecoration(color: palette.fill, borderRadius: r),
+              child: child,
+            ),
         ],
       );
     }

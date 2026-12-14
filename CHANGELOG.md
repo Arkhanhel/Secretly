@@ -13,6 +13,51 @@ what the app stores show.
 
 Nothing yet.
 
+## [1.9.4] — phones, build 1032 (December 2026)
+
+### Security
+- Duress profile (the decoy opened with a duress code): switching profiles now
+  clears notifications, conversation shortcuts and the app badge, so the decoy
+  no longer shows the real profile's notifications with sender names. While the
+  decoy is open, the real profile's push token is withdrawn first, so the decoy
+  does not displace it and the real profile does not lose messages.
+- Leaving the decoy wipes only that profile's settings, at once. Before, a
+  broad wipe could also remove the decoy and the lock settings.
+- iPhone: the app folder is no longer visible in the Files app or in Finder
+  over a cable. "Save to Files" and backup export use the system picker.
+- The app no longer sends the sender's name or the conversation title in the
+  transport metadata of a message. The relay discards both fields for every
+  app version and has removed them from messages already queued.
+- The legacy `SKS1` message format can be rejected on receipt under a signed
+  rollout share (`legacy_wire_reject_share`, 0 % until this release is out).
+
+### Fixed
+- Calls no longer end when the other person's video cannot be restored; the
+  call continues with sound and the video returns when frames arrive.
+- Video that freezes in the middle of a call (bad network, the sender changing
+  resolution) recovers by itself.
+- After a network change the other person's video no longer stays frozen.
+- iPhone: video keeps going when the call is minimised to picture-in-picture or
+  the home screen (iOS 16 and later, where the system allows it).
+
+## [1.9.3] — 2026-12-07 (phones, build 946)
+
+### Fixed
+- One-to-one calls on iPhone: calls answered on a locked phone no longer end
+  the app, the engine starts audio after CallKit activates it, mute no longer
+  toggles in a loop, and video from iPhone reaches Android again.
+- A tap on an old notification no longer opens a chat at launch.
+- "Online" and "last seen" no longer flicker when opening a chat, a room or a
+  profile.
+
+### Changed
+- Smoother scrolling and transitions on iPhone and Android; matte header
+  islands without flicker.
+- Chat list rows in a denser layout with photo and video previews.
+- Live wallpaper brightness can be set in the preview.
+- A new voice message can be recorded right after deleting the previous one.
+- The update reminder on iPhone opens the App Store.
+
 ## [1.9.2] — 2026-12-01 (phones, build 825) and 2026-12-02 (desktop, build 830)
 
 The 1.9 line (1.9.0–1.9.2) for iOS, Android, macOS and Windows. A shorter

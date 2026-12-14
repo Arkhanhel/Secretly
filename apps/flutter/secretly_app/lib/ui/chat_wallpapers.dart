@@ -575,10 +575,30 @@ ImageProvider<Object> sizedChatWallpaper(
   int maxWidth,
 ) => ResizeImage(provider, width: maxWidth, allowUpscaling: false);
 
+/// Пределы яркости живых обоев: 0,5 — заметно темнее, 1,3 — светлее.
+const double kChatWallpaperBrightnessMin = 0.5;
+const double kChatWallpaperBrightnessMax = 1.3;
+
+double clampChatWallpaperBrightness(double v) => v.isFinite
+    ? v.clamp(kChatWallpaperBrightnessMin, kChatWallpaperBrightnessMax)
+    : 1.0;
+
+/// Вуаль яркости поверх живых обоев (06.12.2026): темнее — чёрная, светлее —
+/// белая полупрозрачная заливка. Один прямоугольник поверх, шейдер обоев не
+/// перерисовывается и не пересчитывается. 1 — вуали нет вовсе.
+Widget? chatWallpaperBrightnessVeil(double brightness) {
+  final color = wallpaperBrightnessVeilColor(
+    clampChatWallpaperBrightness(brightness),
+  );
+  if (color == null) return null;
+  return IgnorePointer(child: ColoredBox(color: color));
+}
+
 Widget buildChatWallpaperBackground(
   BuildContext context,
   String wallpaperId, {
   bool preview = false,
+  double brightness = 1.0,
   ChatWallpaperAnimMode animMode = ChatWallpaperAnimMode.onEnter,
   bool conduct = false,
   GlobalKey<TelegramWallpaperState>? animKey,
@@ -629,7 +649,7 @@ Widget buildChatWallpaperBackground(
   if (animStyle != null) {
     // Grid previews render a single static frame (no looping animations in the
     // picker); the live chat drives the motion via [animMode] + [animKey].
-    return TelegramWallpaper(
+    final wallpaper = TelegramWallpaper(
       key: animKey,
       style: animStyle,
       mode: preview ? ChatWallpaperAnimMode.off : animMode,
@@ -637,6 +657,12 @@ Widget buildChatWallpaperBackground(
       // десяток, и каждая тянула бы поле, шейдер и свой контроллер.
       conduct: preview ? false : conduct,
       blurController: blurController,
+    );
+    final veil = chatWallpaperBrightnessVeil(brightness);
+    if (veil == null) return wallpaper;
+    return Stack(
+      fit: StackFit.expand,
+      children: [wallpaper, veil],
     );
   }
 

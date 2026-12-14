@@ -3,8 +3,15 @@
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
 import 'dart:ui' as ui;
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 
+import '../chat_wallpapers.dart'
+    show
+        chatWallpaperBrightnessVeil,
+        clampChatWallpaperBrightness,
+        kChatWallpaperBrightnessMax,
+        kChatWallpaperBrightnessMin;
 import '../motion/motion.dart';
 import '../motion/press_feedback.dart';
 import '../theme_presets.dart';
@@ -18,14 +25,17 @@ import 'package:secretly_app/ui/icons/adaptive_icons.dart';
 ///
 /// Returns the chosen mode + «проводит сообщения» when the user taps Apply, or
 /// null if dismissed (the caller then applies the wallpaper id + persists both).
-Future<({ChatWallpaperAnimMode mode, bool conduct})?>
+Future<({ChatWallpaperAnimMode mode, bool conduct, double brightness})?>
     showAnimatedWallpaperPreview(
   BuildContext context, {
   required WallpaperStyle style,
   required ChatWallpaperAnimMode initialMode,
   required bool initialConduct,
+  double initialBrightness = 1.0,
 }) {
-  return showGeneralDialog<({ChatWallpaperAnimMode mode, bool conduct})>(
+  return showGeneralDialog<
+    ({ChatWallpaperAnimMode mode, bool conduct, double brightness})
+  >(
     context: context,
     barrierDismissible: true,
     barrierLabel: 'animated-wallpaper-preview',
@@ -35,6 +45,7 @@ Future<({ChatWallpaperAnimMode mode, bool conduct})?>
       style: style,
       initialMode: initialMode,
       initialConduct: initialConduct,
+      initialBrightness: initialBrightness,
     ),
     transitionBuilder: (ctx, anim, _, child) {
       final curved = CurvedAnimation(parent: anim, curve: Motion.standard);
@@ -54,11 +65,13 @@ class _AnimatedWallpaperPreview extends StatefulWidget {
     required this.style,
     required this.initialMode,
     required this.initialConduct,
+    this.initialBrightness = 1.0,
   });
 
   final WallpaperStyle style;
   final ChatWallpaperAnimMode initialMode;
   final bool initialConduct;
+  final double initialBrightness;
 
   @override
   State<_AnimatedWallpaperPreview> createState() =>
@@ -70,6 +83,9 @@ class _AnimatedWallpaperPreviewState extends State<_AnimatedWallpaperPreview> {
       GlobalKey<TelegramWallpaperState>();
   late ChatWallpaperAnimMode _mode = widget.initialMode;
   late bool _conduct = widget.initialConduct;
+  late double _brightness = clampChatWallpaperBrightness(
+    widget.initialBrightness,
+  );
   // Предпросмотр чередует стороны, чтобы одним касанием было видно ОБА
   // направления: исходящее уходит вверх, входящее стекает сверху.
   bool _nextPulseIncoming = false;
@@ -131,6 +147,8 @@ class _AnimatedWallpaperPreviewState extends State<_AnimatedWallpaperPreview> {
                 mode: _mode,
                 conduct: _conduct,
               ),
+              // Яркость — вуаль поверх живых обоев, как в чате.
+              ?chatWallpaperBrightnessVeil(_brightness),
               // Tap anywhere on the empty area to shimmer (only meaningful in
               // tap mode — mirrors the in-chat behaviour). Sits under the mock
               // chat + island, both of which handle their own gestures.
@@ -184,8 +202,15 @@ class _AnimatedWallpaperPreviewState extends State<_AnimatedWallpaperPreview> {
                   onModeChanged: _selectMode,
                   conduct: _conduct,
                   onConductChanged: _setConduct,
-                  onApply: () => Navigator.of(context)
-                      .pop((mode: _mode, conduct: _conduct)),
+                  brightness: _brightness,
+                  onBrightnessChanged: (v) => setState(
+                    () => _brightness = clampChatWallpaperBrightness(v),
+                  ),
+                  onApply: () => Navigator.of(context).pop((
+                    mode: _mode,
+                    conduct: _conduct,
+                    brightness: _brightness,
+                  )),
                 ),
               ),
             ],
@@ -376,6 +401,8 @@ class _ControlIsland extends StatelessWidget {
     required this.onModeChanged,
     required this.conduct,
     required this.onConductChanged,
+    required this.brightness,
+    required this.onBrightnessChanged,
     required this.onApply,
   });
 
@@ -383,6 +410,8 @@ class _ControlIsland extends StatelessWidget {
   final ValueChanged<ChatWallpaperAnimMode> onModeChanged;
   final bool conduct;
   final ValueChanged<bool> onConductChanged;
+  final double brightness;
+  final ValueChanged<double> onBrightnessChanged;
   final VoidCallback onApply;
 
   @override
@@ -415,6 +444,8 @@ class _ControlIsland extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 8),
+              _brightnessRow(context),
+              const SizedBox(height: 8),
               _conductRow(context),
               const SizedBox(height: 10),
               SizedBox(
@@ -441,6 +472,72 @@ class _ControlIsland extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  /// Яркость живых обоев (06.12.2026): ползунок между «темнее» и «светлее»,
+  /// двойное касание по подписи возвращает как было (1).
+  Widget _brightnessRow(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final percent = (brightness * 100).round();
+    return Container(
+      padding: const EdgeInsets.fromLTRB(11, 4, 11, 4),
+      margin: const EdgeInsets.symmetric(horizontal: 3),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(15),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            CupertinoIcons.sun_min,
+            size: 17,
+            color: Colors.white.withValues(alpha: 0.8),
+          ),
+          Expanded(
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 3,
+                activeTrackColor: cs.primary,
+                inactiveTrackColor: Colors.white.withValues(alpha: 0.22),
+                thumbColor: Colors.white,
+                overlayColor: cs.primary.withValues(alpha: 0.16),
+              ),
+              child: Slider.adaptive(
+                value: brightness,
+                min: kChatWallpaperBrightnessMin,
+                max: kChatWallpaperBrightnessMax,
+                activeColor: cs.primary,
+                semanticFormatterCallback: (v) => '${(v * 100).round()} %',
+                onChanged: onBrightnessChanged,
+              ),
+            ),
+          ),
+          Icon(
+            CupertinoIcons.sun_max_fill,
+            size: 19,
+            color: Colors.white.withValues(alpha: 0.9),
+          ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onDoubleTap: () => onBrightnessChanged(1.0),
+            child: SizedBox(
+              width: 40,
+              child: Text(
+                '$percent %',
+                textAlign: TextAlign.right,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: [ui.FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

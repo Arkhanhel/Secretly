@@ -876,15 +876,22 @@ class _AppleSwipeActionsState extends State<AppleSwipeActions>
           onHorizontalDragStart: _onStart,
           onHorizontalDragUpdate: _onUpdate,
           onHorizontalDragEnd: _onEnd,
-          child: ClipRect(
-            child: AnimatedBuilder(
+          child: AnimatedBuilder(
               animation: _offset,
               builder: (context, child) {
                 final dx = _offset.value;
+                // Обрезка — только пока строка сдвинута (06.12.2026): в покое
+                // свечение живой рамки и линия-разделитель выходят за край
+                // строки, как задумано (строка «как в Telegram» — портрет 60
+                // при отступе 8). Меняется только вид обрезки, не дерево.
+                final clip = dx == 0 ? Clip.none : Clip.hardEdge;
                 // Состав детей Stack НЕ меняется при открытии и закрытии:
                 // иначе строка (аватар, живая рамка, эмодзи) пересоздаётся
                 // на первом же пикселе смахивания и мигает.
-                return Stack(
+                return ClipRect(
+                  clipBehavior: clip,
+                  child: Stack(
+                  clipBehavior: clip,
                   children: [
                     Positioned(
                       top: 0,
@@ -939,11 +946,11 @@ class _AppleSwipeActionsState extends State<AppleSwipeActions>
                       ),
                     ),
                   ],
+                  ),
                 );
               },
               child: widget.child,
             ),
-          ),
         ),
       ),
     );

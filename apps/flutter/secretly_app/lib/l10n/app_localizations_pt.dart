@@ -1474,7 +1474,7 @@ class AppLocalizationsPt extends AppLocalizations {
   String get safeBackupPreviewTitle => 'Pré-visualização do backup:';
 
   @override
-  String get safeBackupSavedToFiles => 'Backup salvo em Arquivos do Secretly';
+  String get safeBackupSavedToFiles => 'Cópia de segurança guardada';
 
   @override
   String get safeBackupExportCanceled => 'Exportação do backup cancelada';
@@ -8836,6 +8836,9 @@ class AppLocalizationsPt extends AppLocalizations {
   String get appBackdropAmber => 'Âmbar';
 
   @override
+  String get appBackdropSilver => 'Prateado';
+
+  @override
   String mvCounter(int current, int total) {
     return '$current de $total';
   }
@@ -11274,7 +11277,7 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
   String get safeBackupPreviewTitle => 'Pré-visualização do backup:';
 
   @override
-  String get safeBackupSavedToFiles => 'Backup salvo em Arquivos do Secretly';
+  String get safeBackupSavedToFiles => 'Backup salvo';
 
   @override
   String get safeBackupExportCanceled => 'Exportação do backup cancelada';
@@ -18634,6 +18637,9 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
 
   @override
   String get appBackdropAmber => 'Âmbar';
+
+  @override
+  String get appBackdropSilver => 'Prateado';
 
   @override
   String mvCounter(int current, int total) {

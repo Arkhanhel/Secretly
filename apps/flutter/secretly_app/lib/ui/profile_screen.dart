@@ -59,6 +59,8 @@ import 'security_lock_flow.dart';
 import 'share_utils.dart';
 import 'settings_screen.dart';
 import 'wave1_l10n.dart';
+import 'widgets/attachment_actions.dart'
+    show saveAttachmentToUserVisibleLocation, savedToNoteOrNull;
 import 'widgets/apple_menu.dart';
 import 'widgets/avatar_initials.dart';
 import '../perf/perf_switches.dart';
@@ -2466,6 +2468,22 @@ class _ProfileScreenState extends State<ProfileScreen>
       }
 
       if (pickerSupported && (savePath == null || savePath.isEmpty)) {
+        return;
+      }
+
+      if (!pickerSupported && Platform.isIOS) {
+        // А0 (12.12.2026): папка приложения на iPhone не видна в «Файлах».
+        final saved = await saveAttachmentToUserVisibleLocation(
+          fileName: suggestedName,
+          source: source,
+        );
+        if (!mounted) return;
+        final note = savedToNoteOrNull(saved, context.l10n.savedTo);
+        if (note != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SecretlySnackBar(content: Text(note)),
+          );
+        }
         return;
       }
 

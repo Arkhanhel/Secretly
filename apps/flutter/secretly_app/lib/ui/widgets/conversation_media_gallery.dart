@@ -449,9 +449,10 @@ Future<void> openConversationMediaViewer(
             createdAtMs: item.event.createdAtMs,
             source: source,
           );
-          messenger.showSnackBar(
-            SecretlySnackBar(content: Text(l10n.savedTo(saved.path))),
-          );
+          final note = savedToNoteOrNull(saved, l10n.savedTo);
+          if (note != null) {
+            messenger.showSnackBar(SecretlySnackBar(content: Text(note)));
+          }
         }),
         onShare: (item) => withResolvedFile(
           item,
@@ -561,7 +562,7 @@ Future<void> _openConversationMediaViewerV2(
           createdAtMs: i.createdAtMs,
           source: f,
         );
-        return l10n.savedTo(saved.path);
+        return savedToNoteOrNull(saved, l10n.savedTo);
       },
       onSaveAsFile: (e) async {
         final i = itemOf(e);
@@ -575,7 +576,7 @@ Future<void> _openConversationMediaViewerV2(
           source: f,
           mime: i.attachment.mime,
         );
-        return l10n.savedTo(path);
+        return savedToNoteOrNull(path, l10n.savedTo);
       },
     ),
   );
@@ -1177,9 +1178,10 @@ class ConversationMusicList extends StatelessWidget {
             createdAtMs: item.createdAtMs,
             source: source,
           );
-          messenger.showSnackBar(
-            SecretlySnackBar(content: Text(l10n.savedTo(saved.path))),
-          );
+          final note = savedToNoteOrNull(saved, l10n.savedTo);
+          if (note != null) {
+            messenger.showSnackBar(SecretlySnackBar(content: Text(note)));
+          }
         } catch (e) {
           messenger.showSnackBar(
             SecretlySnackBar(content: Text(l10n.downloadFailed(e.toString()))),

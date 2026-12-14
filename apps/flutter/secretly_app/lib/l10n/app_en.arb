@@ -682,7 +682,7 @@
     }
   },
   "safeBackupPreviewTitle": "Backup preview:",
-  "safeBackupSavedToFiles": "Backup saved to Secretly Files",
+  "safeBackupSavedToFiles": "Backup saved",
   "safeBackupExportCanceled": "Backup export canceled",
   "safeBackupExportFailed": "Backup export failed: {error}",
   "@safeBackupExportFailed": {
@@ -5646,6 +5646,8 @@
   "@appBackdropBerry": {"description": "Background name."},
   "appBackdropAmber": "Amber",
   "@appBackdropAmber": {"description": "Background name."},
+  "appBackdropSilver": "Silver",
+  "@appBackdropSilver": {"description": "Background name: black page with a silver header band and grey pinned chats (Telegram-style)."},
   "mvCounter": "{current} of {total}",
   "@mvCounter": {"description": "Media viewer / photo editor (22.11.2026).", "placeholders": {"current": {"type": "int"}, "total": {"type": "int"}}},
   "mvReply": "Reply",

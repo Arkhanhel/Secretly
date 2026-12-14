@@ -40,6 +40,33 @@ import 'plain_preview_text.dart';
 /// вспышка). `false` — прежняя строка (плашка времени, прежние счётчики).
 const bool kChatListRowV2 = true;
 
+/// Строка «как в Telegram» (06.12.2026, владелец по снимкам Telegram на
+/// iPhone 11): портрет 60 pt вместо 52, отступ строки 8 вместо 12 (высота
+/// строки та же — 76), имя вверху, текст сразу под ним — у чата до двух
+/// строк, у комнаты три ряда (название, кто написал, текст), мини-превью
+/// фото и видео. `false` — прежняя строка.
+const bool kChatListTelegramRows = true;
+
+/// Размер портрета в строке списка.
+double get chatListAvatarSize => kChatListTelegramRows ? 60 : 52;
+
+/// Вертикальный отступ строки списка.
+double get chatListRowPadV => kChatListTelegramRows ? 8 : 12;
+
+/// Строк превью под именем.
+int get chatListPreviewLines => kChatListTelegramRows ? 2 : 1;
+
+/// Ряд превью под именем. В строке «как в Telegram» он занимает всё место
+/// под именем (до двух строк текста), а счётчики стоят по его середине.
+Widget chatListSubtitleSlot(Widget row) => kChatListTelegramRows
+    ? Expanded(child: row)
+    : Padding(padding: const EdgeInsets.only(bottom: 3), child: row);
+
+/// Текст превью прижат к имени (Telegram), а не к низу строки.
+Widget chatListPreviewAlign(Widget child) => kChatListTelegramRows
+    ? Align(alignment: Alignment.topLeft, child: child)
+    : child;
+
 // ─── Время ──────────────────────────────────────────────────────────────────
 
 /// Подпись времени строки: «сейчас» · «4 мин» · «11:20» · «вчера» · «ср» ·

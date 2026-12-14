@@ -656,7 +656,7 @@
     }
   },
   "safeBackupPreviewTitle": "Що буде відновлено:",
-  "safeBackupSavedToFiles": "Резервну копію збережено у файли Secretly",
+  "safeBackupSavedToFiles": "Резервну копію збережено",
   "safeBackupExportCanceled": "Експорт резервної копії скасовано",
   "safeBackupExportFailed": "Не вдалося експортувати резервну копію: {error}",
   "@safeBackupExportFailed": {
@@ -3020,6 +3020,7 @@
   "appBackdropAurora": "Аврора",
   "appBackdropBerry": "Ягоди",
   "appBackdropAmber": "Бурштин",
+  "appBackdropSilver": "Сріблястий",
   "mvCounter": "{current} з {total}",
   "mvReply": "Відповісти",
   "mvForward": "Переслати",

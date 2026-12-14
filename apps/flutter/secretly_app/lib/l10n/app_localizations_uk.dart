@@ -1474,7 +1474,7 @@ class AppLocalizationsUk extends AppLocalizations {
   String get safeBackupPreviewTitle => 'Що буде відновлено:';
 
   @override
-  String get safeBackupSavedToFiles => 'Резервну копію збережено у файли Secretly';
+  String get safeBackupSavedToFiles => 'Резервну копію збережено';
 
   @override
   String get safeBackupExportCanceled => 'Експорт резервної копії скасовано';
@@ -8862,6 +8862,9 @@ class AppLocalizationsUk extends AppLocalizations {
 
   @override
   String get appBackdropAmber => 'Бурштин';
+
+  @override
+  String get appBackdropSilver => 'Сріблястий';
 
   @override
   String mvCounter(int current, int total) {

@@ -656,7 +656,7 @@
     }
   },
   "safeBackupPreviewTitle": "Vista previa de la copia:",
-  "safeBackupSavedToFiles": "Copia guardada en Secretly Files",
+  "safeBackupSavedToFiles": "Copia de seguridad guardada",
   "safeBackupExportCanceled": "Exportación de copia cancelada",
   "safeBackupExportFailed": "No se pudo exportar la copia: {error}",
   "@safeBackupExportFailed": {
@@ -3020,6 +3020,7 @@
   "appBackdropAurora": "Aurora",
   "appBackdropBerry": "Bayas",
   "appBackdropAmber": "Ámbar",
+  "appBackdropSilver": "Plateado",
   "mvCounter": "{current} de {total}",
   "mvReply": "Responder",
   "mvForward": "Reenviar",

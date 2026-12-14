@@ -231,3 +231,40 @@ String _trimUrlTail(String value) {
   }
   return value.substring(0, end);
 }
+
+/// Текст превью по строкам (06.12.2026): без разметки, спойлер закрыт,
+/// каждая строка ужата по пробелам, пустые строки выброшены. Для строки
+/// списка «как в Telegram», где сообщение в две строки так и показывается.
+String chatPreviewLines(String text, {String spoilerMask = '▒▒▒'}) =>
+    chatPlainPreview(text, spoilerMask: spoilerMask, singleLine: false)
+        .split(RegExp(r'[\r\n\u2028\u2029]+'))
+        .map((l) => l.replaceAll(RegExp(r'\s+'), ' ').trim())
+        .where((l) => l.isNotEmpty)
+        .join('\n');
+
+/// Длинное слово без пробелов рвётся по буквам, как в Telegram: иначе iOS
+/// переносит его целиком на следующую строку и первая остаётся пустой (за
+/// галочкой). В словах длиннее [minRun] между двумя буквами или цифрами
+/// ставится невидимый разрыв; эмодзи и знаки-надстрочники не разрываются.
+String chatPreviewBreakable(String text, {int minRun = 12}) =>
+    text.splitMapJoin(
+      RegExp(r'[^\s]+'),
+      onMatch: (m) {
+        final w = m[0]!;
+        final runes = w.runes.toList();
+        if (runes.length <= minRun) return w;
+        final out = StringBuffer();
+        for (var i = 0; i < runes.length; i++) {
+          final ch = String.fromCharCode(runes[i]);
+          if (i > 0 &&
+              _wordChar.hasMatch(ch) &&
+              _wordChar.hasMatch(String.fromCharCode(runes[i - 1]))) {
+            out.write('\u200B');
+          }
+          out.write(ch);
+        }
+        return out.toString();
+      },
+    );
+
+final RegExp _wordChar = RegExp(r'^[\p{L}\p{N}]$', unicode: true);

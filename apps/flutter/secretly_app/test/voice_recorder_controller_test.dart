@@ -329,4 +329,43 @@ void main() {
     expect(voiceLevelContrast(1.0), 1.0);
     expect(voiceLevelContrast(0.0), 0.0);
   });
+
+  testWidgets('🔴 06.12.2026: новая запись сразу после удаления — не ждёт '
+      'анимации корзины, и сброс по таймеру её не обрывает', (t) async {
+    final h = _Harness();
+    await _hold(t, h);
+    h.controller.pointerMove(_o + const Offset(-150, 0));
+    h.controller.pointerUp();
+    await t.pump();
+    expect(h.controller.phase.value, VoicePhase.cancelling);
+    // Сразу же — новое касание, пока корзина ещё играет.
+    await t.pump(const Duration(milliseconds: 100));
+    h.backend.started = null;
+    h.controller.pointerDown(_o);
+    await t.pump(const Duration(milliseconds: 160));
+    await t.pump();
+    expect(h.controller.phase.value, VoicePhase.holding);
+    expect(h.backend.started, isNotNull, reason: 'микрофон включён заново');
+    // Прежний таймер сброса (900 мс) прошёл бы здесь — запись идёт дальше.
+    await t.pump(const Duration(seconds: 1));
+    expect(h.controller.phase.value, VoicePhase.holding);
+    h.controller.pointerUp();
+    await t.pump(const Duration(milliseconds: 100));
+    expect(h.sent, hasLength(1), reason: 'новая запись отправлена');
+  });
+
+  testWidgets('короткое касание во время удаления — строка возвращается к '
+      'полю ввода, запись не залипает', (t) async {
+    final h = _Harness();
+    await _hold(t, h);
+    h.controller.pointerMove(_o + const Offset(-150, 0));
+    h.controller.pointerUp();
+    await t.pump();
+    h.controller.pointerDown(_o);
+    await t.pump(const Duration(milliseconds: 60));
+    expect(h.controller.pointerUp(), isTrue);
+    expect(h.controller.phase.value, VoicePhase.cancelling);
+    await t.pump(const Duration(milliseconds: 400));
+    expect(h.controller.phase.value, VoicePhase.idle);
+  });
 }

@@ -788,10 +788,12 @@ class _SettingsScreenState extends State<SettingsScreen>
           style: style,
           initialMode: c.chatWallpaperAnimMode,
           initialConduct: c.chatWallpaperConduct,
+          initialBrightness: c.chatWallpaperBrightness,
         );
         if (choice == null) return null;
         await c.setChatWallpaperAnimMode(choice.mode);
         await c.setChatWallpaperConduct(choice.conduct);
+        await c.setChatWallpaperBrightness(choice.brightness);
         return id;
       },
     );
@@ -2375,7 +2377,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               onTap: () => showWhatsNew19(context, startWithDemo: true),
             ),
           // Журнал нагрева — только проверочные сборки (24.11.2026).
-          if (kHeatLog)
+          if (kHeatLog && kHeatLogSettingsRow)
             SettingsRootRow(
               id: 'heat_log',
               glyph: SettingsGlyph.diagnostics,
@@ -2679,10 +2681,12 @@ class _SettingsScreenState extends State<SettingsScreen>
           style: style,
           initialMode: c.chatWallpaperAnimMode,
           initialConduct: c.chatWallpaperConduct,
+          initialBrightness: c.chatWallpaperBrightness,
         );
         if (choice == null) return;
         await c.setChatWallpaperAnimMode(choice.mode);
         await c.setChatWallpaperConduct(choice.conduct);
+        await c.setChatWallpaperBrightness(choice.brightness);
       }
     }
     if (!context.mounted) return;
@@ -4719,6 +4723,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               child: buildChatWallpaperBackground(
                 context,
                 effectiveWallpaperId,
+                brightness: c.chatWallpaperBrightness,
               ),
             ),
             Positioned.fill(
@@ -5315,10 +5320,12 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 style: style,
                                 initialMode: c.chatWallpaperAnimMode,
                                 initialConduct: c.chatWallpaperConduct,
+                                initialBrightness: c.chatWallpaperBrightness,
                               );
                               if (choice == null) return;
                               await c.setChatWallpaperAnimMode(choice.mode);
                               await c.setChatWallpaperConduct(choice.conduct);
+                              await c.setChatWallpaperBrightness(choice.brightness);
                             }
                           }
                           if (!context.mounted) return;

@@ -112,9 +112,11 @@ device build numbers and push tokens with notification preferences; who blocked
 whom; one-to-one call sessions; who takes part in group calls and when. A
 private topic is a room of its own, so its name, its members and the room it
 belongs to are visible like any room's; the names of ordinary topics travel
-end-to-end encrypted. Sender display names and group titles travel
-beside the ciphertext so the relay can build a notification title, and reach
-Apple or Google in that title unless you choose hidden previews.
+end-to-end encrypted. Since 1.9.4 the app no longer sends sender names or
+conversation titles with a message, and the relay discards them from older
+versions. The relay still builds a notification title from the sender's
+published nickname and the room name it already stores, and that title reaches
+Apple or Google unless you choose hidden previews.
 
 We do not implement sealed sender or any mixing.
 
@@ -148,6 +150,13 @@ device) can see that two profiles exist, and that two lock records exist. The
 feature protects against a casual check of the unlocked phone, not against a
 laboratory. Both codes take the same time to check, so timing does not reveal
 the second one.
+
+Versions before 1.9.4 also leaked through the phone itself: the decoy could
+show the real profile's notifications with sender names, conversation shortcuts
+stayed in the launcher, the decoy's push registration displaced the real
+profile's (so its messages waited until the next sign-in), and on iPhone the
+app folder was visible in the Files app. 1.9.4 closes these. Shortcuts pinned
+to the Android home screen by hand cannot be removed by the app.
 
 **Fix:** hidden-volume style storage, where the real profile is
 indistinguishable from free space, is a separate project and is not planned

@@ -34,6 +34,12 @@ import '../ui/motion/frame_stats.dart';
 /// Журнал включён в этой сборке.
 const bool kHeatLog = kFrameStats;
 
+/// Строка «Журнал нагрева» в Настройках. 06.12.2026, владелец: «журнал не
+/// нужен, диагностику пока оставить» — строка убрана и из проверочных
+/// сборок; сам журнал в них пишется (файл забирается с устройства).
+/// Вернуть строку: `true`.
+const bool kHeatLogSettingsRow = false;
+
 abstract final class HeatLog {
   static const MethodChannel _probe = MethodChannel('secretly/heat_probe');
   static const Duration period = Duration(seconds: 30);

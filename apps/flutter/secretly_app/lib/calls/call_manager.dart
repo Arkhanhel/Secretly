@@ -16,6 +16,7 @@ import '../app/calls2_flags.dart';
 import '../app/contact_action_failure.dart';
 import '../diagnostics/diag_log.dart';
 import '../push/push_wake_service.dart';
+import '../ui/android_picture_in_picture.dart';
 import '../ui/app_asset_paths.dart';
 import '../transport/relay_client.dart';
 import '../transport/server_clock.dart';
@@ -37,7 +38,9 @@ enum RemoteVideoRecoveryStep {
   reattachRenderer,
   restartIce,
   renegotiate,
-  failCall,
+
+  /// Восстановление видео исчерпано: звонок НЕ кладём (см. [giveUp] ниже).
+  giveUp,
 }
 
 /// Global singleton that owns all call logic.
@@ -1002,7 +1005,7 @@ class CallManager {
         if (attemptsSoFar == 1) {
           return RemoteVideoRecoveryStep.restartIce;
         }
-        return RemoteVideoRecoveryStep.failCall;
+        return RemoteVideoRecoveryStep.giveUp;
       case RemoteVideoFailureReason.rendererBindingTimeout:
         if (attemptsSoFar == 0) {
           return RemoteVideoRecoveryStep.reattachRenderer;
@@ -1013,7 +1016,7 @@ class CallManager {
         if (attemptsSoFar == 2) {
           return RemoteVideoRecoveryStep.renegotiate;
         }
-        return RemoteVideoRecoveryStep.failCall;
+        return RemoteVideoRecoveryStep.giveUp;
       case RemoteVideoFailureReason.rendererNoFrames:
         if (attemptsSoFar == 0) {
           return RemoteVideoRecoveryStep.reattachRenderer;
@@ -1024,7 +1027,7 @@ class CallManager {
         if (attemptsSoFar == 2) {
           return RemoteVideoRecoveryStep.renegotiate;
         }
-        return RemoteVideoRecoveryStep.failCall;
+        return RemoteVideoRecoveryStep.giveUp;
     }
   }
 
@@ -3344,7 +3347,19 @@ class CallManager {
   // если её выключили именно мы. Кнопку человека не трогаем: выключенная им
   // камера так и остаётся выключенной. Android не затронут — там окно PiP
   // держит камеру.
+  //
+  // 🔴 13.12.2026: «свернул звонок — у собеседника пропало видео». На iOS
+  // 16+ приложениям с фоновым режимом `voip` (сборка с iOS 18 SDK) система
+  // РАЗРЕШАЕТ снимать в многозадачности — плагин WebRTC теперь включает это
+  // на сессии камеры (third_party/flutter_webrtc, SECRETLY_CHANGES п. 4).
+  // Там, где можно, камеру НЕ выключаем: собеседник видит живую картинку,
+  // как в FaceTime. Где нельзя — прежний чёрный кадр вместо застывшего.
   bool _cameraPausedForBackground = false;
+
+  /// Проверка платформы; подменяется в тестах.
+  @visibleForTesting
+  static Future<bool> Function() cameraInBackgroundSupported =
+      NativePictureInPicture.isCameraInBackgroundSupported;
 
   Future<void> onAppBackgroundedDuringCall() async {
     if (defaultTargetPlatform != TargetPlatform.iOS) return;
@@ -3352,6 +3367,10 @@ class CallManager {
     if (!s.isActive || !s.isVideo || s.isCameraOff) return;
     final session = _session;
     if (session == null || !session.hasLocalVideoTrack) return;
+    if (await cameraInBackgroundSupported()) {
+      callOpLog('CallManager', 'camera_kept_in_background');
+      return;
+    }
     await session.setVideoEnabled(false);
     _cameraPausedForBackground = true;
     callOpLog('CallManager', 'camera_paused_for_background');
@@ -5420,12 +5439,24 @@ class CallManager {
             }
           }
           break;
-        case RemoteVideoRecoveryStep.failCall:
-          await _failCallAndNotifyRemote(
-            error: CallFailure(
-              CallFailureCode.connectionInterrupted,
-              message: 'remote video recovery exhausted for ${reason.name}',
-            ),
+        case RemoteVideoRecoveryStep.giveUp:
+          // 🔴 13.12.2026 (звонок Android ↔ iPhone по плохой сети): раньше
+          // здесь был `_failCallAndNotifyRemote` — если первые кадры видео
+          // собеседника не приходили 3 с × 3 попытки, звонок КЛАЛСЯ целиком,
+          // хотя голос шёл. В журнале Xiaomi — звонки по 11–19 с и
+          // перезвоны. Видео — не повод рвать разговор: перестаём его
+          // «чинить», звонок идёт дальше; пришли кадры — видео снова на
+          // экране (renderingFrames сбрасывает счётчик попыток), а за
+          // застывшим посреди звонка видео следит сама сессия
+          // (`WebRtcCallSession` — заминка входящего видео).
+          callOpLog(
+            'CallManager',
+            'remote_video_recovery_exhausted_keep_call',
+            fields: <String, Object?>{
+              'callId': snapshot.callId,
+              'failureReason': reason.name,
+              'attempt': _remoteVideoRecoveryAttempts,
+            },
           );
           break;
       }

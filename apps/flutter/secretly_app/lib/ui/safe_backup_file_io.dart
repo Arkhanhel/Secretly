@@ -8,6 +8,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'ios_file_export.dart';
+
 const secretlyBackupFileExtension = 'secretly-backup';
 
 enum SafeBackupFileCandidateLocation { appLocal, downloads, externalFolder }
@@ -179,6 +181,19 @@ Future<bool> exportSafeBackupFile({
   final source = File(sourcePath);
   if (!await source.exists()) {
     throw StateError('Backup file is missing');
+  }
+
+  if (Platform.isIOS) {
+    // А0 (12.12.2026): папка приложения на iPhone больше не видна в «Файлах»,
+    // и копия в `Documents/safe_backups` пропала бы из глаз. Системное окно:
+    // «Сохранить в Файлы», iCloud Drive, AirDrop — куда выберет человек.
+    final result = await exportFileOnIos(
+      source: source,
+      fileName: _withBackupExtension(suggestedFileName),
+    );
+    final saved = result.savedPath;
+    if (saved != null && saved.isNotEmpty) await onSavedPath?.call(saved);
+    return result.done;
   }
 
   try {

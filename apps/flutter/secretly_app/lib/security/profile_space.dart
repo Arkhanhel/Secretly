@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+import 'package:shared_preferences_platform_interface/types.dart';
 
 import 'serialized_secure_storage.dart';
 
@@ -95,8 +97,58 @@ class ProfileSpaceRuntime {
     }
   }
 
-  /// Настройки пространства нельзя стереть снаружи (их префикс недоступен из
-  /// другого пространства), поэтому стирание откладывается до ближайшего входа.
+  /// Общий префикс настроек пакета `shared_preferences` (оба пространства).
+  static const String _legacyPrefsRoot = 'flutter.';
+
+  /// Настройки замка приложения (`AppSecurityManager`, префикс
+  /// `security_lock_`): по ним шлюз решает, спрашивать ли PIN и есть ли код
+  /// принуждения. Они общие, как и сам PIN, и стирание профиля их не трогает.
+  static const String _lockPrefsPrefix = '${_legacyPrefsRoot}security_lock_';
+
+  /// Принадлежит ли сырой ключ настроек пространству [space].
+  @visibleForTesting
+  static bool prefsKeyBelongsTo(ProfileSpace space, String rawKey) {
+    if (space == ProfileSpace.alt) return rawKey.startsWith(altPrefsPrefix);
+    return rawKey.startsWith(_legacyPrefsRoot) &&
+        !rawKey.startsWith(altPrefsPrefix) &&
+        !rawKey.startsWith(_lockPrefsPrefix);
+  }
+
+  /// А0 (12.12.2026): стирает настройки ОДНОГО пространства сразу, по сырым
+  /// ключам, из любого пространства.
+  ///
+  /// 🔴 Раньше было `SharedPreferences.clear()` — он стирает всё под префиксом
+  /// `flutter.`, а настройки обманки (`flutter.s.alt.`) и замка лежат под
+  /// ним же: стирание настоящего профиля из замка приложения уносило и
+  /// обманку (она открывалась как новая установка), и замок (следующий запуск
+  /// снимал код принуждения и открывал пустой настоящий профиль). А из шлюза
+  /// стирание откладывалось до следующего входа, и настройки настоящего
+  /// профиля — с номером устройства и профиля — лежали всё время обманки.
+  static Future<void> wipePrefsOf(ProfileSpace space) async {
+    final store = SharedPreferencesStorePlatform.instance;
+    final all = await store.getAllWithParameters(
+      GetAllParameters(filter: PreferencesFilter(prefix: _legacyPrefsRoot)),
+    );
+    final keys = all.keys
+        .where((k) => prefsKeyBelongsTo(space, k))
+        .toSet();
+    if (keys.isNotEmpty) {
+      await store.clearWithParameters(
+        ClearParameters(
+          filter: PreferencesFilter(prefix: _legacyPrefsRoot, allowList: keys),
+        ),
+      );
+    }
+    if (_entered && _active == space) {
+      // Экземпляр текущего пространства держит прежние значения в памяти.
+      try {
+        await (await SharedPreferences.getInstance()).reload();
+      } catch (_) {}
+    }
+  }
+
+  /// Метка отложенного стирания — от сборок до А0. Новые сборки стирают сразу
+  /// ([wipePrefsOf]); метку только дочитывают при входе.
   static Future<void> markPrefsWipePending(ProfileSpace space) =>
       _rawStore().setBool(_prefsWipeKey(space), true);
 
@@ -140,7 +192,7 @@ class ProfileSpaceRuntime {
     _entered = true;
     if (await _takePrefsWipePending(space)) {
       try {
-        await (await SharedPreferences.getInstance()).clear();
+        await wipePrefsOf(space);
       } catch (_) {}
     }
   }

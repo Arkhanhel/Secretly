@@ -152,8 +152,12 @@
 			</dict>
 		</dict>
 	</array>
+	<!-- А0 (12.12.2026): папка приложения НЕ видна в «Файлах» и в Finder —
+	     там лежали база, папка обманки кода принуждения и портреты собеседников.
+	     «Сохранить в Файлы» и экспорт копии идут через системное окно
+	     (lib/ui/ios_file_export.dart). Открытие файлов «на месте» не меняется. -->
 	<key>UIFileSharingEnabled</key>
-	<true/>
+	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>UIBackgroundModes</key>

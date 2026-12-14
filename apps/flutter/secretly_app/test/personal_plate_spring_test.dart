@@ -44,18 +44,21 @@ void main() {
   });
 
   group('отпустил палец', () {
-    test('бросок вниз открывает даже с малого хода', () {
-      expect(personalReleaseOpens(0.1, 900), isTrue);
-      expect(personalReleaseOpens(0.03, 900), isFalse);
+    // 05.12.2026 (строка 4b, владелец: «чтобы больше нужно было усилий,
+    // как в Telegram»): бросок открывает только после четверти хода.
+    test('бросок вниз открывает после четверти хода', () {
+      expect(personalReleaseOpens(0.3, 900), isTrue);
+      expect(personalReleaseOpens(0.2, 900), isFalse);
+      expect(personalReleaseOpens(0.3, 600), isFalse);
     });
 
     test('бросок вверх закрывает даже почти открытую', () {
       expect(personalReleaseOpens(0.95, -500), isFalse);
     });
 
-    test('без броска — по середине хода', () {
-      expect(personalReleaseOpens(0.49, 0), isFalse);
-      expect(personalReleaseOpens(0.5, 0), isTrue);
+    test('без броска — после 60 % хода', () {
+      expect(personalReleaseOpens(0.59, 0), isFalse);
+      expect(personalReleaseOpens(0.6, 0), isTrue);
       expect(personalReleaseOpens(1.4, 100), isTrue);
     });
   });

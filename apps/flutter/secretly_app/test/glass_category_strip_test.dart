@@ -14,6 +14,7 @@ import 'package:flutter/services.dart' show FontLoader, rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:secretly_app/ui/glass/glass_category_strip.dart';
 import 'package:secretly_app/ui/glass/glass_strip_layout.dart';
+import 'package:secretly_app/ui/widgets/frosted_header_island.dart';
 
 final String? _shots = Platform.environment['SECRETLY_SHOTS'];
 
@@ -325,5 +326,33 @@ void main() {
         .whereType<BoxDecoration>()
         .where((d) => d.color?.toARGB32() == const Color(0xFF8B5CF6).withValues(alpha: 0.20).toARGB32());
     expect(tinted, isEmpty, reason: 'без заливки цветом темы');
+  });
+
+  testWidgets('matte: пластина матовая, как острова шапки чата', (t) async {
+    Future<FrostedHeaderIsland> plate({required bool matte}) async {
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GlassCategoryStrip(
+              items: const [GlassStripItem(label: 'А'), GlassStripItem(label: 'Б')],
+              selected: 0,
+              onSelect: (_) {},
+              matte: matte,
+            ),
+          ),
+        ),
+      );
+      return t.widget<FrostedHeaderIsland>(find.byType(FrostedHeaderIsland));
+    }
+
+    expect((await plate(matte: true)).forceMatte, isTrue);
+    expect((await plate(matte: false)).forceMatte, isFalse);
+  });
+
+  test('🔴 сторож: полоса тем в чате матовая', () {
+    final chat = File('lib/ui/chat_screen.dart').readAsStringSync();
+    final at = chat.indexOf('Widget _buildTopicBar()');
+    final bar = chat.substring(at, chat.indexOf('return SizedBox(', at));
+    expect(bar, contains('matte: true,'));
   });
 }

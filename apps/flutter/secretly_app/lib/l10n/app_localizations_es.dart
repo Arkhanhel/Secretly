@@ -1474,7 +1474,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get safeBackupPreviewTitle => 'Vista previa de la copia:';
 
   @override
-  String get safeBackupSavedToFiles => 'Copia guardada en Secretly Files';
+  String get safeBackupSavedToFiles => 'Copia de seguridad guardada';
 
   @override
   String get safeBackupExportCanceled => 'Exportación de copia cancelada';
@@ -8834,6 +8834,9 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get appBackdropAmber => 'Ámbar';
+
+  @override
+  String get appBackdropSilver => 'Plateado';
 
   @override
   String mvCounter(int current, int total) {

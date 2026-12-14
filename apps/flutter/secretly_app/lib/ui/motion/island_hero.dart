@@ -21,7 +21,12 @@
 ///   сжатие, новое проявляется), как «логотип ⇄ ✕ число».
 ///
 /// Острова не ездят вместе со страницей: рамки берутся «в покое», без сдвига
-/// перехода. Остров без пары на другой стороне уезжает со своей страницей.
+/// перехода. Остров без пары на другой стороне уезжает со своей страницей —
+/// кроме полос под шапкой ([IslandSlot.popIn]: папки списка чатов, темы
+/// комнаты): на открывающейся странице такая полоса стоит на месте и
+/// «булькает» той же пружиной и пульсом, что и острова шапки (06.12.2026,
+/// владелец: «с профиля зашёл в список чатов, где есть папки, — островок при
+/// переходе на страницу должен так же булькнуть, как главные островки»).
 ///
 /// Только iPhone в движении v2 (на Android профиль собеседника въезжает
 /// кругом раскрытия, стекло поверх — пропущенные кадры). Выключатель —
@@ -62,6 +67,25 @@ bool get islandHeroActive =>
 /// Места островов, которые перетекают друг в друга.
 const List<String> kIslandSlotIds = ['top.leading', 'top.center', 'top.trailing'];
 
+/// Место полосы под шапкой (папки, темы комнаты). Пары у неё нет — она
+/// «булькает» на месте ([IslandSlot.popIn]).
+const String kIslandStripSlotId = 'pinned.strip';
+
+/// Выключатель «булька» полос под шапкой при переходе страниц. `false` —
+/// полоса въезжает вместе со своей страницей, как до 06.12.2026.
+const bool kIslandStripPop = true;
+
+/// Выключатель «булька» среднего острова главной без пары (06.12.2026,
+/// владелец: «при возврате на главную — Чаты или Комнаты — вверху не
+/// анимируется островок с названием, нужно вместе с другими островками»).
+/// У своего профиля среднего острова нет: левый и правый перетекают, а
+/// «Чаты»/«Комнаты» появлялись сразу. `false` — как до 06.12.2026.
+const bool kIslandCenterPop = true;
+
+/// С какого размера полоса «булькает» в свой (доля; дальше пружина
+/// [Springs.island] с перелётом за 1).
+const double kIslandPopFrom = 0.88;
+
 Alignment _alignmentOf(String id) => switch (id) {
   'top.leading' => Alignment.centerLeft,
   'top.trailing' => Alignment.centerRight,
@@ -86,7 +110,14 @@ class IslandSlot extends StatefulWidget {
     this.canFly,
     this.matte = false,
     this.unfoldOnReturn = false,
+    this.popIn = false,
   });
+
+  /// Остров без пары (полоса папок, темы): на открывающейся странице стоит
+  /// на месте и «булькает» — растёт пружиной из [kIslandPopFrom] с перелётом
+  /// и пульсом, вместе с перетеканием островов шапки. Пластину рисует сам
+  /// [flight] (обычно [flight] == [child]).
+  final bool popIn;
 
   /// Возврат на страницу со страницы островов, где пары этому острову нет
   /// (профиль собеседника, сведения о комнате → чат): остров прячется,
@@ -284,6 +315,26 @@ class IslandMorphPair {
       fromMatte = _from.widget.matte,
       toMatte = _to.widget.matte,
       unfold = false,
+      pop = false,
+      plated = false,
+      avatarFlight = null,
+      rtl = false;
+
+  /// Остров без пары «булькает» на месте ([IslandSlot.popIn]).
+  IslandMorphPair._pop(_IslandSlotState slot, Rect rect, {this.plated = false})
+    : id = slot.widget.id,
+      _from = slot,
+      _to = slot,
+      fromRect = rect,
+      toRect = rect,
+      fromContent = slot._flightContent,
+      toContent = slot._flightContent,
+      fromRadius = slot.widget.radius,
+      toRadius = slot.widget.radius,
+      fromMatte = slot.widget.matte,
+      toMatte = slot.widget.matte,
+      unfold = false,
+      pop = true,
       avatarFlight = null,
       rtl = false;
 
@@ -308,7 +359,9 @@ class IslandMorphPair {
       toRadius = slot.widget.radius,
       fromMatte = slot.widget.matte,
       toMatte = slot.widget.matte,
-      unfold = true;
+      unfold = true,
+      pop = false,
+      plated = false;
 
   final String id;
   final _IslandSlotState _from;
@@ -324,6 +377,13 @@ class IslandMorphPair {
 
   /// Разворот из аватара ([IslandSlot.unfoldOnReturn]).
   final bool unfold;
+
+  /// «Бульк» на месте ([IslandSlot.popIn]).
+  final bool pop;
+
+  /// «Бульк» острова шапки: [toContent] без пластины, её рисует переход
+  /// (у полос [IslandSlot.popIn] пластина внутри содержимого).
+  final bool plated;
 
   /// Анимация уходящей страницы: пока она идёт, аватар рисует летящий Hero —
   /// в пластине на его месте пусто.
@@ -344,13 +404,41 @@ class _Flight {
     OverlayState overlay, {
     Animation<double>? gesture,
     OverlayEntry? under,
+    OverlayEntry? popBelow,
   }) : _gesture = gesture {
     for (final p in pairs) {
       p._from.hidden = true;
       p._to.hidden = true;
     }
-    final morph = [for (final p in pairs) if (!p.unfold) p];
+    final morph = [for (final p in pairs) if (!p.unfold && !p.pop) p];
     final unfold = [for (final p in pairs) if (p.unfold) p];
+    final pops = [for (final p in pairs) if (p.pop) p];
+    if (pops.isNotEmpty) {
+      final e = OverlayEntry(
+        builder: (context) => IgnorePointer(
+          child: AnimatedBuilder(
+            animation: _c,
+            builder: (context, _) => Stack(
+              children: [
+                for (final p in pops)
+                  IslandPopPlate(
+                    key: ObjectKey(p._to),
+                    pair: p,
+                    progress: _c.value,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+      _entries.add(e);
+      // Возврат: полоса — на своей странице, под уходящей (та уезжает над
+      // ней), а не поверх всего.
+      overlay.insert(
+        e,
+        below: popBelow != null && popBelow.mounted ? popBelow : null,
+      );
+    }
     if (morph.isNotEmpty) {
       final e = OverlayEntry(
         builder: (context) => IgnorePointer(
@@ -545,8 +633,63 @@ class IslandMorph extends NavigatorObserver {
         }
       }
     }
+    // Полосы без пары на открывающейся странице «булькают» на месте.
+    OverlayEntry? popBelow;
+    if (kIslandStripPop && _find(isFrom) != null) {
+      for (final s in _slots.toList()) {
+        if (!s.mounted || !s.widget.popIn || !isTo(s) || !s._canFly) continue;
+        if (pairs.any((p) => p._to == s)) continue;
+        final box = s.context.findRenderObject();
+        if (box is! RenderBox ||
+            !box.attached ||
+            !box.hasSize ||
+            box.size.isEmpty) {
+          continue;
+        }
+        final rect = islandRestRect(box, host);
+        if (rect == null) continue;
+        pairs.add(IslandMorphPair._pop(s, rect));
+      }
+      final entries = popRoute is OverlayRoute
+          ? popRoute.overlayEntries
+          : const <OverlayEntry>[];
+      if (entries.isNotEmpty && entries.first.mounted) {
+        popBelow = entries.first;
+      }
+    }
+    // Средний остров главной без пары (свой профиль → Чаты/Комнаты):
+    // «булькает» на месте вместе с перетекающими соседями.
+    if (kIslandCenterPop && pairs.isNotEmpty) {
+      for (final s in _slots.toList()) {
+        if (!s.mounted ||
+            s.widget.popIn ||
+            s.widget.id != 'top.center' ||
+            s.widget.tab == null ||
+            !isTo(s) ||
+            !s._canFly) {
+          continue;
+        }
+        if (pairs.any((p) => p._to == s || p._from == s)) continue;
+        final box = s.context.findRenderObject();
+        if (box is! RenderBox ||
+            !box.attached ||
+            !box.hasSize ||
+            box.size.isEmpty) {
+          continue;
+        }
+        final rect = islandRestRect(box, host);
+        if (rect == null) continue;
+        pairs.add(IslandMorphPair._pop(s, rect, plated: true));
+      }
+    }
     if (pairs.isEmpty) return;
-    _current = _Flight(pairs, overlay, gesture: gesture, under: under);
+    _current = _Flight(
+      pairs,
+      overlay,
+      gesture: gesture,
+      under: under,
+      popBelow: popBelow,
+    );
   }
 
   static bool _onRoute(_IslandSlotState s, Route<dynamic> route) =>
@@ -649,6 +792,64 @@ class IslandMorph extends NavigatorObserver {
         (s) => s._route == route && s.widget.tab == to,
       );
     });
+  }
+}
+
+/// «Бульк» острова без пары ([IslandSlot.popIn]): копия острова со своей
+/// пластиной стоит на месте «в покое» и растёт из [kIslandPopFrom] пружиной
+/// перехода с перелётом за 1, в начале — пульс капсулы, как у островов шапки.
+@visibleForTesting
+class IslandPopPlate extends StatefulWidget {
+  const IslandPopPlate({super.key, required this.pair, required this.progress});
+
+  final IslandMorphPair pair;
+
+  /// Ход пружины: 0 — сжата, 1 — в покое; бывает чуть за краями.
+  final double progress;
+
+  @override
+  State<IslandPopPlate> createState() => _IslandPopPlateState();
+}
+
+class _IslandPopPlateState extends State<IslandPopPlate> {
+  int _pulse = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() => _pulse++);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final r = widget.pair.toRect;
+    final scale = math.max(
+      0.05,
+      lerpDouble(kIslandPopFrom, 1, widget.progress)!,
+    );
+    return Positioned.fromRect(
+      rect: r,
+      child: CapsulePulse(
+        trigger: _pulse,
+        child: Transform.scale(
+          scale: scale,
+          child: SizedBox.fromSize(
+            size: r.size,
+            child: widget.pair.plated
+                ? _islandPlate(
+                    context,
+                    radius: widget.pair.toRadius.clamp(0.0, r.height / 2),
+                    height: r.height,
+                    matte: widget.pair.toMatte ? 1.0 : 0.0,
+                    child: widget.pair.toContent,
+                  )
+                : widget.pair.toContent,
+          ),
+        ),
+      ),
+    );
   }
 }
 

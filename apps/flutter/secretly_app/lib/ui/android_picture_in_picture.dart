@@ -72,6 +72,21 @@ class NativePictureInPicture {
     }
   }
 
+  /// iPhone: может ли камера снимать при свёрнутом видеозвонке (13.12.2026).
+  /// `false` на других платформах, на старых сборках без метода и при ошибке —
+  /// тогда камера при уходе в фон выключается, как раньше.
+  static Future<bool> isCameraInBackgroundSupported() async {
+    if (!Platform.isIOS) return false;
+    try {
+      return await _channel.invokeMethod<bool>(
+            'isCameraInBackgroundSupported',
+          ) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Returns true if the underlying OS supports native PiP for this app.
   static Future<bool> isSupported() async {
     if (!_isSupportedPlatform) return false;

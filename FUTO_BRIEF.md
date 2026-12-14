@@ -21,9 +21,10 @@ Counted on our own servers on 4 December 2026 with the queries in
 A profile is not a person and a device is not a user. One person with a phone
 and a laptop counts as two devices.
 
-The current release is 1.9.2, build 825 on phones and 830 on desktop.
-Development continues after 1.9.2. Test builds since then focus on performance
-and battery use, and the next store release will include that work.
+The current release is 1.9.4, build 1032 on phones (1.9.3, build 946, went
+out on 7 December 2026), and 1.9.2, build 830 on desktop. 1.9.4 closes leaks of
+the duress profile and stops the app from sending names in message metadata;
+see [CHANGELOG.md](CHANGELOG.md).
 
 We use no analytics or ad SDKs, so these server counts are the only figures we
 have. Store revenue since launch is under $250. All services run on one server,

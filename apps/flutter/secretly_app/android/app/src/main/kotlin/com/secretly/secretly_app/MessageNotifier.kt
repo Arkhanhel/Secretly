@@ -271,6 +271,35 @@ object MessageNotifier {
         )
     }
 
+    /**
+     * А0 (12.12.2026): смена профиля кодом принуждения или стирание.
+     *
+     * Убирает все уведомления приложения (свои и показанные системой из FCM)
+     * и ярлыки бесед: их подписи — имена собеседников настоящего профиля, и
+     * лаунчер, «Поделиться» и экран беседы показывали бы их в обманке. Ярлыки
+     * долгоживущие (`setLongLived`), поэтому снимаются и из кэша системы.
+     * Ярлыки, которые человек сам закрепил на рабочем столе, приложение убрать
+     * не может — это известное ограничение Android.
+     */
+    fun clearAllForSpaceSwitch(context: Context) {
+        try {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancelAll()
+        } catch (_: Exception) {
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return
+        try {
+            val ids = ShortcutManagerCompat.getShortcuts(
+                context,
+                ShortcutManagerCompat.FLAG_MATCH_DYNAMIC or ShortcutManagerCompat.FLAG_MATCH_CACHED,
+            ).map { it.id }.distinct()
+            ShortcutManagerCompat.removeAllDynamicShortcuts(context)
+            if (ids.isNotEmpty()) ShortcutManagerCompat.removeLongLivedShortcuts(context, ids)
+        } catch (_: Exception) {
+        }
+        // Без записи в журнал: след смены профиля не нужен даже в logcat.
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────
 
     private fun ensureChannel(context: Context, manager: NotificationManager) {

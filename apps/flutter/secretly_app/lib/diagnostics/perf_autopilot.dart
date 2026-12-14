@@ -21,6 +21,8 @@
 /// * `{"tap": [x, y]}`;
 /// * `{"tap_text": "Имя"}` — нажать на видимый текст;
 /// * `{"back": true}` — закрыть верхний экран;
+/// * `{"slow": 10}` — замедлить анимации в N раз (1 — как обычно), чтобы
+///   системный снимок экрана поймал середину перехода;
 /// * `{"dump": true}` — видимые тексты с координатами в журнал;
 /// * `{"content_fps": false}` — выключить Э3а на лету (A/B);
 /// * `{"no_backdrop": true}` — опыт: острова без размытия.
@@ -134,6 +136,10 @@ abstract final class PerfAutopilot {
       final hit = _findText(s['tap_text'] as String);
       FrameStats.mark('ap tap_text ${s['tap_text']} -> ${hit ?? 'нет'}');
       if (hit != null) await _tap(hit);
+    }
+    if (s['slow'] != null) {
+      timeDilation = (s['slow'] as num).toDouble();
+      FrameStats.mark('ap slow $timeDilation');
     }
     if (s['back'] == true) {
       final nav = _topNavigator();

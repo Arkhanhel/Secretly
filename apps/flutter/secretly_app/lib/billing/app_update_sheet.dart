@@ -29,6 +29,15 @@ const String _kPlayUrl =
     'https://play.google.com/store/apps/details?id=com.secretly.secretly_app';
 const String _kSiteUrl = 'https://www.secretlyapp.com';
 
+/// Страница приложения в App Store (06.12.2026: iPhone раньше вёл на сайт).
+const String _kAppStoreUrl = 'https://apps.apple.com/app/id6760417329';
+
+/// Куда ведёт «Обновить», если сервер не дал `update_url`: Play — Android,
+/// App Store — iPhone и iPad, сайт — компьютеры.
+@visibleForTesting
+String updateStoreFallbackUrl({required bool android, required bool ios}) =>
+    android ? _kPlayUrl : (ios ? _kAppStoreUrl : _kSiteUrl);
+
 String _t(BuildContext context, {required String ru, required String en}) =>
     Localizations.localeOf(context).languageCode == 'ru' ? ru : en;
 
@@ -69,7 +78,10 @@ Future<bool> maybeShowUpdateNudge(
 Future<void> _openStore(String? configuredUrl) async {
   final url = (configuredUrl != null && configuredUrl.isNotEmpty)
       ? configuredUrl
-      : (Platform.isAndroid ? _kPlayUrl : _kSiteUrl);
+      : updateStoreFallbackUrl(
+          android: Platform.isAndroid,
+          ios: Platform.isIOS,
+        );
   final uri = Uri.tryParse(url);
   if (uri == null) return;
   try {

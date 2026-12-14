@@ -318,6 +318,28 @@ void main() {
     expect(half.otkHygieneFor('d7'), half.otkHygieneFor('d7'));
   });
 
+  test('Э4: отказ от SKS1 только под подписанной долей', () {
+    expect(PrekeyFlags.defaults.legacyWireRejectFor('dev'), isFalse);
+    const all = PrekeyFlags(legacyWireRejectShare: 100);
+    expect(all.legacyWireRejectFor('dev'), isTrue);
+    expect(all.legacyWireRejectFor(' '), isFalse);
+    final viaConfig = PrekeyFlags.fromConfigResponse({
+      'prekeys': {'legacy_wire_reject_share': 100},
+    }, verified: true);
+    expect(viaConfig.legacyWireRejectFor('dev'), isTrue);
+    expect(
+        PrekeyFlags.fromConfigResponse({
+          'prekeys': {'legacy_wire_reject_share': 100},
+        }, verified: false).legacyWireRejectFor('dev'),
+        isFalse);
+    // Своя доля: не совпадает с долей гигиены OTK на тех же устройствах.
+    const half = PrekeyFlags(legacyWireRejectShare: 50, otkHygieneShare: 50);
+    final differs = List.generate(
+            200, (i) => half.legacyWireRejectFor('d$i') != half.otkHygieneFor('d$i'))
+        .where((x) => x);
+    expect(differs, isNotEmpty);
+  });
+
   test('пополнение: неизвестно — 20, меньше 20 — до 100, иначе 0', () {
     expect(otkTopUpCount(null), 20);
     expect(otkTopUpCount(0), 100);

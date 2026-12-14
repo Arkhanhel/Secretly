@@ -488,6 +488,22 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
       
     VideoProcessingAdapter *videoProcessingAdapter = [[VideoProcessingAdapter alloc] initWithRTCVideoSource:videoSource];
     self.videoCapturer = [[RTCCameraVideoCapturer alloc] initWithDelegate:videoProcessingAdapter];
+#if TARGET_OS_IOS
+    // Secretly (13.12.2026): камера при свёрнутом видеозвонке. Без этого iOS
+    // останавливает съёмку, как только приложение уходит в окно «картинка в
+    // картинке» или на домашний экран, — у собеседника видео пропадает.
+    // Приложениям с фоновым режимом `voip`, собранным с iOS 18 SDK и новее,
+    // система разрешает съёмку в многозадачности без отдельного разрешения
+    // Apple (свойство isMultitaskingCameraAccessSupported). Где не
+    // поддерживается — всё как раньше.
+    if (@available(iOS 16.0, *)) {
+      AVCaptureSession* session = self.videoCapturer.captureSession;
+      if (session.isMultitaskingCameraAccessSupported) {
+        session.multitaskingCameraAccessEnabled = YES;
+        NSLog(@"Secretly: multitasking camera access enabled");
+      }
+    }
+#endif
       
     AVCaptureDeviceFormat* selectedFormat = [self selectFormatForDevice:videoDevice
                                                             targetWidth:targetWidth

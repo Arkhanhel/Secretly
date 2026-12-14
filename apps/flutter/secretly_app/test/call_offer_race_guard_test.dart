@@ -1259,6 +1259,19 @@ void main() {
       },
     );
 
+    // 13.12.2026: видео не приходит — звонок не кладём (раньше failCall).
+    test('waiting-track failure never ends the call', () {
+      for (var attempts = 2; attempts < 6; attempts++) {
+        expect(
+          CallManager.selectRemoteVideoRecoveryStep(
+            reason: RemoteVideoFailureReason.waitingForTrackTimeout,
+            attemptsSoFar: attempts,
+          ),
+          RemoteVideoRecoveryStep.giveUp,
+        );
+      }
+    });
+
     test('starts renderer failure with local renderer recovery', () {
       expect(
         CallManager.selectRemoteVideoRecoveryStep(
@@ -1307,25 +1320,25 @@ void main() {
     );
 
     test(
-      'fails call after renderer-no-frames recovery ladder is exhausted',
+      'gives up video (keeps the call) after renderer-no-frames ladder is exhausted',
       () {
         expect(
           CallManager.selectRemoteVideoRecoveryStep(
             reason: RemoteVideoFailureReason.rendererNoFrames,
             attemptsSoFar: 3,
           ),
-          RemoteVideoRecoveryStep.failCall,
+          RemoteVideoRecoveryStep.giveUp,
         );
       },
     );
 
-    test('fails call after renderer-binding recovery ladder is exhausted', () {
+    test('gives up video (keeps the call) after renderer-binding ladder is exhausted', () {
       expect(
         CallManager.selectRemoteVideoRecoveryStep(
           reason: RemoteVideoFailureReason.rendererBindingTimeout,
           attemptsSoFar: 3,
         ),
-        RemoteVideoRecoveryStep.failCall,
+        RemoteVideoRecoveryStep.giveUp,
       );
     });
   });

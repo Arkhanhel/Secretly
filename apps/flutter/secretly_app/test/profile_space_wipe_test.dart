@@ -13,6 +13,7 @@ import 'package:secretly_app/security/serialized_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 // Э2: стирание пространства профиля. Стирается ровно одно пространство —
 // база, файлы профиля, его секреты и настройки; соседнее пространство и
@@ -162,11 +163,83 @@ void main() {
     expect(await storage.read(key: 'secretly/db_passphrase_v1'), isNull);
     SerializedSecureStorage.spacePrefix = '';
 
-    // Настройки обманки стираются при ближайшем входе в неё.
+    // А0: настройки обманки стираются сразу; при входе их уже нет.
     await ProfileSpaceRuntime.enter(ProfileSpace.alt, resetPrefs: true);
     expect(
       (await SharedPreferences.getInstance()).getString('profile_id'),
       isNull,
     );
+  });
+
+  group('А0: настройки стираются сразу и только свои', () {
+    Future<Map<String, Object>> raw() =>
+        SharedPreferencesStorePlatform.instance.getAll();
+
+    setUp(() async {
+      // ignore: invalid_use_of_visible_for_testing_member
+      SharedPreferences.resetStatic();
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'profile_id': 'real',
+        'device_id': 'dev-real',
+        's.alt.profile_id': 'decoy',
+        'security_lock_enabled_v1_app': true,
+        'security_lock_method_v1_app': 'password',
+      });
+    });
+
+    test('🔴 из замка приложения (main активен): обманка и замок целы',
+        () async {
+      await ProfileSpaceRuntime.enter(ProfileSpace.main);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('profile_id'), 'real');
+
+      await ProfileSpaceWipe.wipe(ProfileSpace.main);
+
+      final left = await raw();
+      expect(left.containsKey('flutter.profile_id'), isFalse);
+      expect(left.containsKey('flutter.device_id'), isFalse);
+      expect(left['flutter.s.alt.profile_id'], 'decoy');
+      expect(left['flutter.security_lock_enabled_v1_app'], isTrue);
+      expect(left['flutter.security_lock_method_v1_app'], 'password');
+      expect(prefs.getString('profile_id'), isNull, reason: 'кэш перечитан');
+    });
+
+    test('🔴 из шлюза (пространство ещё не выбрано): сразу, без метки',
+        () async {
+      await ProfileSpaceWipe.wipe(ProfileSpace.main);
+
+      final left = await raw();
+      expect(left.containsKey('flutter.profile_id'), isFalse);
+      expect(left['flutter.s.alt.profile_id'], 'decoy');
+      expect(left['flutter.security_lock_enabled_v1_app'], isTrue);
+      expect(
+        await SharedPreferencesAsync().getBool(
+          'secretly_space_prefs_wipe_v1_main',
+        ),
+        isNull,
+        reason: 'метки «было стирание» на диске не остаётся',
+      );
+    });
+
+    test('стирание обманки не трогает настоящий профиль и замок', () async {
+      await ProfileSpaceRuntime.enter(ProfileSpace.main);
+      await ProfileSpaceWipe.wipe(ProfileSpace.alt);
+
+      final left = await raw();
+      expect(left.containsKey('flutter.s.alt.profile_id'), isFalse);
+      expect(left['flutter.profile_id'], 'real');
+      expect(left['flutter.security_lock_enabled_v1_app'], isTrue);
+    });
+
+    test('метка от старой сборки дочищается при входе — тоже точечно',
+        () async {
+      await ProfileSpaceRuntime.markPrefsWipePending(ProfileSpace.main);
+      await ProfileSpaceRuntime.enter(ProfileSpace.main);
+
+      final left = await raw();
+      expect(left.containsKey('flutter.profile_id'), isFalse);
+      expect(left['flutter.s.alt.profile_id'], 'decoy');
+      expect(left['flutter.security_lock_enabled_v1_app'], isTrue);
+    });
   });
 }

@@ -45,6 +45,7 @@ import 'motion/marmalade_icons.dart';
 import 'motion/motion.dart';
 import 'motion/press_feedback.dart';
 import 'motion/rolling_text.dart';
+import 'motion/spring_page_enter.dart';
 import 'motion/spring_value.dart';
 import 'own_device_removed_banner.dart';
 import 'server_auth_alert_banner.dart';
@@ -70,6 +71,8 @@ import 'shared_audio_controls.dart';
 import 'theme_transition.dart';
 import 'wave1_l10n.dart';
 import 'widgets/heart_beat_icon.dart';
+import 'widgets/app_background.dart' show AppBackground;
+import 'app_backdrop.dart' show SilverChrome, isSilverBackdrop;
 import 'widgets/apple_menu.dart';
 import 'home/home_islands.dart';
 import 'home/home_shell_scope.dart';
@@ -161,10 +164,37 @@ double personalReleaseVelocity(
 /// Бросок решает раньше положения.
 @visibleForTesting
 bool personalReleaseOpens(double r, double fingerVelocity) {
+  if (kPersonalRow4b) {
+    // Как у Telegram: лёгким касанием не открыть — бросок только после
+    // четверти хода, положение — после 60 %.
+    if (fingerVelocity > 700 && r > 0.25) return true;
+    if (fingerVelocity < -350) return false;
+    return r >= 0.6;
+  }
   if (fingerVelocity > 450 && r > 0.04) return true;
   if (fingerVelocity < -350) return false;
   return r >= 0.5;
 }
+
+/// «Личные» строкой (05.12.2026, макет «Личные — открытие», вариант 4b
+/// «Строка»): обычная строка чата 68 pt, серый системный аватар с белым
+/// замком; справа вместо шеврона — настройки с меню у самого значка. Строка
+/// лежит под списком: список отъезжает, она выходит с половинной скоростью,
+/// аватар подрастает, замок опускается на место. Ход пальца 130 pt на 68 pt
+/// строки — тянуть труднее, как у Telegram. Откат: `false` — прежняя плашка.
+const bool kPersonalRow4b = true;
+
+/// Высота строки «Личных» (как строка чата).
+/// Строка «как в Telegram» (06.12.2026, владелец: «увеличь и подровняй
+/// кружок, чтобы было как в чатах»): той же высоты, что строки чатов (76),
+/// кружок — размера портрета (60).
+const double kPersonalRowHeight = kChatListTelegramRows ? 76 : 68;
+
+/// «Жидкость» в строке «Личных» (06.12.2026, владелец: «анимацию с цветом
+/// для фото, как у нас была раньше»): цвет наливается по строке волной за
+/// пальцем, при открытии собирается в каплю и падает в кружок — кружок
+/// окрашивается и делает «плюх». Как у прежней плашки. `false` — без неё.
+const bool kPersonalRowLiquid = true;
 
 class ChatsScreen extends StatefulWidget {
   const ChatsScreen({
@@ -194,7 +224,7 @@ class _ChatsScreenState extends State<ChatsScreen>
   // проходил ~330 pt, а плашка росла на 88), отпускание — пружина островов
   // со скоростью пальца, дальше открытой — резина iOS (плашка тянется и
   // пружинит назад), в момент открытия — пульс капсулы.
-  static const double _kPersonalTravelIos = 120;
+  static const double _kPersonalTravelIos = kPersonalRow4b ? 130 : 120;
 
   /// Сколько ещё тянется дальше открытой (резина), в единицах хода.
   static const double _kPersonalStretchMax = 90;
@@ -641,22 +671,25 @@ class _ChatsScreenState extends State<ChatsScreen>
       mainAxisSize: MainAxisSize.min,
       children: [
         if (controller.customChatFolders.isNotEmpty)
-          _ChatsFolderTabStrip(
-            activeFolder: _activeFolder,
-            folders: controller.customChatFolders,
-            allLabel: wave1Text(
-              context,
-              ru: 'Все',
-              en: 'All',
-              uk: 'Усі',
-              es: 'Todos',
-              pt: 'Todos',
-              ptBr: 'Todos',
-              fr: 'Tous',
-              de: 'Alle',
+          _foldersStripSlot(
+            context,
+            _ChatsFolderTabStrip(
+              activeFolder: _activeFolder,
+              folders: controller.customChatFolders,
+              allLabel: wave1Text(
+                context,
+                ru: 'Все',
+                en: 'All',
+                uk: 'Усі',
+                es: 'Todos',
+                pt: 'Todos',
+                ptBr: 'Todos',
+                fr: 'Tous',
+                de: 'Alle',
+              ),
+              onSelect: _setActiveFolder,
+              onFolderLongPress: _openFolderChipMenu,
             ),
-            onSelect: _setActiveFolder,
-            onFolderLongPress: _openFolderChipMenu,
           ),
         // Музыка, звонок и звонок в комнате — одна «жидкая» пластина
         // (23.11.2026).
@@ -671,6 +704,32 @@ class _ChatsScreenState extends State<ChatsScreen>
     );
   }
 
+  /// Полоса папок «булькает» при переходе на список чатов вместе с
+  /// островами шапки (06.12.2026, владелец). Только у открытого раздела
+  /// «Чаты» главной.
+  Widget _foldersStripSlot(BuildContext context, Widget strip) {
+    final home = HomeShellScope.maybeOf(context);
+    if (home == null) return strip;
+    return IslandSlot(
+      id: kIslandStripSlotId,
+      radius: 0,
+      popIn: true,
+      tab: HomeTab.chats,
+      enabled: home.tab == HomeTab.chats,
+      flight: strip,
+      child: strip,
+    );
+  }
+
+  /// Место папки в полосе ['all', ...папки] — для стороны въезда страницы.
+  int _folderIndexOf(String folder) {
+    if (folder == 'all') return 0;
+    final i = widget.controller.customChatFolders.indexWhere(
+      (f) => f.id == folder,
+    );
+    return i < 0 ? 0 : i + 1;
+  }
+
   Future<void> _setActiveFolder(String folder) async {
     if (_activeFolder == folder) return;
     // Pick the page-slide direction from the tab order ['all', ...folders].
@@ -680,6 +739,7 @@ class _ChatsScreenState extends State<ChatsScreen>
     ];
     final oldIdx = ids.indexOf(_activeFolder);
     final newIdx = ids.indexOf(folder);
+    if (kSpringPageEnter) _listMotion.reset();
     setState(() {
       if (oldIdx >= 0 && newIdx >= 0) {
         _folderNavDir = newIdx >= oldIdx ? 1 : -1;
@@ -761,7 +821,7 @@ class _ChatsScreenState extends State<ChatsScreen>
     return [...list.sublist(0, at), row, ...list.sublist(at)];
   }
 
-  /// Строка «Secretly ✓» — та же раскладка, что у обычной строки (аватар 52,
+  /// Строка «Secretly ✓» — та же раскладка, что у обычной строки (портрет,
   /// имя, время, превью, счётчик). Ни выбора, ни удаления: долгое нажатие —
   /// только «Без звука» и «Прочитано»; смахивание на iPhone — «Без звука».
   Widget _buildOfficialTile(BuildContext context, Conversation c) {
@@ -795,27 +855,35 @@ class _ChatsScreenState extends State<ChatsScreen>
         stamp: c.lastEventAtMs,
         unread: c.unreadCount,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          padding: EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: chatListRowPadV,
+          ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              const SizedBox(
-                width: 52,
-                height: 52,
-                child: OfficialChatAvatar(radius: 26),
+              SizedBox(
+                width: chatListAvatarSize,
+                height: chatListAvatarSize,
+                child: OfficialChatAvatar(radius: chatListAvatarSize / 2),
               ),
               const SizedBox(width: 12),
               Expanded(
                 child: SizedBox(
                   height: MediaQuery.textScalerOf(
                     context,
-                  ).scale(52).clamp(52.0, 96.0),
+                  ).scale(chatListAvatarSize).clamp(
+                    chatListAvatarSize,
+                    kChatListTelegramRows ? 120.0 : 96.0,
+                  ),
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Padding(
-                        padding: const EdgeInsets.only(top: 3),
+                        padding: EdgeInsets.only(
+                          top: kChatListTelegramRows ? 1 : 3,
+                        ),
                         child: Row(
                           children: [
                             Expanded(
@@ -846,14 +914,13 @@ class _ChatsScreenState extends State<ChatsScreen>
                           ],
                         ),
                       ),
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 3),
-                        child: Row(
+                      chatListSubtitleSlot(
+                        Row(
                           children: [
                             Expanded(
-                              child: Text(
+                              child: chatListPreviewAlign(Text(
                                 officialChatPreview(context, store.summary),
-                                maxLines: 1,
+                                maxLines: chatListPreviewLines,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 14.5,
@@ -861,7 +928,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                                       ? colors.previewOn
                                       : colors.previewOff,
                                 ),
-                              ),
+                              )),
                             ),
                             if (ListMotionController.enabled)
                               _AnimatedUnreadBadge(
@@ -1567,11 +1634,81 @@ class _ChatsScreenState extends State<ChatsScreen>
     }
   }
 
-  Future<void> _showPersonalQuickActions() async {
+  Future<void> _showPersonalQuickActions({Rect? anchor}) async {
     final protectionEnabled = widget.controller.security.isEnabled(
       SecurityLockScope.personal,
     );
-    final choice = await showFrostedPopup<String>(
+    // Строка 4b: меню выпадает у самого значка настроек, а не сверху экрана.
+    final String? choice;
+    if (anchor != null) {
+      final overlay =
+          Overlay.of(context).context.findRenderObject() as RenderBox?;
+      final size = overlay?.size ?? MediaQuery.sizeOf(context);
+      choice = await showAppMenu<String>(
+        context: context,
+        position: RelativeRect.fromRect(anchor, Offset.zero & size),
+        items: [
+          PopupMenuItem<String>(
+            value: 'security',
+            child: Row(
+              children: [
+                const Icon(AdaptiveIcons.lock_outline_rounded),
+                const SizedBox(width: 12),
+                Text(
+                  _menuLabel(
+                    context,
+                    ru: protectionEnabled
+                        ? 'Настроить защиту Личных'
+                        : 'Добавить пароль на Личные',
+                    en: protectionEnabled
+                        ? 'Manage Personal protection'
+                        : 'Add protection to Personal',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (protectionEnabled)
+            PopupMenuItem<String>(
+              value: 'lock_now',
+              child: Row(
+                children: [
+                  const Icon(AdaptiveIcons.lock_clock_rounded),
+                  const SizedBox(width: 12),
+                  Text(
+                    _menuLabel(
+                      context,
+                      ru: 'Заблокировать Личные сейчас',
+                      en: 'Lock Personal now',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      );
+    } else {
+      choice = await _showPersonalQuickActionsPopup(protectionEnabled);
+    }
+    if (!mounted || choice == null) {
+      return;
+    }
+    switch (choice) {
+      case 'security':
+        await openSecurityScopeSettings(
+          context: context,
+          controller: widget.controller,
+          scope: SecurityLockScope.personal,
+        );
+        return;
+      case 'lock_now':
+        await widget.controller.security.lockNow(SecurityLockScope.personal);
+        return;
+    }
+  }
+
+  Future<String?> _showPersonalQuickActionsPopup(bool protectionEnabled) {
+    return showFrostedPopup<String>(
       context: context,
       alignment: Alignment.topRight,
       builder: (context) {
@@ -1631,21 +1768,6 @@ class _ChatsScreenState extends State<ChatsScreen>
         );
       },
     );
-    if (!mounted || choice == null) {
-      return;
-    }
-    switch (choice) {
-      case 'security':
-        await openSecurityScopeSettings(
-          context: context,
-          controller: widget.controller,
-          scope: SecurityLockScope.personal,
-        );
-        return;
-      case 'lock_now':
-        await widget.controller.security.lockNow(SecurityLockScope.personal);
-        return;
-    }
   }
 
   Future<String?> _pickArchiveDestination() async {
@@ -3125,6 +3247,18 @@ class _ChatsScreenState extends State<ChatsScreen>
             // поднимаются на 2 (зазор под шапкой прежний, 4 pt).
             final appBarInset =
                 media.padding.top + kToolbarHeight - kTopIslandInset;
+            // «Серебристый» фон (05.12.2026): серебристая шапка и серые
+            // закреплённые, как у Telegram. `null` — обычный вид.
+            final silverDark = Theme.of(context).brightness == Brightness.dark;
+            final Color? silver =
+                isSilverBackdrop(AppBackground.scopeOf(context)?.backdrop)
+                ? SilverChrome.band(silverDark)
+                : null;
+            final silverBandHeight =
+                appBarInset +
+                (controller.customChatFolders.isNotEmpty
+                    ? _kFolderStripHeight
+                    : 0);
             final listTopGap = lerpDouble(
               _collapsedTopListGap,
               _expandedTopListGap,
@@ -3216,6 +3350,17 @@ class _ChatsScreenState extends State<ChatsScreen>
                   SizedBox(height: _kFolderStripHeight),
                 SizedBox(height: topGap),
               ];
+              // «Серебристый»: всё над чатами — серое до «Личных» и
+              // закреплённых, без чёрной щели под полосой шапки; уезжает
+              // вниз вместе с ними, край серого — низ последнего серого ряда.
+              if (silver != null) {
+                for (var k = 0; k < headerItems.length; k++) {
+                  headerItems[k] = ColoredBox(
+                    color: SilverChrome.band(silverDark),
+                    child: headerItems[k],
+                  );
+                }
+              }
               final showPersonalEntry = _personalRevealRaw > 0.001;
               final showEmptyPlaceholder = active.isEmpty;
               // See _convosEverLoaded: the very first load renders a spinner in
@@ -3288,6 +3433,33 @@ class _ChatsScreenState extends State<ChatsScreen>
                           // в момент открытия — пульс капсулы.
                           final stretch =
                               _personalSpring ? _personalStretch : 0.0;
+                          if (kPersonalRow4b && _personalSpring) {
+                            return _PersonalRow4b(
+                              reveal: _personalReveal,
+                              push: stretch,
+                              liquidDrop: _personalDropLatched
+                                  ? _personalDrop.value
+                                  : 0,
+                              background: silver != null
+                                  ? SilverChrome.pinned(silverDark)
+                                  : null,
+                              title: _menuLabel(
+                                context,
+                                ru: 'Личные',
+                                en: 'Personal',
+                              ),
+                              protectionEnabled: protectionEnabled,
+                              locked: personalLocked,
+                              menuTooltip: _menuLabel(
+                                context,
+                                ru: 'Меню Личных',
+                                en: 'Personal menu',
+                              ),
+                              onTap: _openPersonalChats,
+                              onMenuTap: (anchor) =>
+                                  _showPersonalQuickActions(anchor: anchor),
+                            );
+                          }
                           final sy = 1 + stretch / 88 * 0.42;
                           final sx = 1 - stretch / 88 * 0.035;
                           return Padding(
@@ -3578,9 +3750,9 @@ class _ChatsScreenState extends State<ChatsScreen>
                           stamp: c.lastEventAtMs,
                           unread: c.unreadCount,
                           child: Padding(
-                          padding: const EdgeInsets.symmetric(
+                          padding: EdgeInsets.symmetric(
                             horizontal: 16,
-                            vertical: 12,
+                            vertical: chatListRowPadV,
                           ),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.center,
@@ -3588,8 +3760,8 @@ class _ChatsScreenState extends State<ChatsScreen>
                               SizedBox(
                                 // Width is intrinsic: in selection mode the row
                                 // grows to fit [checkmark + photo]; otherwise it
-                                // is just the 52px avatar.
-                                height: 52,
+                                // is just the avatar.
+                                height: chatListAvatarSize,
                                 child: _ChatLeading(
                                   selectionMode: _selectionMode,
                                   selected: selected,
@@ -3610,13 +3782,17 @@ class _ChatsScreenState extends State<ChatsScreen>
                               Expanded(
                                 child: IosRowSeparator(
                                   // Тонкая линия iOS под строкой (04.12.2026).
+                                  bottomOverhang: chatListRowPadV,
                                   show: listIndex + 1 < active.length && !gapAfterPinned,
                                   child: SizedBox(
                                   // Крупный шрифт: строка растёт вместе с
-                                  // текстом (при обычном — прежние 52).
+                                  // текстом (при обычном — высота портрета).
                                   height: MediaQuery.textScalerOf(context)
-                                      .scale(52)
-                                      .clamp(52.0, 96.0),
+                                      .scale(chatListAvatarSize)
+                                      .clamp(
+                                        chatListAvatarSize,
+                                        kChatListTelegramRows ? 120.0 : 96.0,
+                                      ),
                                   child: Column(
                                     mainAxisAlignment:
                                         MainAxisAlignment.spaceBetween,
@@ -3624,7 +3800,9 @@ class _ChatsScreenState extends State<ChatsScreen>
                                         CrossAxisAlignment.stretch,
                                     children: [
                                       Padding(
-                                        padding: const EdgeInsets.only(top: 3),
+                                        padding: EdgeInsets.only(
+                                          top: kChatListTelegramRows ? 1 : 3,
+                                        ),
                                         child: Row(
                                           crossAxisAlignment:
                                               CrossAxisAlignment.center,
@@ -3709,16 +3887,14 @@ class _ChatsScreenState extends State<ChatsScreen>
                                           ],
                                         ),
                                       ),
-                                      Padding(
-                                        padding: const EdgeInsets.only(
-                                          bottom: 3,
-                                        ),
-                                        child: Row(
+                                      chatListSubtitleSlot(
+                                        Row(
                                           crossAxisAlignment:
                                               CrossAxisAlignment.center,
                                           children: [
                                             Expanded(
-                                              child: isTyping
+                                              child: chatListPreviewAlign(
+                                              isTyping
                                                   ? _ChatListTypingSubtitle(
                                                       controller: controller,
                                                       convoId: c.convoId,
@@ -3738,6 +3914,8 @@ class _ChatsScreenState extends State<ChatsScreen>
                                                       controller: controller,
                                                       convoId: c.convoId,
                                                       rowV2: kChatListRowV2,
+                                                      lines:
+                                                          chatListPreviewLines,
                                                       unreadCount:
                                                           c.unreadCount,
                                                       // Version by last-event
@@ -3760,6 +3938,7 @@ class _ChatsScreenState extends State<ChatsScreen>
                                                           subtitleFallback,
                                                     ),
                                                     ),
+                                              ),
                                             ),
                                             if (missedCallCount > 0) ...[
                                               const SizedBox(width: 6),
@@ -3806,11 +3985,19 @@ class _ChatsScreenState extends State<ChatsScreen>
                     // в «Сообщениях» iOS. Влево — «Без звука» и «Удалить», вправо —
                     // «Закрепить». На строках чатов это смахивание забирает свайп
                     // между разделами; на остальном экране он остаётся.
+                    // «Серебристый»: закреплённые — на сером, без зазора
+                    // после них (край серого и есть граница, как у Telegram).
+                    final silverPinned = silver != null && c.pinnedAtMs != null;
                     Widget motion(Widget row) => ListMotionItem(
                       key: ValueKey<String>('chat-motion-${c.convoId}'),
                       controller: _listMotion,
                       id: c.convoId,
-                      child: gapAfterPinned
+                      child: silverPinned
+                          ? ColoredBox(
+                              color: SilverChrome.pinned(silverDark),
+                              child: row,
+                            )
+                          : gapAfterPinned
                           ? Padding(
                               padding: const EdgeInsets.only(bottom: 6),
                               child: row,
@@ -3993,13 +4180,40 @@ class _ChatsScreenState extends State<ChatsScreen>
                             // masks the list's alpha, so the SystemTopFadeLayer
                             // below and the shell's SystemBottomFadeLayer compose
                             // on top of it.
+                            // «Серебристый»: плотная серая основа под шапкой —
+                            // чаты проходят над ней, а полупрозрачная полоса
+                            // сверху их размывает. Тон шапки — как у «Личных»
+                            // и закреплённых при любой прозрачности полосы.
+                            if (silver != null)
+                              Positioned(
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                height: silverBandHeight,
+                                child: ColoredBox(color: silver),
+                              ),
                             ContentEdgeFade(
-                              topFadeEndPx: appBarInset,
+                              // «Серебристый»: чаты не гаснут — угадываются
+                              // сквозь серую полосу (kSilverBandAlpha).
+                              topFadeEndPx: silver != null ? 0.0 : appBarInset,
                               bottomFadeFraction: 0.07,
                               // Folder switch = a smooth page slide (in the
                               // direction the finger moved through the tabs),
                               // like the jelly indicator gliding under the tabs.
-                              child: AnimatedSwitcher(
+                              // 05.12.2026: одна страница въезжает на
+                              // пружине стекла («бульканье») — без второй
+                              // копии списка на том же контроллере.
+                              child: kSpringPageEnter
+                                  ? SpringPageEnter(
+                                      index: _folderIndexOf(_activeFolder),
+                                      child: buildList(
+                                        appBarInset: appBarInset,
+                                        topGap: listTopGap,
+                                        roomCall: roomCall,
+                                        roomCallTitle: roomCallTitle,
+                                      ),
+                                    )
+                                  : AnimatedSwitcher(
                                 duration: const Duration(milliseconds: 280),
                                 switchInCurve: Motion.standard,
                                 switchOutCurve: Curves.easeInCubic,
@@ -4047,8 +4261,17 @@ class _ChatsScreenState extends State<ChatsScreen>
                               left: 0,
                               right: 0,
                               child: SystemTopFadeLayer(
-                                height: appBarInset,
-                                blurSigma: 20,
+                                // «Серебристый» фон: полоса во всю шапку,
+                                // вместе с полосой папок.
+                                height: silver != null
+                                    ? silverBandHeight
+                                    : appBarInset,
+                                // «Серебристый»: БЕЗ размытия — прозрачная
+                                // серая полоса, чаты под ней видны чётко
+                                // (владелец 06.12: «слой серого матовый —
+                                // убери»).
+                                blurSigma: silver != null ? 0 : 20,
+                                silverBand: silver,
                               ),
                             ),
                             // Pinned under the top islands: the folder strip
@@ -4131,6 +4354,290 @@ Widget _rowSubtitle({
     showDraft: !isRequest,
     preview: preview,
   );
+}
+
+/// «Личные» строкой — вариант 4b макета (05.12.2026), см. [kPersonalRow4b].
+/// [reveal] — доля хода 0…1, [push] — оттяжка дальше открытой (резина,
+/// толкает список вниз; строка стоит, аватар чуть подрастает).
+class _PersonalRow4b extends StatelessWidget {
+  const _PersonalRow4b({
+    required this.reveal,
+    required this.push,
+    this.liquidDrop = 0,
+    required this.background,
+    required this.title,
+    required this.protectionEnabled,
+    required this.locked,
+    required this.menuTooltip,
+    required this.onTap,
+    required this.onMenuTap,
+  });
+
+  final double reveal;
+  final double push;
+
+  /// Капля цвета: 0 — разлита по строке, 1 — в кружке; больше 1 — перелёт
+  /// пружины, кружок раздувается («плюх»). См. [kPersonalRowLiquid].
+  final double liquidDrop;
+
+  /// «Серебристый» фон: строка на сером, как закреплённые. `null` — без
+  /// подложки.
+  final Color? background;
+  final String title;
+  final bool protectionEnabled;
+  final bool locked;
+  final String menuTooltip;
+  final VoidCallback onTap;
+
+  /// Нажали настройки — прямоугольник значка на экране (меню выпадает у него).
+  final ValueChanged<Rect> onMenuTap;
+
+  static double _seg(double v, double a, double b) =>
+      ((v - a) / (b - a)).clamp(0.0, 1.0);
+  static double _eo(double t) => 1 - math.pow(1 - t, 3).toDouble();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = reveal.clamp(0.0, 1.0);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    const h = kPersonalRowHeight;
+    // Оттяжка в единицах макета (до 0,6): аватар подрастает на 12 % от неё.
+    final over = (push / 90).clamp(0.0, 1.0) * 0.6;
+    final avatarScale = 0.7 + 0.3 * _eo(_seg(c, 0.3, 1)) + over * 0.12;
+    final lockDy = -3 * (1 - _seg(c, 0.85, 1));
+    final ink = dark ? const Color(0xFFF2F3F5) : const Color(0xFF14161A);
+    final separator = dark ? const Color(0xA6545458) : const Color(0x4A3C3C43);
+    final gear = dark ? const Color(0x99EBEBF5) : const Color(0x993C3C43);
+    final avatarSide = kChatListTelegramRows ? chatListAvatarSize : 48.0;
+    // Цвет капли — основной цвет темы всегда: `secondary` во многих темах
+    // серо-голубой, и без защиты кружок оставался серым (проверка 942).
+    final accent = Theme.of(context).colorScheme.primary;
+    // Кружок окрашивается, когда в него падает капля.
+    final fill = kPersonalRowLiquid
+        ? Curves.easeOutCubic.transform(
+            ((liquidDrop - 0.62) / 0.38).clamp(0.0, 1.0),
+          )
+        : 0.0;
+    final greyTop = dark ? const Color(0xFF48484A) : const Color(0xFFC7C7CC);
+    final greyBottom = dark ? const Color(0xFF2C2C2E) : const Color(0xFFAEAEB2);
+    // «Плюх»: перелёт пружины капли раздувает кружок.
+    final splash = kPersonalRowLiquid
+        ? math.max(0.0, liquidDrop - 1) * 1.6
+        : 0.0;
+    final avatar = Container(
+      width: avatarSide,
+      height: avatarSide,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color.lerp(greyTop, accent.withValues(alpha: 0.94), fill)!,
+            Color.lerp(greyBottom, accent.withValues(alpha: 0.74), fill)!,
+          ],
+        ),
+      ),
+      alignment: Alignment.center,
+      child: Transform.translate(
+        offset: Offset(0, lockDy),
+        child: Icon(
+          AdaptiveIcons.lock_rounded,
+          size: kChatListTelegramRows ? 24 : 20,
+          color: Colors.white,
+        ),
+      ),
+    );
+    final row = Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: c >= 0.999 ? onTap : null,
+        child: SizedBox(
+          height: h,
+          child: Row(
+            children: [
+              const SizedBox(width: 16),
+              Transform.scale(scale: avatarScale + splash, child: avatar),
+              const SizedBox(width: 12),
+              Expanded(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(color: separator, width: 0.5),
+                    ),
+                  ),
+                  child: SizedBox(
+                    height: h,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: -0.16,
+                              color: ink,
+                            ),
+                          ),
+                        ),
+                        Builder(
+                          builder: (btx) => Semantics(
+                            button: true,
+                            label: menuTooltip,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                final box =
+                                    btx.findRenderObject() as RenderBox?;
+                                if (box == null || !box.hasSize) return;
+                                onMenuTap(
+                                  box.localToGlobal(Offset.zero) & box.size,
+                                );
+                              },
+                              child: SizedBox(
+                                width: 52,
+                                height: h,
+                                child: Icon(
+                                  AdaptiveIcons.settings_outlined,
+                                  size: 22,
+                                  color: gear,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    Widget body = SizedBox(
+      height: h * c + push,
+      child: ClipRect(
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(
+              left: 0,
+              right: 0,
+              // Выходит с половинной скоростью из-под списка.
+              top: -h / 2 * (1 - c),
+              height: h,
+              child: Opacity(
+                opacity: _seg(c, 0.05, 0.5),
+                child: kPersonalRowLiquid
+                    ? Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _PersonalRowLiquid(
+                            reveal: c,
+                            drop: liquidDrop,
+                            // Кружок масштабируется вокруг своего центра.
+                            circleCenterX: 16 + avatarSide / 2,
+                            circleSide: avatarSide * (avatarScale + splash),
+                            accent: accent,
+                            dark: dark,
+                          ),
+                          row,
+                        ],
+                      )
+                    : row,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    final bg = background;
+    if (bg != null) body = ColoredBox(color: bg, child: body);
+    return body;
+  }
+}
+
+/// Слой «Жидкости» строки «Личных»: до открытия — налив сверху с волной по
+/// низу (волна катится за пальцем), после — капля стягивается в кружок и
+/// растворяется в нём. В покое (капля упала или строка закрыта) — ничего.
+class _PersonalRowLiquid extends StatelessWidget {
+  const _PersonalRowLiquid({
+    required this.reveal,
+    required this.drop,
+    required this.circleCenterX,
+    required this.circleSide,
+    required this.accent,
+    required this.dark,
+  });
+
+  final double reveal;
+  final double drop;
+  final double circleCenterX;
+  final double circleSide;
+  final Color accent;
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) {
+    final fade = 1 - ((drop - 0.8) / 0.2).clamp(0.0, 1.0);
+    if (fade <= 0.001 || reveal <= 0.001) return const SizedBox.shrink();
+    return LayoutBuilder(
+      builder: (context, box) {
+        final width = box.maxWidth;
+        final height = box.maxHeight;
+        final pour = Curves.easeOutCubic.transform(reveal.clamp(0.0, 1.0));
+        final gather = Curves.easeInOutCubic.transform(drop.clamp(0.0, 1.0));
+        final side = circleSide;
+        final circleTop = (height - side) / 2;
+        final left = lerpDouble(0, circleCenterX - side / 2, gather)!;
+        final top = lerpDouble(0, circleTop, gather)!;
+        final w = lerpDouble(width, side, gather)!;
+        final h = lerpDouble(height * pour, side, gather)!;
+        final radius = lerpDouble(0, side / 2, gather)!;
+        // Волна сильнее в начале налива, гаснет к открытой и в капле.
+        final amplitude =
+            7 * (1 - reveal) * (1 - gather) + 1.5 * (1 - gather);
+        final alpha = dark ? 0.66 : 0.56;
+        return Stack(
+          children: [
+            Positioned(
+              left: left,
+              top: top,
+              width: w,
+              height: h,
+              child: IgnorePointer(
+                child: ClipPath(
+                  clipper: _LiquidPourClipper(
+                    radius: radius,
+                    amplitude: amplitude,
+                    phase: reveal * math.pi * 3,
+                  ),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          accent.withValues(alpha: alpha * fade),
+                          accent.withValues(alpha: alpha * 0.86 * fade),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
 }
 
 class _PersonalGlassEntryCard extends StatelessWidget {
@@ -4916,7 +5423,7 @@ class _ChatLeading extends StatelessWidget {
     Widget base;
     if (isFavoritesNotes) {
       base = CircleAvatar(
-        radius: 26,
+        radius: chatListAvatarSize / 2,
         backgroundColor: const Color(0xFF0D5F38),
         child: Padding(
           padding: const EdgeInsets.all(6),
@@ -4937,7 +5444,7 @@ class _ChatLeading extends StatelessWidget {
       base = TickerMode(
         enabled: false,
         child: FramedAvatar(
-        size: 52,
+        size: chatListAvatarSize,
         frameId: frameId,
         avatarPath: hasAvatar ? p : null,
         fallbackSeed: seed,
@@ -4955,7 +5462,7 @@ class _ChatLeading extends StatelessWidget {
         side: AvatarBridgeSide.source,
         spec: AvatarBridgeSpec.framed(
           context,
-          size: 52,
+          size: chatListAvatarSize,
           path: hasAvatar ? p : null,
           frameId: frameId,
           seed: fallbackId.isNotEmpty ? fallbackId : title,

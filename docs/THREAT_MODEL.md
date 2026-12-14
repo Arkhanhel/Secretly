@@ -116,8 +116,15 @@ screen, it opens a separate, empty profile — a real account on the server, so
 it works like any fresh install — while the real profile's database, files,
 settings and keys stay on the device under a different namespace that the
 decoy cannot reach. The user may choose to have the second code erase the
-real profile first (irreversible; the server is not contacted, so the moment
-of erasure is not observable on the network). Both codes are verified with
+real profile first (irreversible). Entering the duress code also clears the
+system's notifications, conversation shortcuts and icon badge, and sends one
+signed request that switches off push for the real profile's device, the same
+request the app sends when notifications are turned off. Without it the decoy
+would either show the real profile's notifications (with sender names) or, by
+taking over the phone's push token, cut the real profile off from new
+messages; with it, messages for the real profile wait on the relay until the
+real code is entered again. The relay therefore sees when push was switched
+off, as it would for any user who turns notifications off. Both codes are verified with
 the same amount of work, so the response time does not reveal whether a
 second code exists; biometrics always open the real profile. What this does
 not do: it does not hide the existence of a second profile from anyone who can
@@ -394,8 +401,11 @@ Beyond envelopes, the servers keep:
   15 minutes after the call ends);
 - **group calls** — who took part and when, and the call metadata listed in
   §3.5;
-- **in transit** — the sender's display name and a group's title, which the
-  relay uses for notification titles.
+- **in transit** — before 1.9.4 the sender's display name and a group's title
+  travelled beside the ciphertext; since 1.9.4 the app no longer sends them and
+  the relay discards them from older versions (12 December 2026). The relay
+  still builds notification titles from the published nickname and the room
+  name it already keeps.
 
 Local server database backups are kept on the same host for 3 to 7 days and
 are not encrypted at rest. Since 10 November 2026 a nightly copy is encrypted
@@ -484,8 +494,9 @@ Since 24 September 2026 the relay discards the preview on arrival. It is no
 longer stored and no longer sent to Apple or Google, and previews that were
 already queued have been removed. Two things remain:
 
-- the relay still receives the preview in transit, and still sees the sender's
-  display name and the group title, which it uses for the notification title;
+- the relay still receives the preview from versions before 1.8.59 in transit;
+  the sender's display name and group title stopped travelling with messages in
+  1.9.4, and the relay has discarded them since 12 December 2026;
 - database snapshots taken before that date may still contain previews.
 
 Since version 1.8.59 the client no longer sends the preview; older versions
@@ -584,16 +595,29 @@ second set of directories and a second set of keychain entries, plus a second
 lock record. Anyone who reads the device's storage directly — a forensic
 extraction, or a rooted or jailbroken device — can see that two profiles
 exist. Making the real profile indistinguishable from free space would need
-hidden-volume style storage and is a separate piece of work. The feature is
+hidden-volume style storage and is a separate piece of work. Since A0
+(December 2026) the app's folder on iPhone is no longer shown in the Files app
+or in Finder; saving a file or exporting a backup goes through the system
+sheet. The feature is
 for the moment someone demands to look at an unlocked phone, not for a
 laboratory.
+
+Known gaps for that moment, too:
+
+- Conversation shortcuts that the user pinned to the Android home screen
+  themselves cannot be removed by the app.
+- If the relay cannot be reached when the duress code is entered, push for the
+  real profile cannot be switched off yet. Until it is, the decoy does not
+  register for push at all, and the real profile's notifications may still
+  appear.
 
 ## 6. Out of scope
 
 - Compromised or rooted devices, and malicious keyboards or screen readers.
 - Denial of service against our infrastructure.
 - Attacks requiring physical access to an unlocked device.
-- Coercion of a user to unlock their own device.
+- Coercion beyond what A4a covers: an attacker who knows the duress code
+  exists, holds the real code, or examines the device's storage (§5.14).
 
 ---
 

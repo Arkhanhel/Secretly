@@ -78,8 +78,10 @@ point:
 
 It holds ciphertext in per-device mailboxes until the recipient acknowledges it,
 or until the envelope expires (seven days for a message). It sees source device,
-destination device, size and timing, plus the sender's display name and a
-group's title that travel beside the ciphertext for notification titles. It also
+destination device, size and timing. Since 1.9.4 the app sends no display name
+or group title beside the ciphertext, and the relay discards them from older
+versions; it builds notification titles from the sender's published nickname
+and the room name it already keeps. It also
 keeps each room's name, description, avatar and member list with roles. It
 cannot see message content.
 

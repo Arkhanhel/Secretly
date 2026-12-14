@@ -1427,6 +1427,13 @@ class MainActivity : FlutterFragmentActivity() {
                     result.success(null)
                 }
 
+                // А0 (12.12.2026): смена профиля кодом принуждения — ни
+                // уведомлений, ни ярлыков бесед прежнего профиля.
+                "clearAll" -> {
+                    MessageNotifier.clearAllForSpaceSwitch(applicationContext)
+                    result.success(null)
+                }
+
                 // 27.11.2026: уведомления приложения выключены в настройках
                 // системы — внутренний сигнал тоже молчит (как Telegram).
                 "cuePolicy" -> {

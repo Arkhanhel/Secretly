@@ -23,6 +23,7 @@ import 'package:secretly_app/main.dart'
 import 'package:secretly_app/search/smart_search.dart';
 import 'package:secretly_app/ui/premium/cosmetics_catalog.dart';
 import 'package:secretly_app/ui/chats_screen.dart';
+import 'package:secretly_app/ui/icons/adaptive_icons.dart';
 import 'package:secretly_app/ui/contacts_screen.dart';
 import 'package:secretly_app/ui/groups_screen.dart';
 import 'package:secretly_app/ui/home/home_islands.dart';
@@ -788,9 +789,26 @@ void main() {
     for (var i = 0; i < 45; i++) {
       await t.pump(const Duration(milliseconds: 16));
     }
-    expect(shown(), greaterThan(84));
+    // 05.12.2026: «Личные» — строка 4b высотой 68 (была плашка 88).
+    expect(shown(), greaterThan(kPersonalRowHeight - 4));
     await _settle(t, 6);
-    expect(shown(), closeTo(88, 1.5));
+    expect(shown(), closeTo(kPersonalRowHeight, 1.5));
+    // Меню настроек выпадает у самого значка, а не сверху экрана.
+    final gear = find.byIcon(AdaptiveIcons.settings_outlined);
+    expect(gear, findsOneWidget);
+    final gearRect = t.getRect(gear);
+    await t.tap(gear);
+    await _settle(t, 3);
+    final item = find.textContaining(RegExp('пароль|защиту'));
+    expect(item, findsOneWidget);
+    final itemRect = t.getRect(item);
+    expect(
+      (itemRect.center.dy - gearRect.center.dy).abs(),
+      lessThan(140),
+      reason: 'меню у значка (значок ${gearRect.center.dy}, меню ${itemRect.center.dy})',
+    );
+    await t.tapAt(const Offset(200, 800));
+    await _settle(t, 3);
 
     await t.fling(list, const Offset(0, -80), 2200);
     for (var i = 0; i < 45; i++) {

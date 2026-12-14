@@ -7,9 +7,11 @@ import 'package:flutter/widgets.dart';
 
 import '../ui/space_gate_screen.dart';
 import 'app_security_manager.dart';
+import 'duress_push_silencer.dart';
 import 'profile_space.dart';
 import 'profile_space_wipe.dart';
 import 'secure_secrets.dart';
+import 'space_switch_traces.dart';
 
 /// Чем закончился ввод кода на шлюзе или в замке приложения.
 enum SpaceGateOutcome {
@@ -99,13 +101,23 @@ class SpaceGate {
   }) async {
     switch (decision.outcome) {
       case SpaceGateOutcome.real:
+        DuressPushSilencer.clear();
         return ProfileSpace.main;
       case SpaceGateOutcome.duress:
+        // А0: ключ настоящего профиля берём ДО стирания — иначе снять его
+        // push будет нечем, и обманке придётся выбирать между потерей его
+        // сообщений и его уведомлениями на своём экране.
+        await DuressPushSilencer.captureMain(
+          mainWillBeWiped: decision.wipeMain,
+        );
+        await SpaceSwitchTraces.clear();
         if (decision.wipeMain) {
           await ProfileSpaceWipe.wipe(ProfileSpace.main);
         }
         return ProfileSpace.alt;
       case SpaceGateOutcome.wipeAll:
+        DuressPushSilencer.clear();
+        await SpaceSwitchTraces.clear();
         await ProfileSpaceWipe.wipe(ProfileSpace.alt);
         await ProfileSpaceWipe.wipe(ProfileSpace.main);
         await security.disableLock(SecurityLockScope.app);

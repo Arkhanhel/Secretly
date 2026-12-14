@@ -151,7 +151,8 @@ class _ComposerState extends State<_Composer> {
               action: has
                   ? ComposerDropAction.send
                   : (widget.video ? ComposerDropAction.video : ComposerDropAction.mic),
-              filled: has,
+              // Как в чате: запись — цветом отправки (kComposerRecordAccent).
+              filled: has || kComposerRecordAccent,
               pulse: widget.pulse,
             ),
           ],
@@ -359,7 +360,7 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  testWidgets('кружок: значок камеры, без заливки', (t) async {
+  testWidgets('кружок: значок камеры, залит цветом отправки', (t) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     await t.pumpWidget(
       _phone(const _Composer(text: '', video: true), brightness: Brightness.dark),
@@ -374,8 +375,8 @@ void main() {
         )
         .map((o) => o.opacity)
         .toList();
-    // Заливка 0; mic 0, video 1, send 0.
-    expect(opacities.first, 0);
+    // Заливка 1 (цвет отправки); mic 0, video 1, send 0.
+    expect(opacities.first, 1);
     expect(opacities.sublist(opacities.length - 3), [0, 1, 0]);
     debugDefaultTargetPlatformOverride = null;
   });
@@ -416,4 +417,10 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
   }
+
+  test('🔴 сторож: кнопка записи в чате залита цветом отправки', () {
+    final chat = File('lib/ui/chat_screen.dart').readAsStringSync();
+    expect(chat, contains('filled: send || (kComposerRecordAccent && enabled),'));
+    expect(kComposerRecordAccent, isTrue);
+  });
 }

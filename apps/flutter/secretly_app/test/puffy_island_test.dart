@@ -141,8 +141,10 @@ void main() {
     expect(kPeerProfileActionInset, 20);
     // iPhone с жидким стеклом — прежний ровный остров, «подушка» только в мате.
     final puffy = File('lib/ui/widgets/puffy_island.dart').readAsStringSync();
-    expect(puffy, contains('if (!kPuffyActionIslands || liquidGlassIslandsEnabled) {'));
-    expect(puffy, contains('kPuffyActionIslands && !liquidGlassIslandsEnabled'));
+    expect(puffy, contains('if (!puffyProfileActionsActive) {'));
+    expect(puffy, contains('kPuffyActionIslands &&\n    !liquidGlassIslandsEnabled &&'));
+    // Android (06.12.2026, владелец): кнопки как на iPhone — ровный остров.
+    expect(puffy, contains('const bool kPuffyOnAndroid = false;'));
     final own = File('lib/ui/profile_screen.dart').readAsStringSync();
     expect('_ownActionSlot('.allMatches(own).length, 4); // 3 места + объявление
     for (final f in [

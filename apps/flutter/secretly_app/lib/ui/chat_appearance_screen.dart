@@ -1495,9 +1495,25 @@ class _BackgroundTab extends StatelessWidget {
           tile(
             id: p.id,
             name: p.name(l),
-            background: CustomPaint(
-              painter: AppBackdropPainter(preset: p, dark: dark),
-            ),
+            background: isSilverBackdrop(p)
+                // Ровный фон + серебристая шапка, как на главной.
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ColoredBox(color: p.base(dark)),
+                      Align(
+                        alignment: Alignment.topCenter,
+                        child: FractionallySizedBox(
+                          heightFactor: 0.34,
+                          widthFactor: 1,
+                          child: ColoredBox(color: SilverChrome.band(dark)),
+                        ),
+                      ),
+                    ],
+                  )
+                : CustomPaint(
+                    painter: AppBackdropPainter(preset: p, dark: dark),
+                  ),
           ),
         tile(
           id: kAppBackdropTheme,

@@ -282,6 +282,10 @@ class VoiceRecorderController implements RecordGestureTarget {
   static void debugForgetMicGrant() => _micGrantedThisRun = false;
   Timer? _ticker;
   Timer? _cancelTimer;
+
+  /// Удаление прежней записи ещё идёт (рекордер останавливается, файл
+  /// стирается). Новая запись ждёт его перед стартом микрофона.
+  Future<void>? _discarding;
   DateTime? _startedAt;
   /// Момент вибрации «запись пошла» (начало [_arm]). От него — таймер на
   /// экране и порог [minDuration]: микрофон iPhone включается ещё 200–300 мс
@@ -324,7 +328,16 @@ class VoiceRecorderController implements RecordGestureTarget {
       _tapSend = true;
       return;
     }
-    if (p != VoicePhase.idle) return;
+    if (p == VoicePhase.cancelling) {
+      // 06.12.2026, владелец: «новое голосовое можно начать только после
+      // анимации удаления — напрягает». Новая запись начинается поверх
+      // анимации: корзина доигрывает и растворяется, а сброс по таймеру
+      // больше не обрывает новое касание.
+      _cancelTimer?.cancel();
+      _cancelTimer = null;
+    } else if (p != VoicePhase.idle) {
+      return;
+    }
     _origin = position;
     _releasedEarly = false;
     _interruptedEarly = false;
@@ -375,6 +388,7 @@ class VoiceRecorderController implements RecordGestureTarget {
     if (_armTimer != null) {
       _armTimer!.cancel();
       _armTimer = null;
+      _settleCancelling();
       _onHint(VoiceHint.holdToRecord);
       return true;
     }
@@ -400,6 +414,7 @@ class VoiceRecorderController implements RecordGestureTarget {
     if (_armTimer != null) {
       _armTimer!.cancel();
       _armTimer = null;
+      _settleCancelling();
       return;
     }
     switch (phase.value) {
@@ -413,7 +428,11 @@ class VoiceRecorderController implements RecordGestureTarget {
   }
 
   Future<void> _arm() async {
-    if (_disposed || phase.value != VoicePhase.idle) return;
+    if (_disposed) return;
+    if (phase.value != VoicePhase.idle &&
+        phase.value != VoicePhase.cancelling) {
+      return;
+    }
     phase.value = VoicePhase.arming;
     _armedAt = clock.now();
     // Как Telegram: отклик — в момент начала, а не когда микрофон уже
@@ -440,6 +459,11 @@ class VoiceRecorderController implements RecordGestureTarget {
       _prewarmPath = null;
       final path = await (pending ?? _newTempPath());
       // Экран закрыли, пока выясняли права и место, — микрофон не включаем.
+      if (_disposed) return;
+      // Прежняя запись ещё удаляется — микрофон после неё (иначе гонка
+      // остановки старой и запуска новой).
+      final discarding = _discarding;
+      if (discarding != null) await discarding;
       if (_disposed) return;
       final beforeStart = armWatch.elapsedMilliseconds;
       await _backend.start(path);
@@ -615,11 +639,32 @@ class VoiceRecorderController implements RecordGestureTarget {
     // останавливался (фаза уже «удаляется»).
     final recording = p == VoicePhase.holding || p == VoicePhase.locked;
     phase.value = VoicePhase.cancelling;
-    await _discard(keepPhase: true, recording: recording);
+    final discarding = _discard(keepPhase: true, recording: recording);
+    _discarding = discarding;
+    try {
+      await discarding;
+    } finally {
+      if (identical(_discarding, discarding)) _discarding = null;
+    }
+    // Пока удаляли, уже начали новую запись — её не трогаем.
+    if (phase.value != VoicePhase.cancelling || _origin != null) return;
+    _scheduleCancelReset(const Duration(milliseconds: 900));
+  }
+
+  void _scheduleCancelReset(Duration after) {
     _cancelTimer?.cancel();
-    _cancelTimer = Timer(const Duration(milliseconds: 900), () {
-      if (phase.value == VoicePhase.cancelling) _reset();
+    _cancelTimer = Timer(after, () {
+      _cancelTimer = null;
+      if (phase.value == VoicePhase.cancelling && _origin == null) _reset();
     });
+  }
+
+  /// Касание во время анимации удаления оказалось коротким — запись не
+  /// началась: анимация доигрывает и строка возвращается к полю ввода.
+  void _settleCancelling() {
+    if (phase.value == VoicePhase.cancelling && _cancelTimer == null) {
+      _scheduleCancelReset(const Duration(milliseconds: 350));
+    }
   }
 
   // ── Служебное ────────────────────────────────────────────────────────────

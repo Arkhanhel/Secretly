@@ -143,6 +143,7 @@ import '../models/e2e_payload_v1.dart';
 import '../push/background_inbox_fetcher.dart';
 import '../push/background_queued_receipt.dart';
 import '../push/nse_config_bridge.dart';
+import '../security/duress_push_silencer.dart';
 import '../push/push_wake_service.dart';
 import '../reliability/delivery_reliability_service.dart';
 import '../ratchet/session_manager_v1.dart';
@@ -1518,6 +1519,13 @@ class AppController {
           _lastSyncedPushPolicyB64 == policyB64) {
         return;
       }
+      // А0 (12.12.2026): обманка кода принуждения берёт токен телефона только
+      // после того, как с настоящего профиля сняли push (иначе реле вытеснит
+      // его устройство, и его сообщения потеряются). Пока не сняли — повтор.
+      if (!await DuressPushSilencer.mayRegisterInActiveSpace()) {
+        _schedulePushTokenBootstrapRetry();
+        return;
+      }
       await relay.setPushToken(
         token: token,
         platform: relayPushPlatform,
@@ -1534,6 +1542,9 @@ class AppController {
         'token_len': token.length,
         'enabled': true,
       });
+      // А0: VoIP-токен мог ждать того же снятия push настоящего профиля.
+      // Повторный вызов без изменений ничего не делает.
+      if (Platform.isIOS) unawaited(_syncVoipTokenBestEffort());
     } catch (error) {
       _lastPushTokenSyncError = _pushRegistrationDiagnosticsErrorSummary(error);
       DiagLog.event('push', 'token_sync_fail', {
@@ -1585,6 +1596,8 @@ class AppController {
       return;
     }
     if (token == _lastSyncedVoipToken) return;
+    // А0: см. _syncPushTokenBestEffort — VoIP-токен телефона тоже один.
+    if (!await DuressPushSilencer.mayRegisterInActiveSpace()) return;
     try {
       await relay.setPushToken(
         token: token,
@@ -2134,6 +2147,8 @@ class AppController {
   static const _prefsDefaultChatWallpaperKey = 'default_chat_wallpaper_v1';
   static const _prefsChatWallpaperAnimModeKey = 'chat_wallpaper_anim_mode_v1';
   static const _prefsChatWallpaperConductKey = 'chat_wallpaper_conduct_v1';
+  static const _prefsChatWallpaperBrightnessKey =
+      'chat_wallpaper_brightness_v1';
   // ── Power / heat settings (2026-07-31) ────────────────────────────────────
   //
   // Both default to ON so nothing changes for anyone who does not go looking.
@@ -3103,6 +3118,13 @@ class AppController {
   String _defaultChatWallpaperId = themeStandardChatWallpaperId(darkMode: true);
   ChatWallpaperAnimMode _chatWallpaperAnimMode = ChatWallpaperAnimMode.onEnter;
   bool _chatWallpaperConduct = false;
+  double _chatWallpaperBrightness = 1.0;
+
+  /// Яркость анимированных (`anim:`) обоев, [kChatWallpaperBrightnessMin]…
+  /// [kChatWallpaperBrightnessMax], 1 — как нарисованы (06.12.2026, владелец:
+  /// «настройка яркости динамических обоев при выборе»). Одна на все живые
+  /// обои, как режим анимации.
+  double get chatWallpaperBrightness => _chatWallpaperBrightness;
 
   /// Global motion setting for animated (`anim:`) chat wallpapers (one setting
   /// applies to whichever animated wallpaper is active).
@@ -8978,14 +9000,11 @@ class AppController {
     final cleanedMessageKind = messageKind.trim().toLowerCase();
     final cleanedPayloadEventId = payloadEventId.trim();
     final cleanedSenderProfileId = (senderProfileId ?? '').trim();
-    final cleanedSenderDisplayName = _sanitizePushTransportText(
-      senderDisplayName,
-      maxLength: 120,
-    );
-    final cleanedConvoTitle = _sanitizePushTransportText(
-      convoTitle,
-      maxLength: 120,
-    );
+    // 🔴 Приватность (12.12.2026, PROTOCOL.md P5): имя отправителя и название
+    // беседы на сервер тоже НЕ уходят. Реле берёт имя для push из своей базы
+    // ников, название комнаты — из своей таблицы комнат; получатель эти поля
+    // не читает. [senderDisplayName] и [convoTitle] остаются в подписи только
+    // ради вызывающих.
     // 🔴 Приватность (24.09.2026): текст сообщения на сервер НЕ уходит.
     // Раньше сюда клалось до 180 символов открытым текстом — для уведомления;
     // реле хранило их и отправляло в push Apple и Google. Реле с 24.09 это поле
@@ -9004,9 +9023,6 @@ class AppController {
         'created_at_ms': createdAtMs,
         if (cleanedSenderProfileId.isNotEmpty)
           'sender_profile_id': cleanedSenderProfileId,
-        if (cleanedSenderDisplayName != null)
-          'sender_display_name': cleanedSenderDisplayName,
-        if (cleanedConvoTitle != null) 'convo_title': cleanedConvoTitle,
         // SendFlow Э6: «Отправить без звука» — реле шлёт уведомление без
         // звука. Старое реле поле пропускает (serde), будет со звуком.
         if (silent) 'silent': true,
@@ -18470,6 +18486,9 @@ class AppController {
     }
     _chatWallpaperConduct =
         prefs.getBool(_prefsChatWallpaperConductKey) ?? false;
+    _chatWallpaperBrightness = clampChatWallpaperBrightness(
+      prefs.getDouble(_prefsChatWallpaperBrightnessKey) ?? 1.0,
+    );
     await _loadSupportBadge(prefs);
     _startupMark('support_badge');
     // 🔴 Сторож значка запускается ЗДЕСЬ, а не раньше: его ключи в prefs
@@ -20928,9 +20947,9 @@ class AppController {
 
   /// Android only: mirror the freshly written backup into public Downloads via
   /// MediaStore, so it is visible in Files and survives an uninstall. On iOS
-  /// the app's Documents directory is already exposed to the Files app
-  /// (UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace), so the copy
-  /// written above is findable there without any extra step.
+  /// the app's folder is NOT visible in Files since А0 (12.12.2026,
+  /// UIFileSharingEnabled off): the copy above is for in-app restore, and the
+  /// person takes a copy out through «Export» (system sheet).
   Future<void> _copySafeBackupToPublicDownloads({
     required SharedPreferences prefs,
     required File sourceFile,
@@ -25041,6 +25060,16 @@ class AppController {
     final prefs = _prefs ?? await SharedPreferences.getInstance();
     _prefs = prefs;
     await prefs.setBool(_prefsChatWallpaperConductKey, enabled);
+    _changed.add(null);
+  }
+
+  Future<void> setChatWallpaperBrightness(double value) async {
+    final v = clampChatWallpaperBrightness(value);
+    if ((_chatWallpaperBrightness - v).abs() < 0.001) return;
+    _chatWallpaperBrightness = v;
+    final prefs = _prefs ?? await SharedPreferences.getInstance();
+    _prefs = prefs;
+    await prefs.setDouble(_prefsChatWallpaperBrightnessKey, v);
     _changed.add(null);
   }
 
@@ -46279,6 +46308,7 @@ class AppController {
         return ChatListPreview(
           kind: ChatListPreviewKind.text,
           text: text,
+          textLines: chatPreviewLines(rawText),
           senderName: sName,
           senderDeviceId: event.senderDeviceId,
           senderLocalState: event.localState,
@@ -46335,6 +46365,44 @@ class AppController {
                 : _localizedText(ru: 'Фотография', en: 'Photo'),
             caption: caption.isEmpty ? null : caption,
             imageBlobIds: imageBlobIds,
+            thumbB64: payload.thumbB64,
+            senderName: sName,
+            senderDeviceId: event.senderDeviceId,
+            senderLocalState: event.localState,
+          );
+        }
+        if (mime.startsWith('video/')) {
+          // 06.12.2026: видео и кружок — своей подписью и миниатюрой
+          // отправителя, а не «Файл».
+          final videoCaption = chatPlainPreview((payload.caption ?? '').trim());
+          return ChatListPreview(
+            kind: ChatListPreviewKind.file,
+            isVideo: true,
+            text: videoCaption.isNotEmpty
+                ? videoCaption
+                : payload.videoNote
+                ? _localizedText(
+                    ru: 'Видеосообщение',
+                    en: 'Video message',
+                    uk: 'Відеоповідомлення',
+                    es: 'Videomensaje',
+                    pt: 'Mensagem de vídeo',
+                    ptBr: 'Mensagem de vídeo',
+                    fr: 'Message vidéo',
+                    de: 'Videonachricht',
+                  )
+                : _localizedText(
+                    ru: 'Видео',
+                    en: 'Video',
+                    uk: 'Відео',
+                    es: 'Vídeo',
+                    pt: 'Vídeo',
+                    ptBr: 'Vídeo',
+                    fr: 'Vidéo',
+                    de: 'Video',
+                  ),
+            caption: videoCaption.isEmpty ? null : videoCaption,
+            thumbB64: payload.thumbB64,
             senderName: sName,
             senderDeviceId: event.senderDeviceId,
             senderLocalState: event.localState,
@@ -56129,6 +56197,23 @@ class AppController {
           'claimed': DiagLog.pfx(claimedSenderDid),
           'attested': DiagLog.pfx(attestedSenderDid),
         });
+        AttestedSenders.forget(msgId);
+        _clearDeliveredDecryptBudget(msgId);
+        return true;
+      }
+
+      // 🔴 Б5 Э4 (12.12.2026, PROTOCOL.md P2): старый провод `SKS1` не
+      // отправляет ни одна сборка с февраля 2026, а его разбор открывал сеанс
+      // без проверки подписи рукопожатия. Под долей `legacy_wire_reject_share`
+      // подписанного `/v1/config` он отбрасывается до расшифровки и
+      // подтверждается, чтобы реле не слало его снова. Нет блока или доля 0 —
+      // поведение выпущенной сборки.
+      if (_prekeyFlags.legacyWireRejectFor(did) &&
+          RatchetWireV1.tryDecode(wireBytes) != null) {
+        DiagLog.event('inbox', 'wire.legacy_rejected', {
+          'msg': DiagLog.pfx(msgId),
+        });
+        unawaited(db.localKvCounterInc('wire_legacy_rejected'));
         AttestedSenders.forget(msgId);
         _clearDeliveredDecryptBudget(msgId);
         return true;
@@ -66159,12 +66244,18 @@ class ChatListPreview {
     this.mentionsSelf = false,
     this.isCall = false,
     this.caption,
+    this.thumbB64,
+    this.isVideo = false,
+    this.textLines,
   });
 
   const ChatListPreview.empty()
     : kind = ChatListPreviewKind.empty,
       text = null,
+      textLines = null,
       caption = null,
+      thumbB64 = null,
+      isVideo = false,
       imageBlobIds = const <String>[],
       senderName = null,
       senderDeviceId = null,
@@ -66175,6 +66266,21 @@ class ChatListPreview {
   final ChatListPreviewKind kind;
   final String? text;
   final List<String> imageBlobIds;
+
+  /// Текст сообщения с переводами строк (06.12.2026, владелец: «отправил в
+  /// две строки — и в списке две строки»). Пустые строки убраны. Только у
+  /// текстовых; читает строка «как в Telegram», остальные — [text].
+  final String? textLines;
+
+  /// Крошечная миниатюра (~24–32 px JPEG, base64), которую отправитель кладёт
+  /// в само сообщение ([AttachmentEventV1.thumbB64]): мини-превью фото и видео
+  /// в списке чатов есть сразу, даже если файл ещё не скачан (06.12.2026,
+  /// владелец: «как в Telegram»). `null` — у старых клиентов и не медиа.
+  final String? thumbB64;
+
+  /// Последнее — видео или кружок (вид остаётся [ChatListPreviewKind.file],
+  /// чтобы не трогать перечисление, которое читает выпущенный клиент).
+  final bool isVideo;
 
   /// Подпись под фото/альбомом/файлом (24.11.2026, владелец: «в превью видно
   /// только „Фотография“ — хотелось бы комментарий»). Когда есть — она же

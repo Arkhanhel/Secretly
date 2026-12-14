@@ -13,6 +13,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../attachments/attachment_naming.dart';
 import '../../diagnostics/diag_log.dart';
 import '../../models/e2e_payload_v1.dart';
+import '../ios_file_export.dart';
 
 /// Save / share / naming for a chat attachment, shared by every surface that
 /// offers them.
@@ -186,12 +187,18 @@ Future<String?> saveAttachmentToPublicDownloads({
 ///
 /// Android — системные «Загрузки» (видно в проводнике и «Недавних»); если
 /// система отказала — личная папка приложения, чтобы файл не потерялся совсем.
+/// iPhone — системное окно «Сохранить в Файлы» (А0, 12.12.2026: папка
+/// приложения в «Файлах» больше не видна), см. [exportFileOnIos].
 /// Остальные платформы — папка Secretly в документах.
-Future<String> saveAttachmentToUserVisibleLocation({
+///
+/// Ответ: путь для подписи «сохранено в …»; пустая строка — сохранено, но
+/// подписывать нечего (файл отдан системному меню); `null` — человек отменил.
+Future<String?> saveAttachmentToUserVisibleLocation({
   required String fileName,
   required File source,
   String? mime,
 }) async {
+  if (Platform.isIOS) return _exportOnIos(source, fileName, mime);
   final publicPath = await saveAttachmentToPublicDownloads(
     fileName: fileName,
     source: source,
@@ -205,8 +212,10 @@ Future<String> saveAttachmentToUserVisibleLocation({
 }
 
 /// Copies an already-resolved [source] blob into the user's Secretly folder.
-/// Returns the file it wrote, for the "saved to …" confirmation.
-Future<File> saveAttachmentToDownloads({
+/// Returns the path it wrote, for the "saved to …" confirmation. On iPhone the
+/// file goes through the system «Save to Files» sheet instead (see
+/// [saveAttachmentToUserVisibleLocation] for `''` and `null`).
+Future<String?> saveAttachmentToDownloads({
   required AttachmentEventV1 attachment,
   required int createdAtMs,
   required File source,
@@ -216,10 +225,31 @@ Future<File> saveAttachmentToDownloads({
     createdAtMs,
     source,
   );
+  if (Platform.isIOS) {
+    return _exportOnIos(source, suggestedName, attachment.mime);
+  }
   final dir = await resolveMediaDownloadDirectory();
   final target = await uniqueDownloadTarget(dir, suggestedName);
-  return source.copy(target.path);
+  return (await source.copy(target.path)).path;
 }
+
+Future<String?> _exportOnIos(File source, String fileName, String? mime) async {
+  final result = await exportFileOnIos(
+    source: source,
+    fileName: fileName,
+    mime: mime,
+  );
+  return switch (result.outcome) {
+    IosFileExportOutcome.saved => result.savedPath ?? '',
+    IosFileExportOutcome.handedToSystem => '',
+    IosFileExportOutcome.cancelled => null,
+  };
+}
+
+/// Подпись «сохранено в …» или `null`, когда говорить нечего: человек отменил
+/// окно или файл отдан системному меню (его интерфейс и есть ответ).
+String? savedToNoteOrNull(String? path, String Function(String) savedTo) =>
+    (path == null || path.isEmpty) ? null : savedTo(path);
 
 /// GALLERY SAVE FIX (2026-07-17): "save to gallery" used to copy the blob into
 /// the app-private download folder (`getDownloadsDirectory()` =

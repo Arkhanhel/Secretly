@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2025-2026 Yurii Arkhanhelskyi
 // Additional permission under AGPL-3.0 section 7: see LICENSE-EXCEPTION.
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
 import '../../app/app_controller.dart';
 import '../../messages/message_delivery_state.dart';
 import '../chat/chat_list_row_parts.dart';
+import '../chat/plain_preview_text.dart';
 import '../icons/app_icons.dart';
 import '../wave1_l10n.dart';
 import 'broken_media_box.dart';
@@ -21,7 +24,12 @@ class ChatListSubtitlePreview extends StatefulWidget {
     required this.subtitleFallback,
     this.rowV2 = false,
     this.unreadCount = 0,
+    this.lines = 1,
   });
+
+  /// Строк превью (06.12.2026, «как в Telegram»): 2 — текст чата в две
+  /// строки, у комнаты автор и текст отдельными рядами. 1 — прежний вид.
+  final int lines;
 
   final AppController controller;
   final String convoId;
@@ -227,8 +235,11 @@ class _ChatListSubtitlePreviewState extends State<ChatListSubtitlePreview> {
     final sn = (preview.senderName ?? '').trim();
     final isRoom = widget.convoId.startsWith('group:');
     final tick = _tickFor(preview);
+    final thumb = _thumbFor(preview);
     Widget? leading;
-    if (preview.kind == ChatListPreviewKind.photo &&
+    if (thumb != null) {
+      leading = thumb;
+    } else if (preview.kind == ChatListPreviewKind.photo &&
         preview.imageBlobIds.isNotEmpty) {
       leading = _PhotoMiniCircle(
         controller: widget.controller,
@@ -238,16 +249,70 @@ class _ChatListSubtitlePreviewState extends State<ChatListSubtitlePreview> {
       );
     } else if (preview.kind != ChatListPreviewKind.text) {
       leading = Icon(
-        switch (preview.kind) {
-          ChatListPreviewKind.voice => AppIcons.mic,
-          ChatListPreviewKind.music => AppIcons.musicNote,
-          ChatListPreviewKind.file => AppIcons.fileOutline,
-          ChatListPreviewKind.photo => AppIcons.photo,
-          _ => AppIcons.attach,
-        },
+        preview.isVideo
+            ? AppIcons.video
+            : switch (preview.kind) {
+                ChatListPreviewKind.voice => AppIcons.mic,
+                ChatListPreviewKind.music => AppIcons.musicNote,
+                ChatListPreviewKind.file => AppIcons.fileOutline,
+                ChatListPreviewKind.photo => AppIcons.photo,
+                _ => AppIcons.attach,
+              },
         size: 16,
         color: c.accent,
       );
+    }
+    if (widget.lines >= 2) {
+      // Как в Telegram: галочка и миниатюра стоят в начале текста, а текст
+      // переносится под них (две строки у чата). Сообщение в две строки —
+      // и здесь две строки; длинное слово рвётся по буквам.
+      final lined = preview.kind == ChatListPreviewKind.text &&
+              (preview.textLines ?? '').isNotEmpty &&
+              !(isRoom && sn.isNotEmpty)
+          ? preview.textLines!
+          : text;
+      final shown = chatPreviewBreakable(lined);
+      final body = Text.rich(
+        TextSpan(
+          children: [
+            if (tick != ChatListTick.none)
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: ChatListTickGlyph(key: ValueKey(tick), tick: tick),
+              ),
+            if (leading != null) ...[
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: leading,
+                ),
+              ),
+            ],
+            TextSpan(text: shown),
+          ],
+        ),
+        maxLines: isRoom && sn.isNotEmpty ? 1 : widget.lines,
+        overflow: TextOverflow.ellipsis,
+        style: textStyle.copyWith(height: 1.25),
+      );
+      if (isRoom && sn.isNotEmpty) {
+        // Комната — три ряда: название (в строке выше), кто написал, текст.
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              sn,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: textStyle.copyWith(height: 1.25, color: c.name),
+            ),
+            body,
+          ],
+        );
+      }
+      return body;
     }
     return Row(
       children: [
@@ -278,6 +343,41 @@ class _ChatListSubtitlePreviewState extends State<ChatListSubtitlePreview> {
         ),
       ],
     );
+  }
+
+  /// Мини-превью фото и видео в строке (06.12.2026): скачанный снимок, а если
+  /// его нет — миниатюра, которую отправитель положил в само сообщение. Нет
+  /// ни того, ни другого — `null` (значок, как раньше). Только в виде
+  /// «как в Telegram» ([ChatListSubtitlePreview.lines] ≥ 2).
+  Widget? _thumbFor(ChatListPreview p) {
+    if (widget.lines < 2) return null;
+    final media = p.kind == ChatListPreviewKind.photo || p.isVideo;
+    if (!media) return null;
+    final blob = p.kind == ChatListPreviewKind.photo && p.imageBlobIds.isNotEmpty
+        ? p.imageBlobIds.first
+        : null;
+    final bytes = _decodeThumb(p.thumbB64);
+    if (blob == null && bytes == null) return null;
+    return _ListMediaThumb(
+      controller: widget.controller,
+      blobId: blob,
+      thumb: bytes,
+      video: p.isVideo,
+    );
+  }
+
+  static final Map<String, Uint8List?> _thumbCache = <String, Uint8List?>{};
+
+  static Uint8List? _decodeThumb(String? b64) {
+    if (b64 == null || b64.isEmpty) return null;
+    if (_thumbCache.containsKey(b64)) return _thumbCache[b64];
+    Uint8List? out;
+    try {
+      out = base64Decode(b64);
+    } catch (_) {}
+    if (_thumbCache.length > 200) _thumbCache.remove(_thumbCache.keys.first);
+    _thumbCache[b64] = out;
+    return out;
   }
 
   @override
@@ -537,4 +637,113 @@ class _PhotoMiniCircleState extends State<_PhotoMiniCircle> {
       ),
     );
   }
+}
+
+/// Квадратик 18 со скруглением 4 в строке списка: снимок с диска (если уже
+/// скачан) или миниатюра отправителя; у видео — маленький «▶» поверх.
+/// Декодируется в размер квадрата, а не целым снимком.
+class _ListMediaThumb extends StatefulWidget {
+  const _ListMediaThumb({
+    required this.controller,
+    required this.blobId,
+    required this.thumb,
+    required this.video,
+  });
+
+  final AppController controller;
+  final String? blobId;
+  final Uint8List? thumb;
+  final bool video;
+
+  static const double size = 18;
+
+  @override
+  State<_ListMediaThumb> createState() => _ListMediaThumbState();
+}
+
+class _ListMediaThumbState extends State<_ListMediaThumb> {
+  File? _file;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ListMediaThumb old) {
+    super.didUpdateWidget(old);
+    if (old.blobId != widget.blobId) {
+      _file = null;
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    final id = widget.blobId;
+    if (id == null || id.isEmpty) return;
+    final cached = _PhotoMiniCircleState._fileCache[id];
+    if (cached != null) {
+      _file = cached;
+      return;
+    }
+    try {
+      final f = await widget.controller.cachedAttachmentFileByBlobId(id);
+      _PhotoMiniCircleState._fileCache[id] = f;
+      if (mounted && f != null) setState(() => _file = f);
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const side = _ListMediaThumb.size;
+    // Ширина с запасом ×3: у широкого снимка высота после уменьшения не
+    // должна стать меньше квадрата (иначе «обложка» растянет и размоет).
+    final px = (side * MediaQuery.devicePixelRatioOf(context) * 3).round();
+    final cs = Theme.of(context).colorScheme;
+    final f = _file;
+    final Widget image = f != null
+        ? Image.file(
+            f,
+            cacheWidth: px,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => _fallback(cs),
+          )
+        : widget.thumb != null
+        ? Image.memory(
+            widget.thumb!,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.medium,
+            errorBuilder: (_, _, _) => _fallback(cs),
+          )
+        : _fallback(cs);
+    return SizedBox(
+      width: side,
+      height: side,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(4),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            image,
+            if (widget.video)
+              const Center(
+                child: Icon(Icons.play_arrow_rounded, size: 12, color: Colors.white),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _fallback(ColorScheme cs) => ColoredBox(
+    color: cs.surfaceContainerHighest.withValues(alpha: 0.92),
+    child: Icon(
+      widget.video ? AppIcons.video : AppIcons.photo,
+      size: 11,
+      color: cs.onSurfaceVariant.withValues(alpha: 0.76),
+    ),
+  );
 }

@@ -29,7 +29,7 @@ class PrekeyFlags {
   final int spkRotateShare;
   final int spkRotateDays;
 
-  /// Э4: отказ от старого провода (в Э2 только читается).
+  /// Э4: отказ от старого провода `SKS1` ([legacyWireRejectFor]).
   final int legacyWireRejectShare;
 
   static PrekeyFlags fromConfigResponse(
@@ -68,6 +68,12 @@ class PrekeyFlags {
 
   bool spkRotateFor(String deviceId) =>
       _inShare('spk_rotate_share', spkRotateShare, deviceId);
+
+  /// Э4 (12.12.2026, PROTOCOL.md P2): провод `SKS1` не принимается. Его не
+  /// отправляет ни одна сборка с февраля 2026; приём открывал сеансы без
+  /// проверки подписи рукопожатия.
+  bool legacyWireRejectFor(String deviceId) =>
+      _inShare('legacy_wire_reject_share', legacyWireRejectShare, deviceId);
 
   @override
   bool operator ==(Object other) =>
