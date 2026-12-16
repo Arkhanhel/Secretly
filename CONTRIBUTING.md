@@ -11,8 +11,8 @@ Thank you for the interest. Here is what to know before your first change.
 ## First, about rights
 
 The project runs on an open-core model: the code is AGPL-3.0, and a commercial
-licence is sold to organisations for which AGPL does not work. Revenue from
-those licences is what keeps the project alive.
+licence is offered to organisations for which AGPL does not work. Those
+licences are meant to pay for the project. None has been sold so far.
 
 For that sale to be lawful, one party must hold sufficient rights to the whole
 codebase. So with your first change we will ask you to sign a
@@ -94,7 +94,7 @@ Commit messages in Conventional Commits format, in English or Russian.
   than the other way round. The GPL build is being replaced by the LGPL one
   (`ffmpeg_kit_flutter_new_full`) with the platforms' own hardware video
   encoders — see NOTICE. Until that lands, do not add anything else under the
-  GPL: the commercial half of the model funds the project, and that half cannot
+  GPL: the commercial half of the model is meant to fund the project, and it cannot
   ship GPL code.
 - Large interface rework.
 

@@ -28,8 +28,8 @@ such a transfer, his successor.
 
 Secretly is released under the GNU Affero General Public License v3, and the same
 code is also offered under a separate commercial licence to organisations that
-cannot use AGPL. Revenue from those commercial licences is what funds the
-project.
+cannot use AGPL. Those commercial licences are meant to fund the project. None
+has been sold so far.
 
 Offering a commercial licence is only lawful if one party holds sufficient rights
 to the whole codebase. This agreement gives the Rights Holder those rights
