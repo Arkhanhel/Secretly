@@ -83,7 +83,7 @@
         "guid": "servers-maintenance-1y",
         "status": "active",
         "name": "One year of servers and maintenance",
-        "description": "Keeps the service running and patched for twelve months. About 2,000 US dollars is infrastructure: hosting, which costs about 600 a year today with every service on one host; a second host, so that the service and its backups do not share one machine; store developer fees; and a code-signing certificate for the Windows installer, which is unsigned today. About 8,000 is 160 hours of maintainer time at 50 US dollars an hour for security fixes, dependency updates and releases on four platforms. If the pending FUTO request is granted, the 600 dollars it includes for hosting comes off this plan. A public report on what was spent will be published in the repository at the end of the year.",
+        "description": "Keeps the service running and patched for twelve months. About 2,000 US dollars is infrastructure: hosting, which costs about 600 a year today with every service on one host; a second host, so that not every service runs on one machine; store developer fees; and a code-signing certificate for the Windows installer, which is unsigned today. About 8,000 is 160 hours of maintainer time at 50 US dollars an hour for security fixes, dependency updates and releases on four platforms. If the pending FUTO request is granted, the 600 dollars it includes for hosting comes off this plan. A public report on what was spent will be published in the repository at the end of the year.",
         "amount": 10000,
         "currency": "USD",
         "frequency": "one-time",
