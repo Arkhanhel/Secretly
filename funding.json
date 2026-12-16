@@ -121,9 +121,9 @@
       {
         "year": 2026,
         "income": 250,
-        "expenses": 800,
+        "expenses": 300,
         "currency": "USD",
-        "description": "The apps reached the stores in 2026, so this is all income to date: gross sales on Google Play and the App Store, rounded up. No grants, investment or sponsorship. Expenses are servers, store developer fees, domain and accounting, as a rough estimate. Development time is unpaid and not counted."
+        "description": "The apps reached the stores in 2026, so this is all income to date: gross sales on Google Play and the App Store, rounded up. No grants, investment or sponsorship, and no commercial licence sold. Expenses are approximate: servers, store developer fees, domain and accounting. Cash costs are this small only because all development time is unpaid, and that unpaid time is what this request is for."
       }
     ]
   }
