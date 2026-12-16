@@ -166,7 +166,8 @@ cargo test --workspace
 коммерческая лицензия не продана. Продажи в магазинах за всё время — меньше
 250 долларов, это не покрывает серверы. О чём
 мы просим и на что пойдёт каждая сумма, записано в [funding.json](funding.json)
-в формате [funding.json](https://fundingjson.org). Пожертвования любого размера
+в формате [funding.json](https://fundingjson.org); разбивка по часам — в
+[FUNDING.md](FUNDING.md). Пожертвования любого размера
 идут на серверы: [donorbox.org/donate-to-secretly](https://donorbox.org/donate-to-secretly).
 
 ## Ещё здесь

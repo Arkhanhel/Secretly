@@ -166,7 +166,8 @@ Secretly has had no grants, investors or sponsors so far, and no commercial
 licence has been sold. Store sales since launch are under $250, which does not
 cover the servers. What we are asking
 for, and what each amount would pay for, is in [`funding.json`](funding.json),
-written in the [funding.json](https://fundingjson.org) format. Donations of any
+written in the [funding.json](https://fundingjson.org) format; the breakdown by
+hours is in [`FUNDING.md`](FUNDING.md). Donations of any
 size go to server costs: [donorbox.org/donate-to-secretly](https://donorbox.org/donate-to-secretly).
 
 ## Also here

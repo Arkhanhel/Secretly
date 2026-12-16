@@ -45,10 +45,12 @@
       "name": "SeyLock",
       "description": "SeyLock is a small Rust library for applications whose users live behind network censorship. The app keeps sending ordinary HTTP and WebSocket requests to a local port, and SeyLock decides how to reach the real server: directly, by a pinned IP address, through a mirror domain, through a CDN-hosted name, through a volunteer TLS proxy, or through a SOCKS5 proxy such as a local Tor client.\n\nPaths race at the connection stage, so a silently blocked path does not hold up a working one. On a network that drops the direct paths, the first request takes half a second instead of twelve; the measurements are in RACE_LAB.md. The list of ways in is signed with an offline Ed25519 key, so a censor who can tamper with traffic cannot point the app at another server or replay an older list.\n\nSeyLock is published on crates.io under MPL-2.0. It exposes a C ABI, callable from Dart, C, C++, Swift and Go directly and from Kotlin or Java through JNI or JNA. It is checked with 63 hand-written test vectors, a second implementation of the list format in plain Python that agrees on every vector, four fuzz targets that run nightly in CI, and release builds that come out byte-identical.\n\nSeyLock was built for Secretly and is built into its client. It is kept as a separate library so that other projects with their own servers, such as messengers, newsroom apps and human-rights tools, do not have to write this layer again. No outside project uses it yet, and it has not been audited.",
       "webpageUrl": {
-        "url": "https://github.com/Arkhanhel/seylock"
+        "url": "https://github.com/Arkhanhel/seylock",
+        "wellKnown": "https://github.com/Arkhanhel/seylock/blob/main/.well-known/funding-manifest-urls"
       },
       "repositoryUrl": {
-        "url": "https://github.com/Arkhanhel/seylock"
+        "url": "https://github.com/Arkhanhel/seylock",
+        "wellKnown": "https://github.com/Arkhanhel/seylock/blob/main/.well-known/funding-manifest-urls"
       },
       "licenses": [
         "spdx:MPL-2.0"
@@ -83,7 +85,7 @@
         "guid": "servers-maintenance-1y",
         "status": "active",
         "name": "One year of servers and maintenance",
-        "description": "Keeps the service running and patched for twelve months. About 2,000 US dollars is infrastructure: hosting, which costs about 600 a year today with every service on one host; a second host, so that not every service runs on one machine; store developer fees; and a code-signing certificate for the Windows installer, which is unsigned today (issue #8). About 8,000 is 160 hours of maintainer time at 50 US dollars an hour for security fixes, dependency updates and releases on four platforms. If the pending FUTO request is granted, the 600 dollars it includes for hosting comes off this plan. A public report on what was spent will be published in the repository at the end of the year.",
+        "description": "Keeps the service running and patched for twelve months. About 2,000 US dollars is infrastructure: hosting (about 600 a year today, every service on one host), a second host, store developer fees and a code-signing certificate for the Windows installer (issue #8). About 8,000 is 160 hours of maintainer time at 50 US dollars an hour: security fixes, dependency updates and releases on four platforms. Breakdown and reporting: FUNDING.md in the repository.",
         "amount": 10000,
         "currency": "USD",
         "frequency": "one-time",
@@ -95,7 +97,7 @@
         "guid": "protocol-hardening",
         "status": "active",
         "name": "Signed room membership and three protocol rollouts",
-        "description": "500 hours at 50 US dollars an hour, in three parts, each tied to entries in KNOWN_ISSUES.md and to an open issue in the repository.\n\n1. Signed room membership (issue #2), about 260 hours. Today the relay decides who is in a room, so a malicious server could add a member who then receives the room key. Members will sign membership changes and clients will refuse a member the server added on its own. This is new protocol work in the client and the relay, with a migration for existing rooms.\n\n2. Three rollouts (issues #3, #4 and #5), about 140 hours. Refusing unsigned and legacy handshakes, deleting used one-time prekeys and rotating signed prekeys, and making group-call encryption required are already written but switched off, because people on old versions would lose delivery. The work is measuring versions in the field, staged switching and compatibility fixes.\n\n3. Storage (issues #6 and #7), about 100 hours. Authenticated encryption for the Android secret store, and encryption of the local server backups.\n\nAn entry counts as closed by the rule KNOWN_ISSUES.md already uses: when the fix reaches people, not when the code is written. Hours are estimates, and a public report will say what each part took.",
+        "description": "500 hours at 50 US dollars an hour, each part tied to an open issue. 1. Signed room membership (#2), about 260 hours: today the relay decides who is in a room and could add a member who then gets the room key. 2. Three rollouts (#3, #4, #5), about 140 hours: refuse unsigned handshakes, delete used one-time prekeys, require group-call encryption. 3. Storage (#6, #7), about 100 hours: authenticated encryption on Android, encrypted server backups. Details: FUNDING.md in the repository.",
         "amount": 25000,
         "currency": "USD",
         "frequency": "one-time",
