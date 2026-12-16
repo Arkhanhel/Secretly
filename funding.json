@@ -1,0 +1,130 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.1.1",
+  "entity": {
+    "type": "organisation",
+    "role": "steward",
+    "name": "SIA Secretly",
+    "email": "business@secretlyapp.com",
+    "description": "SIA Secretly is a company registered in Valmiera, Latvia, owned by two people, Yurii Arkhanhelskyi and Yevhen Zadorozhnyi. It publishes and operates Secretly, an end-to-end encrypted messenger that needs no phone number and no email address. It also maintains SeyLock, a Rust library that lets an app reach its own servers from networks that block them. Both are free software; Secretly's servers are included. Yurii Arkhanhelskyi is the lead developer and maintainer and holds the copyright.\n\nFunding so far: no grants, no investors, no sponsors. Sales on Google Play and the App Store since launch are under 250 US dollars, less than one year of server costs. The code is also offered under a commercial licence, and none has been sold. Development time has been unpaid. One request is pending: 5,000 US dollars from FUTO for an Android build without Google services.\n\nWe use no analytics and no advertising SDKs, and we will not adopt a business model that makes users the product. Security features are never behind a paywall. The optional subscription covers only cosmetic extras, larger limits for files, groups and calls, linking a computer, a custom ID and on-device voice transcription.\n\nWe publish what is unfinished as well as what works: a threat model, a list of known issues, a software bill of materials, hashes of released builds with their source tags, and the source of every number we quote. Two flaws we found in our own protocol are described in the README. Our review of end-to-end encryption in LiveKit is published under CC BY 4.0 for other developers. No independent audit has been done yet.",
+    "webpageUrl": {
+      "url": "https://www.secretlyapp.com",
+      "wellKnown": "https://www.secretlyapp.com/.well-known/funding-manifest-urls"
+    }
+  },
+  "projects": [
+    {
+      "guid": "secretly",
+      "name": "Secretly",
+      "description": "Secretly is an end-to-end encrypted messenger for Android, iOS, macOS and Windows. An account is a key pair created on the device. There is no phone number and no email address, so signing up needs nothing that was issued against an identity document. That matters where a SIM card cannot be bought without a passport. It supports text, media, voice and video calls, group rooms and group calls. The client is written in Flutter and Dart and the relay and key servers in Rust, all under AGPL-3.0. docs/BUILD.md explains how to run the servers.\n\nSession, SimpleX, Briar and Threema also work without a phone number. Secretly is for people who would otherwise stay on a mainstream messenger: it looks and behaves like one, and adds a duress code that opens a decoy profile and recovery through trusted contacts.\n\nUsage, counted without analytics. Our servers saw 6,358 devices in the 30 days before 4 December 2026, up from 2,982 on 27 September 2026. A device is not a person. Google Play Console showed 2,429 active Android installs on 8 December 2026, up from 1,172 on 1 September 2026, with no paid advertising in that period. Its ratio of daily to monthly active users was 14.7% on 6 December 2026, against a peer median of 10.1%. 23.6% of active Android installs were in countries rated Not Free in Freedom on the Net. Sources and dates are in METRICS_METHOD.md.\n\nSecurity: Double Ratchet with an X3DH-style handshake, Ed25519 identities, XChaCha20-Poly1305, padded message lengths and an encrypted local database. The implementation is our own and has not been audited. The servers still see IP addresses, push tokens and room membership. docs/THREAT_MODEL.md and KNOWN_ISSUES.md give the full list.\n\nAbout 515,000 lines of our own code on 28 September 2026, 98,000 of them tests. CI runs on every push to main and on pull requests.",
+      "webpageUrl": {
+        "url": "https://www.secretlyapp.com",
+        "wellKnown": "https://www.secretlyapp.com/.well-known/funding-manifest-urls"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/Arkhanhel/Secretly"
+      },
+      "licenses": [
+        "spdx:AGPL-3.0-only"
+      ],
+      "tags": [
+        "messenger",
+        "end-to-end-encryption",
+        "privacy",
+        "security",
+        "anti-censorship",
+        "android",
+        "ios",
+        "desktop",
+        "flutter",
+        "rust"
+      ]
+    },
+    {
+      "guid": "seylock",
+      "name": "SeyLock",
+      "description": "SeyLock is a small Rust library for applications whose users live behind network censorship. The app keeps sending ordinary HTTP and WebSocket requests to a local port, and SeyLock decides how to reach the real server: directly, by a pinned IP address, through a mirror domain, through a CDN-hosted name, through a volunteer TLS proxy, or through a SOCKS5 proxy such as a local Tor client.\n\nPaths race at the connection stage, so a silently blocked path does not hold up a working one. On a network that drops the direct paths, the first request takes half a second instead of twelve; the measurements are in RACE_LAB.md. The list of ways in is signed with an offline Ed25519 key, so a censor who can tamper with traffic cannot point the app at another server or replay an older list.\n\nSeyLock is published on crates.io under MPL-2.0. It exposes a C ABI, callable from Dart, C, C++, Swift and Go directly and from Kotlin or Java through JNI or JNA. It is checked with 63 hand-written test vectors, a second implementation of the list format in plain Python that agrees on every vector, four fuzz targets that run nightly in CI, and release builds that come out byte-identical.\n\nSeyLock was built for Secretly and is built into its client. It is kept as a separate library so that other projects with their own servers, such as messengers, newsroom apps and human-rights tools, do not have to write this layer again. No outside project uses it yet, and it has not been audited.",
+      "webpageUrl": {
+        "url": "https://github.com/Arkhanhel/seylock"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/Arkhanhel/seylock"
+      },
+      "licenses": [
+        "spdx:MPL-2.0"
+      ],
+      "tags": [
+        "anti-censorship",
+        "networking",
+        "library",
+        "rust",
+        "proxy",
+        "tls",
+        "privacy"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank",
+        "type": "bank",
+        "description": "Bank transfer to the company account of SIA Secretly. Account details are sent on request: business@secretlyapp.com"
+      },
+      {
+        "guid": "donorbox",
+        "type": "payment-provider",
+        "address": "https://donorbox.org/donate-to-secretly",
+        "description": "Card donations through Donorbox."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "servers-maintenance-1y",
+        "status": "active",
+        "name": "One year of servers and maintenance",
+        "description": "Keeps the service running and patched for twelve months. About 2,000 US dollars is infrastructure: hosting, which costs about 600 a year today with every service on one host; a second host, so that the service and its backups do not share one machine; store developer fees; and a code-signing certificate for the Windows installer, which is unsigned today. About 8,000 is 160 hours of maintainer time at 50 US dollars an hour for security fixes, dependency updates and releases on four platforms. If the pending FUTO request is granted, the 600 dollars it includes for hosting comes off this plan. A public report on what was spent will be published in the repository at the end of the year.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "protocol-hardening",
+        "status": "active",
+        "name": "Signed room membership and three protocol rollouts",
+        "description": "500 hours at 50 US dollars an hour, in three parts, each tied to entries in KNOWN_ISSUES.md.\n\n1. Signed room membership, about 260 hours. Today the relay decides who is in a room, so a malicious server could add a member who then receives the room key. Members will sign membership changes and clients will refuse a member the server added on its own. This is new protocol work in the client and the relay, with a migration for existing rooms.\n\n2. Three rollouts, about 140 hours. Refusing unsigned and legacy handshakes, deleting used one-time prekeys and rotating signed prekeys, and making group-call encryption required are already written but switched off, because people on old versions would lose delivery. The work is measuring versions in the field, staged switching and compatibility fixes.\n\n3. Storage, about 100 hours. Authenticated encryption for the Android secret store, and encryption of the local server backups.\n\nAn entry counts as closed by the rule KNOWN_ISSUES.md already uses: when the fix reaches people, not when the code is written. Hours are estimates, and a public report will say what each part took.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank"
+        ]
+      },
+      {
+        "guid": "donation",
+        "status": "active",
+        "name": "Donation of any amount",
+        "description": "Donations go to server costs.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "donorbox",
+          "bank"
+        ]
+      }
+    ],
+    "history": [
+      {
+        "year": 2026,
+        "income": 250,
+        "expenses": 800,
+        "currency": "USD",
+        "description": "The apps reached the stores in 2026, so this is all income to date: gross sales on Google Play and the App Store, rounded up. No grants, investment or sponsorship. Expenses are servers, store developer fees, domain and accounting, as a rough estimate. Development time is unpaid and not counted."
+      }
+    ]
+  }
+}

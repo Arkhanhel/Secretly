@@ -151,7 +151,7 @@ have never been in this repository and never will be.
 
 [`CONTRIBUTING.md`](CONTRIBUTING.md) covers the details. The short version is
 that we ask for a contributor agreement ([`CLA.md`](CLA.md)), because commercial
-licences are what pay for the project and selling one requires holding the
+licences are meant to pay for the project and selling one requires holding the
 rights. You keep the copyright in your own work.
 
 Two things worth knowing before you write code. Do not add a second ratchet
@@ -159,6 +159,15 @@ implementation, ever — two of them disagreeing is a worse problem than one of
 them being imperfect. And when you write a test that guards something, break the
 code it guards and watch it fail. A guard test that still passes on broken code
 is guarding nothing, and we have found a few of those.
+
+## Funding
+
+Secretly has had no grants, investors or sponsors so far, and no commercial
+licence has been sold. Store sales since launch are under $250, which does not
+cover the servers. What we are asking
+for, and what each amount would pay for, is in [`funding.json`](funding.json),
+written in the [funding.json](https://fundingjson.org) format. Donations of any
+size go to server costs: [donorbox.org/donate-to-secretly](https://donorbox.org/donate-to-secretly).
 
 ## Also here
 

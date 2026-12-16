@@ -119,6 +119,23 @@ on the website, with the day it was taken:
 The profile count includes everyone who reinstalled without a recovery kit and
 is never read as a number of people.
 
+### Store console figures we have quoted
+
+These come from the stores' own consoles, not from our servers, and stay
+attributed to them. The country split is the stores' as well: we still do not
+count by country ourselves.
+
+| Day | Figure | Console and report |
+|---|---|---|
+| 1 September 2026 | 1,172 active Android installs | Google Play Console, active device installs |
+| 8 December 2026 | 2,429 active Android installs | Google Play Console, active device installs |
+| 8 December 2026 | 23.6% of active Android installs (573 of 2,429) in countries rated Not Free | Google Play Console, active device installs by country; ratings from Freedom on the Net 2026, and from the 2025 edition for countries the 2026 edition did not assess |
+| 6 December 2026 | Daily to monthly active users 14.7%; peer median 10.1% | Google Play Console, comparison with the peer group for communication apps |
+| 10 December 2026 | 3,756 first-time iPhone downloads, 1 January to 10 December 2026 | App Store Connect, first-time downloads |
+
+Paid advertising ran for a few days in August 2026 and not since, so the
+change between 1 September and 8 December is not bought.
+
 ---
 
 ## Test and code size figures
