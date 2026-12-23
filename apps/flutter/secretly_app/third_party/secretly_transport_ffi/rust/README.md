@@ -63,9 +63,19 @@ and an Android library attached to the
 
 It is tested in CI on Linux, macOS and Windows, with the Swift package
 tests on macOS, the Android library tests on the JVM, and an iOS simulator
-build. The Android device tests run on an emulator before each release. It is built into Secretly's development builds for Android,
-iOS and macOS, not yet in a store release. There has been no external audit
-yet; [AUDIT.md](AUDIT.md) is the guide for one.
+build. The Android device tests run on an emulator before each release.
+
+Secretly's store release for Android and iPhone (1.9.4, December 2026)
+includes SeyLock 0.2.0 and sends the app's requests to its two servers through
+it by default. That release uses a small part of the library:
+- two built-in paths, `direct` and `ip`, tried one at a time;
+- a proxy or SOCKS5 address, if the user adds one.
+
+Racing is not switched on there yet, no signed list has been published for it,
+and there are no measurements from blocked networks in the field: the figures
+in [RACE_LAB.md](RACE_LAB.md) come from the lab. We know of no application
+outside Secretly that uses SeyLock. There has been no external audit yet;
+[AUDIT.md](AUDIT.md) is the guide for one.
 
 | Path | What it does | Status |
 |---|---|---|
